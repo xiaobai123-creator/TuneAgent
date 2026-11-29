@@ -28,7 +28,7 @@ systemctl is-enabled tuneagent-watch
 
 预期：
 
-- 测试输出 `123 passed`
+- 测试输出 `124 passed`
 - 采集状态显示总轮次大于 0、失败 0
 - 服务输出 `active` 和 `enabled`
 
@@ -148,6 +148,47 @@ CLI 实际工具调用序列：
 当前版本已将 Web 工具轮次默认值调整为最多 6 轮，且每次请求最多 2 次搜索和
 2 次抓取；上表是引入该限制前的历史链路记录，新验收应按当前预算重新执行。
 
+#### 2026-11-30 Tavily 三后端在线验收
+
+使用 `dotenv_values` 仅确认 `TAVILY_API_KEY` 非空、`TAVILY_ENABLED=true`；
+Key 未打印、未写入测试输出或 Git。两次真实查询的 Provider 状态一致：
+
+| Provider | provider_status | 原始结果数 | 本次合并采用数 |
+| --- | --- | ---: | ---: |
+| Tavily | `success` | 5 | 5 |
+| Bing | `success` | 5 | 1 |
+| DuckDuckGo | `error`（当前出口 Network is unreachable） | 0 | 0 |
+
+**Python 最新稳定版查询**
+
+最终修正后的真实抓取记录：
+
+| 请求 URL | 最终 URL | 页面标题 | 结果 |
+| --- | --- | --- | --- |
+| `https://www.python.org/downloads` | `https://www.python.org/downloads/` | `Download Python | Python.org` | 正文成功 |
+| `https://www.python.org/downloads/release/python-3152/` | 同请求 URL | `Python Release Python 3.15.2 | Python.org` | 正文成功 |
+
+最终来源：<https://www.python.org/downloads/>、
+<https://www.python.org/downloads/release/python-3152/>。回答正确核验
+Python 3.15.2 为当前稳定版，并基于发布页正文概括安全修复。
+
+首次运行曾错误选择旧的 3.14 What's New 页面并误称其为最新稳定版。已补最小
+系统提示：最新稳定版必须优先用官方下载/发布/版本列表核验，旧版 What's New
+不能单独证明最新；随后真实 CLI 重跑通过了上述核验。
+
+**“演员 薛之谦 创作背景 作词”查询**
+
+Tavily 返回的前列结果与歌曲主题相关，Bing 补入的“薛”字百科结果相关性较弱。
+首个正文请求发生 `TimeoutError` 后，Agent 只改用另一个更相关结果：
+
+| 请求 URL | 最终 URL | 页面标题 | 结果 |
+| --- | --- | --- | --- |
+| `https://bkso.baidu.com/item/%E6%BC%94%E5%91%98/0` | `https://bkso.baidu.com/item/演员/17704276` | `演员（2015年薛之谦演唱的流行歌曲）_百度百科` | 正文成功 |
+
+最终来源：<https://bkso.baidu.com/item/演员/17704276>。本次真实请求没有遇到
+403/404，遇到的是超时，并且没有重复请求失败 URL；403 停止策略由 Fake HTTP
+回归测试覆盖。
+
 ### 3:00–4:00 单次命令模式：音乐搜索 + 清洗
 
 这条命令默认使用本地 Mock 数据，不依赖网络和 API Key，适合稳定演示：
@@ -207,7 +248,7 @@ systemctl is-enabled tuneagent-watch
 
 说明：
 
-- 123 个测试全部离线，不依赖真实网络；
+- 124 个测试全部离线，不依赖真实网络；
 - 覆盖 Agent 回退、搜索→抓取→回答、多搜索后端融合、收费标签与账号权限、多首下载、网页正文解析与私网防护、网易云适配、清洗、UI、采集和调度；
 - 采集测试使用临时 SQLite 和 fake 数据源，不会污染演示数据。
 

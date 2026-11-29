@@ -186,6 +186,28 @@ class WebSearchFusionTests(unittest.TestCase):
         self.assertIn("bing unavailable", error)
         self.assertIn("duckduckgo unavailable", error)
 
+    def test_empty_duckduckgo_page_is_success_not_error(self) -> None:
+        source_patch, _ = _mock_sources(
+            URLError("bing unavailable"),
+            b"<html><body></body></html>",
+        )
+
+        with source_patch, patch(
+            "tuneagent.platforms.web_search.time.sleep"
+        ):
+            results, error = search_web_safe("正常空结果", max_results=5)
+
+        self.assertEqual(results, [])
+        self.assertEqual(error, "")
+        self.assertEqual(
+            results.provider_status["duckduckgo"]["status"],
+            "empty",
+        )
+        self.assertEqual(
+            results.provider_status["bing"]["status"],
+            "error",
+        )
+
 
 if __name__ == "__main__":
     unittest.main()
