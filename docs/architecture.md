@@ -30,7 +30,7 @@ TuneAgent 要解决两件事：
         v
   MusicToolExecutor
         ├─> NeteaseAdapter / MockNeteaseAdapter
-        ├─> platforms/web_search.py（Bing RSS）
+        ├─> platforms/web_search.py（Bing RSS + DuckDuckGo HTML 融合）
         ├─> platforms/web_fetch.py（HTTP(S) 正文读取与安全校验）
         └─> RealNeteaseDownloader（可选，Cookie + 用户确认）
         │
@@ -60,7 +60,7 @@ TuneAgent 要解决两件事：
 | `tuneagent/platforms/netease.py` | 网易云公开搜索接口适配 |
 | `tuneagent/platforms/mock.py` | 本地 fixture 适配器，供离线演示和测试 |
 | `tuneagent/platforms/real_download.py` | 受控真实下载：Cookie、标准 MP3、原子写入、SHA-256 清单 |
-| `tuneagent/platforms/web_search.py` | 通过 Bing RSS 搜索公开网页，解析标题、链接、摘要 |
+| `tuneagent/platforms/web_search.py` | 并发查询 Bing RSS 与 DuckDuckGo HTML，解析、去重并标注来源 |
 | `tuneagent/platforms/web_fetch.py` | 抓取公开静态网页，校验 URL/DNS/重定向，提取标题和可见正文 |
 | `tuneagent/cleaning/models.py` | 平台无关的 `Song` 模型 |
 | `tuneagent/cleaning/pipeline.py` | 单次搜索的清洗：去重、过滤不可用、排序回退、清洗报告 |
@@ -97,10 +97,11 @@ TuneAgent 要解决两件事：
 
 需要实时公开资料时，Agent 使用标准 OpenAI 工具调用完成两段式链路：
 
-1. 模型调用 `web_search(query, max_results)`，获得标题、URL、摘要和发布时间；
-2. 若回答需要正文依据，模型选一个 URL 调用 `web_fetch(url, max_chars)`；
-3. 抓取工具校验地址和 DNS 后发出 HTTP(S) 请求，提取页面标题和可见正文；
-4. 结构化正文以 `tool` 消息回传模型，模型据此回答并保留来源链接。
+1. 模型调用 `web_search(query, max_results)`；工具并发查询 Bing RSS 和 DuckDuckGo HTML，每个后端有独立超时与重试；
+2. 两路结果按稳定顺序交错合并，以 URL 去重并保留首次出现，每条结果写入 `source`；单后端失败时照常返回另一路结果；
+3. 模型获得标题、URL、摘要、发布时间和来源，需要正文依据时选 URL 调用 `web_fetch(url, max_chars)`；
+4. 抓取工具校验地址和 DNS 后发出 HTTP(S) 请求，提取页面标题和可见正文；
+5. 结构化正文以 `tool` 消息回传模型，模型据此回答并保留来源链接。
 
 `web_fetch` 的边界：
 
@@ -154,7 +155,7 @@ TuneAgent 要解决两件事：
 | Agent Loop | `AgentEngine` | 多轮模型/工具循环 |
 | LLM Provider | `LLMClient` | DeepSeek 主模型 + OpenAI 兼容备用 |
 | Tool Registry | `MusicToolExecutor` | `search_music`、`web_search`、`web_fetch`、`download_song` |
-| Web Provider | `platforms/web_search.py`、`platforms/web_fetch.py` | Bing RSS 搜索与 HTTP(S) 正文读取 |
+| Web Provider | `platforms/web_search.py`、`platforms/web_fetch.py` | Bing + DuckDuckGo 融合搜索与 HTTP(S) 正文读取 |
 | 平台适配 | `platforms/netease.py` | 网易云公开搜索 |
 | 清洗 | `cleaning/pipeline.py` | 去重、可用性过滤、排序回退 |
 | Bundle / Profile | `run.sh` / `run.bat` / `scripts` | 简化为脚本入口 |
@@ -171,6 +172,7 @@ TS 骨架中的 `apps/cli` 保留了一个可选桥接壳，可以转调 Python 
 - `tests/test_netease_adapter.py` / `test_mock_adapter.py`：平台适配；
 - `tests/test_real_download.py`：Cookie、下载边界、原子写入；
 - `tests/test_web_search.py`：Bing RSS 解析和链接校验；
+- `tests/test_web_search_fusion.py`：双后端并发、URL 去重、来源标注、单源降级和全部失败；
 - `tests/test_web_fetch.py`：标题/正文提取、脚本剔除、截断、HTTP/JSON 错误、协议和私网防护；
 - `tests/test_ui_service.py`：Gradio 服务的清洗报告。
 
@@ -180,7 +182,7 @@ TS 骨架中的 `apps/cli` 保留了一个可选桥接壳，可以转调 Python 
 python -m pytest -q
 ```
 
-当前 94 个测试通过，全部使用本地 fixtures、Fake HTTP 响应、Mock 适配器、Fake 数据源和临时 SQLite。
+当前 97 个测试通过，全部使用本地 fixtures、Fake HTTP 响应、Mock 适配器、Fake 数据源和临时 SQLite。
 
 ## 10. 设计取舍与限制
 

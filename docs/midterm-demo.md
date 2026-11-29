@@ -28,7 +28,7 @@ systemctl is-enabled tuneagent-watch
 
 预期：
 
-- 测试输出 `94 passed`
+- 测试输出 `97 passed`
 - 采集状态显示总轮次大于 0、失败 0
 - 服务输出 `active` 和 `enabled`
 
@@ -75,10 +75,11 @@ systemctl is-enabled tuneagent-watch
 预期调用顺序：
 
 1. 模型聊天并判断需要最新公开资料；
-2. `TOOL_STARTED web_search`，随后显示检索结果数量；
-3. 模型从结果中选择 URL，触发 `TOOL_STARTED web_fetch`；
-4. 界面显示“已读取网页正文”；
-5. 最终回答依据正文概括，并保留可点击来源。
+2. `TOOL_STARTED web_search`；内部并发请求 Bing RSS 与 DuckDuckGo HTML，按 URL 融合并给每条结果标注 `source`；
+3. 如果只有 Bing 或 DuckDuckGo 其中一路成功，另一路的失败不会中断检索；
+4. 模型从结果中选择 URL，触发 `TOOL_STARTED web_fetch`；
+5. 界面显示“已读取网页正文”；
+6. 最终回答依据正文概括，并保留可点击来源。
 
 现场记录以下事实，不预先填写成功结果：
 
@@ -198,8 +199,8 @@ systemctl is-enabled tuneagent-watch
 
 说明：
 
-- 94 个测试全部离线，不依赖真实网络；
-- 覆盖 Agent 回退、搜索→抓取→回答、网页正文解析与私网防护、网易云适配、清洗、下载、Web 搜索、UI、采集和调度；
+- 97 个测试全部离线，不依赖真实网络；
+- 覆盖 Agent 回退、搜索→抓取→回答、多搜索后端融合、网页正文解析与私网防护、网易云适配、清洗、下载、UI、采集和调度；
 - 采集测试使用临时 SQLite 和 fake 数据源，不会污染演示数据。
 
 然后打开 [README](../README.md) 的“项目结构”和“与 DeepSeek Harness 骨架的关系”两节，说明实际 Python 分层和早期 TS 骨架的边界。

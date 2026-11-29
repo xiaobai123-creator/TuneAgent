@@ -34,13 +34,23 @@ def _rss_feed(
 """.encode()
 
 
+def _bing_only_urlopen(payload: bytes):
+    def fake_urlopen(request, timeout):
+        del timeout
+        if "bing.com" in request.full_url:
+            return io.BytesIO(payload)
+        raise URLError("duckduckgo unavailable in legacy Bing test")
+
+    return patch(
+        "tuneagent.platforms.web_search.urllib.request.urlopen",
+        side_effect=fake_urlopen,
+    )
+
+
 class WebSearchTests(unittest.TestCase):
     def test_parses_three_items_from_bing_rss_fixture(self) -> None:
         payload = FIXTURE_PATH.read_bytes()
-        with patch(
-            "tuneagent.platforms.web_search.urllib.request.urlopen",
-            return_value=io.BytesIO(payload),
-        ):
+        with _bing_only_urlopen(payload):
             results = search_web("周杰伦", max_results=3)
 
         self.assertEqual(len(results), 3)
@@ -49,45 +59,30 @@ class WebSearchTests(unittest.TestCase):
 
     def test_strips_html_tags_from_description(self) -> None:
         html = "<p>歌手 <b>周杰伦</b>&amp; 音乐人</p>"
-        with patch(
-            "tuneagent.platforms.web_search.urllib.request.urlopen",
-            return_value=io.BytesIO(_rss_feed(html)),
-        ):
+        with _bing_only_urlopen(_rss_feed(html)):
             results = search_web("周杰伦", max_results=1)
 
         self.assertEqual(results[0]["snippet"], "歌手 周杰伦& 音乐人")
 
     def test_snippet_is_truncated_to_200_characters(self) -> None:
         description = "<b>" + ("音" * 250) + "</b>"
-        with patch(
-            "tuneagent.platforms.web_search.urllib.request.urlopen",
-            return_value=io.BytesIO(_rss_feed(description)),
-        ):
+        with _bing_only_urlopen(_rss_feed(description)):
             results = search_web("周杰伦", max_results=1)
 
         self.assertEqual(len(results[0]["snippet"]), 200)
 
     def test_ignores_non_http_links(self) -> None:
         payload = _rss_feed(link="javascript:alert(1)")
-        with patch(
-            "tuneagent.platforms.web_search.urllib.request.urlopen",
-            return_value=io.BytesIO(payload),
-        ):
+        with _bing_only_urlopen(payload):
             results = search_web("危险链接", max_results=1)
 
         self.assertEqual(results, [])
 
     def test_results_include_published_field(self) -> None:
-        with patch(
-            "tuneagent.platforms.web_search.urllib.request.urlopen",
-            return_value=io.BytesIO(_rss_feed()),
-        ):
+        with _bing_only_urlopen(_rss_feed()):
             missing_results = search_web("无日期", max_results=1)
 
-        with patch(
-            "tuneagent.platforms.web_search.urllib.request.urlopen",
-            return_value=io.BytesIO(FIXTURE_PATH.read_bytes()),
-        ):
+        with _bing_only_urlopen(FIXTURE_PATH.read_bytes()):
             fixture_results = search_web("周杰伦", max_results=1)
 
         self.assertIn("published", missing_results[0])
@@ -97,10 +92,7 @@ class WebSearchTests(unittest.TestCase):
 
     def test_max_results_limits_output(self) -> None:
         payload = FIXTURE_PATH.read_bytes()
-        with patch(
-            "tuneagent.platforms.web_search.urllib.request.urlopen",
-            return_value=io.BytesIO(payload),
-        ):
+        with _bing_only_urlopen(payload):
             results = search_web("周杰伦", max_results=2)
 
         self.assertEqual(len(results), 2)
@@ -120,14 +112,11 @@ class WebSearchTests(unittest.TestCase):
         self.assertEqual(results, [])
         self.assertEqual(safe_results, [])
         self.assertIn("network unavailable", safe_error)
-        self.assertEqual(urlopen.call_count, 4)
+        self.assertEqual(urlopen.call_count, 8)
 
     def test_empty_feed_is_not_reported_as_an_error(self) -> None:
         empty_feed = b'<rss version="2.0"><channel></channel></rss>'
-        with patch(
-            "tuneagent.platforms.web_search.urllib.request.urlopen",
-            return_value=io.BytesIO(empty_feed),
-        ):
+        with _bing_only_urlopen(empty_feed):
             results, error = search_web_safe("无结果")
 
         self.assertEqual(results, [])

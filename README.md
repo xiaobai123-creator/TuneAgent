@@ -8,20 +8,20 @@ TuneAgent 是一个面向“数据爬虫与清洗”课程的本地 Agent。它�
 
 - **自然语言搜索**：输入“国风 按热度 前15”，Agent 调用搜索工具，返回清洗后的可播放歌曲。
 - **数据清洗**：按歌曲 ID 和“标准化标题 + 歌手”去重，过滤 VIP/不可用歌曲，统计缺失字段和清洗漏斗。
-- **联网搜索**：通过 Bing RSS 搜索公开网页，结果保留来源链接。
+- **联网搜索**：并发融合 Bing RSS 与 DuckDuckGo HTML 两个后端，按 URL 去重；单后端失败时自动降级，结果标注 `source` 并保留来源链接。
 - **网页正文读取**：Agent 可把搜索得到的 URL 交给 `web_fetch`，读取公开静态网页正文；支持标题提取、脚本剔除、正文截断，并阻止访问本机、私网和云元数据地址。
 - **受控下载**：使用自己的网易云 Cookie，只下载标准音质 MP3，终端二次确认，不绕过 VIP 或版权限制。
 - **24 小时采集**：定时抓取网易云新歌榜，保存原始 JSON、歌曲档案、每轮榜单快照和质量报告。
 - **跨批次对比**：统计新上榜、掉榜、排名上升/下降，并保留上一轮成功快照。
 - **可选 Web UI**：Gradio 界面用于演示搜索和清洗漏斗，目前使用离线 Mock 数据。
-- **离线测试**：94 个测试，不依赖真实网络和模型 API。
+- **离线测试**：97 个测试，不依赖真实网络和模型 API。
 
 ## 当前工具与真实运行边界
 
 | 工具 | 作用 | 真实运行边界 |
 | --- | --- | --- |
 | `search_music` | 搜索网易云音乐并执行清洗 | 优先请求网易云公开搜索；不可用时自动回退本地 Mock，并在结果中说明 |
-| `web_search` | 通过 Bing RSS 搜索公开网页 | 真实在线请求；离线测试只替换 HTTP 响应，不伪装成实时搜索结果 |
+| `web_search` | 融合 Bing RSS 与 DuckDuckGo HTML 搜索公开网页 | 两个后端真实并发请求、独立超时；单源失败不影响另一源，全部失败才返回错误 |
 | `web_fetch` | 读取搜索结果的网页正文 | 真实请求公开 HTTP(S) 静态页面；不执行 JavaScript，不启动浏览器，不访问私网 |
 | `download_song` | 下载用户有权访问的歌曲 | 真实下载，需要用户自己的 Cookie 和终端二次确认 |
 
@@ -148,7 +148,7 @@ python scripts/run_watch.py
 
 ```text
 tuneagent/agent        Agent 循环、LLM 客户端、工具执行、事件
-tuneagent/platforms    网易云适配、Mock、真实下载、Cookie、Bing RSS、网页正文抓取
+tuneagent/platforms    网易云适配、Mock、真实下载、Cookie、多源网页搜索、网页正文抓取
 tuneagent/cleaning     单次搜索的清洗管线与歌曲模型
 tuneagent/collector    24 小时采集、跨批次清洗、SQLite、调度
 tuneagent/ui           Gradio 搜索与清洗报告服务
@@ -205,7 +205,7 @@ python -m pip install -e ".[all]"
 python -m pytest -q
 ```
 
-当前全量离线测试 **94 个通过**，覆盖 Agent 回退、搜索→抓取→回答工具循环、网页解析与 SSRF 边界、网易云适配、清洗管线、Cookie、下载、Web 搜索、UI 服务、24 小时采集与调度。测试使用本地 fixtures、Fake HTTP 响应和临时 SQLite，不会访问真实网络。
+当前全量离线测试 **97 个通过**，覆盖 Agent 回退、搜索→抓取→回答工具循环、多搜索后端融合、网页解析与 SSRF 边界、网易云适配、清洗管线、Cookie、下载、UI 服务、24 小时采集与调度。测试使用本地 fixtures、Fake HTTP 响应和临时 SQLite，不会访问真实网络。
 
 可重复的网页工具验收命令：
 
