@@ -13,6 +13,7 @@ from tuneagent.agent.events import EventKind
 from tuneagent.agent.llm_client import LLMCompletion, ToolCall
 from tuneagent.agent.tool_executor import MusicToolExecutor
 from tuneagent.platforms.real_download import RealDownloadResult
+from tuneagent.platforms.web_search import SearchResults
 
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
 
@@ -172,7 +173,113 @@ class WebChainLLM:
         )
 
 
+class DuplicateFetchLLM:
+    def __init__(self) -> None:
+        self.calls = 0
+
+    @property
+    def current_model(self) -> SimpleNamespace:
+        return SimpleNamespace(name="deepseek")
+
+    def has_any_api_key(self) -> bool:
+        return True
+
+    def complete(self, messages, tools, *, on_switch=None) -> LLMCompletion:
+        del messages, tools, on_switch
+        self.calls += 1
+        if self.calls == 1:
+            calls = tuple(
+                ToolCall(
+                    id=f"fetch-{index}",
+                    name="web_fetch",
+                    arguments_json=json.dumps(
+                        {"url": "https://example.com/blocked"}
+                    ),
+                )
+                for index in range(2)
+            )
+            return LLMCompletion(
+                content="",
+                tool_calls=calls,
+                model_name="deepseek",
+            )
+        return LLMCompletion(
+            content="页面不可用，已停止重复抓取。",
+            tool_calls=(),
+            model_name="deepseek",
+        )
+
+
+class EndlessWebSearchLLM:
+    def __init__(self) -> None:
+        self.calls = 0
+
+    @property
+    def current_model(self) -> SimpleNamespace:
+        return SimpleNamespace(name="deepseek")
+
+    def has_any_api_key(self) -> bool:
+        return True
+
+    def complete(self, messages, tools, *, on_switch=None) -> LLMCompletion:
+        del messages, tools, on_switch
+        self.calls += 1
+        return LLMCompletion(
+            content="",
+            tool_calls=(
+                ToolCall(
+                    id=f"search-{self.calls}",
+                    name="web_search",
+                    arguments_json=json.dumps(
+                        {"query": f"query {self.calls}"}
+                    ),
+                ),
+            ),
+            model_name="deepseek",
+        )
+
+
+class ProviderStatusLLM:
+    def __init__(self) -> None:
+        self.calls = 0
+
+    @property
+    def current_model(self) -> SimpleNamespace:
+        return SimpleNamespace(name="deepseek")
+
+    def has_any_api_key(self) -> bool:
+        return True
+
+    def complete(self, messages, tools, *, on_switch=None) -> LLMCompletion:
+        del messages, tools, on_switch
+        self.calls += 1
+        if self.calls == 1:
+            return LLMCompletion(
+                content="",
+                tool_calls=(
+                    ToolCall(
+                        id="search-status",
+                        name="web_search",
+                        arguments_json=json.dumps({"query": "status"}),
+                    ),
+                ),
+                model_name="deepseek",
+            )
+        return LLMCompletion(
+            content="已获得部分搜索结果。",
+            tool_calls=(),
+            model_name="deepseek",
+        )
+
+
 class AgentEngineTests(unittest.TestCase):
+    def test_default_tool_round_limit_is_six(self) -> None:
+        engine = AgentEngine(
+            None,
+            MusicToolExecutor(PROJECT_ROOT, adapter_mode="mock"),
+        )
+        self.assertEqual(engine.max_tool_rounds, 6)
+
     def test_offline_search_emits_structured_results(self) -> None:
         tools = MusicToolExecutor(PROJECT_ROOT, adapter_mode="mock")
         engine = AgentEngine(None, tools)
@@ -280,6 +387,122 @@ class AgentEngineTests(unittest.TestCase):
                 event.kind == EventKind.STATUS
                 and "已读取网页正文" in event.message
                 for event in events
+            )
+        )
+
+    def test_same_failed_fetch_url_is_not_requested_twice(self) -> None:
+        tools = MusicToolExecutor(PROJECT_ROOT, adapter_mode="mock")
+        engine = AgentEngine(DuplicateFetchLLM(), tools)
+        with patch(
+            "tuneagent.agent.tool_executor.fetch_web_safe",
+            return_value=(None, "HTTPError: 403 Forbidden"),
+        ) as fetch_mock:
+            result = engine.run_turn("读取这个页面")
+
+        self.assertEqual(fetch_mock.call_count, 1)
+        self.assertIn("停止重复抓取", result.final_text)
+
+    def test_tool_limit_returns_partial_answer_from_search_results(self) -> None:
+        tools = MusicToolExecutor(PROJECT_ROOT, adapter_mode="mock")
+        engine = AgentEngine(
+            EndlessWebSearchLLM(),
+            tools,
+            max_tool_rounds=3,
+        )
+        search_results = SearchResults(
+            [
+                {
+                    "title": "Partial source",
+                    "url": "https://example.com/partial",
+                    "snippet": "Useful partial snippet",
+                    "published": "",
+                    "source": "tavily",
+                    "sources": ["tavily"],
+                }
+            ],
+            {
+                "tavily": {
+                    "label": "Tavily",
+                    "status": "success",
+                    "count": 1,
+                    "error": "",
+                }
+            },
+        )
+        with patch(
+            "tuneagent.agent.tool_executor.search_web_safe",
+            return_value=(search_results, ""),
+        ) as search_mock:
+            result = engine.run_turn("一直搜索")
+
+        self.assertEqual(search_mock.call_count, 2)
+        self.assertIn("已达到本轮工具调用上限", result.final_text)
+        self.assertIn("未读取正文", result.final_text)
+        self.assertIn("https://example.com/partial", result.final_text)
+        self.assertNotEqual(
+            result.final_text,
+            "工具调用超过 2 轮，已停止以避免循环",
+        )
+
+    def test_cli_status_reports_real_provider_counts(self) -> None:
+        tools = MusicToolExecutor(PROJECT_ROOT, adapter_mode="mock")
+        engine = AgentEngine(ProviderStatusLLM(), tools)
+        search_results = SearchResults(
+            [
+                {
+                    "title": "Tavily result",
+                    "url": "https://tavily.example/result",
+                    "snippet": "",
+                    "published": "",
+                    "source": "tavily",
+                },
+                {
+                    "title": "Bing result",
+                    "url": "https://bing.example/result",
+                    "snippet": "",
+                    "published": "",
+                    "source": "bing",
+                },
+            ],
+            {
+                "tavily": {
+                    "label": "Tavily",
+                    "status": "success",
+                    "count": 1,
+                    "error": "",
+                },
+                "bing": {
+                    "label": "Bing",
+                    "status": "success",
+                    "count": 1,
+                    "error": "",
+                },
+                "duckduckgo": {
+                    "label": "DuckDuckGo",
+                    "status": "error",
+                    "count": 0,
+                    "error": "unavailable",
+                },
+            },
+        )
+        events = []
+        with patch(
+            "tuneagent.agent.tool_executor.search_web_safe",
+            return_value=(search_results, ""),
+        ):
+            engine.run_turn("搜索", event_sink=events.append)
+
+        status_messages = [
+            event.message
+            for event in events
+            if event.kind == EventKind.STATUS
+        ]
+        self.assertTrue(
+            any(
+                "Tavily 1" in message
+                and "Bing 1" in message
+                and "DuckDuckGo 不可用" in message
+                for message in status_messages
             )
         )
 

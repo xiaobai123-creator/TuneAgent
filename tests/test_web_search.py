@@ -149,6 +149,8 @@ class WebSearchTests(unittest.TestCase):
                 "ok": True,
                 "query": "测试",
                 "count": 1,
+                "source_counts": {"unknown": 1},
+                "provider_status": {},
                 "results": expected,
             },
         )

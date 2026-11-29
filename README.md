@@ -8,14 +8,14 @@ TuneAgent 是一个面向“数据爬虫与清洗”课程的本地 Agent。它�
 
 - **自然语言搜索**：输入“国风 按热度 前15”，Agent 调用搜索工具，默认返回完整结果，并分别展示收费属性和账号权限。
 - **数据清洗**：按歌曲 ID 和“标准化标题 + 歌手”去重、排序并统计免费/VIP/付费；不再把收费歌曲默认丢弃。
-- **联网搜索**：并发融合 Bing RSS 与 DuckDuckGo HTML 两个后端，按 URL 去重；单后端失败时自动降级，结果标注 `source` 并保留来源链接。
+- **联网搜索**：配置 Tavily 后并发融合 Tavily、Bing RSS 与 DuckDuckGo HTML；未配置时自动保持 Bing + DuckDuckGo。结果会规范化 URL、去除常见跟踪参数并标注真实来源。
 - **网页正文读取**：Agent 可把搜索得到的 URL 交给 `web_fetch`，读取公开静态网页正文；支持标题提取、脚本剔除、正文截断，并阻止访问本机、私网和云元数据地址。
 - **账号权限检测**：复用标准音质歌曲地址接口逐首检查当前账号权限，只返回状态，不下载音频、不暴露临时 URL。
 - **受控下载**：使用自己的网易云 Cookie，只下载标准音质 MP3；多首歌逐首确认、逐首汇报，不绕过 VIP 或版权限制。
 - **24 小时采集**：定时抓取网易云新歌榜，保存原始 JSON、歌曲档案、每轮榜单快照和质量报告。
 - **跨批次对比**：统计新上榜、掉榜、排名上升/下降，并保留上一轮成功快照。
 - **可选 Web UI**：Gradio 界面用于演示搜索和清洗漏斗，目前使用离线 Mock 数据。
-- **离线测试**：112 个测试，不依赖真实网络和模型 API。
+- **离线测试**：123 个测试，不依赖真实网络和模型 API。
 
 ## 当前工具与真实运行边界
 
@@ -23,7 +23,7 @@ TuneAgent 是一个面向“数据爬虫与清洗”课程的本地 Agent。它�
 | --- | --- | --- |
 | `search_music` | 搜索网易云音乐并执行清洗 | `all` 展示全部，`free` 仅 fee=0，`playable` 检测排序后的前 10 个真实搜索候选；Mock 不执行账号权限检测 |
 | `check_song_access` | 检查最多 10 首歌的标准音质权限 | 只检查权限，不下载音频，不返回临时音频 URL 或 Cookie |
-| `web_search` | 融合 Bing RSS 与 DuckDuckGo HTML 搜索公开网页 | 两个后端真实并发请求、独立超时；单源失败不影响另一源，全部失败才返回错误 |
+| `web_search` | 融合 Tavily、Bing RSS 与 DuckDuckGo HTML | 有 `TAVILY_API_KEY` 时查询三个后端，否则查询 Bing + DuckDuckGo；各源独立超时与错误隔离 |
 | `web_fetch` | 读取搜索结果的网页正文 | 真实请求公开 HTTP(S) 静态页面；不执行 JavaScript，不启动浏览器，不访问私网 |
 | `download_song` | 下载用户有权访问的歌曲 | 真实下载，需要用户自己的 Cookie；多首请求逐项调用并逐首确认 |
 
@@ -99,9 +99,17 @@ cp .env.example .env
 DEEPSEEK_API_KEY=your-deepseek-api-key
 # 可选备用模型
 OPENAI_API_KEY=your-openai-api-key
+# 可选网页搜索增强；留空则只使用 Bing + DuckDuckGo
+TAVILY_API_KEY=your-tavily-api-key
 ```
 
 模型列表在 `config/llm_models.toml`，API Key 只通过环境变量读取，不写进配置文件。
+
+Tavily 使用官方 Search REST API 的请求和响应格式，但项目直接通过标准库
+`urllib` 调用，避免为轻量 CLI 新增 SDK 依赖。设置
+`TAVILY_ENABLED=false` 可临时禁用 Tavily；认证失败、额度不足或参数错误
+不会重试，只有网络超时和 HTTP 429 会做有限重试。免费账户通常每月有
+1,000 credits，basic search 每次消耗 1 credit，实际额度以 Tavily 账户为准。
 
 不填 Key 也能运行：CLI 会进入离线规则模式，使用本地 Mock 数据和规则解析；在线模型全部失败时，当前请求也会自动回退到离线模式。
 
@@ -207,7 +215,7 @@ python -m pip install -e ".[all]"
 python -m pytest -q
 ```
 
-当前全量离线测试 **112 个通过**，覆盖 Agent 回退、搜索→抓取→回答工具循环、多搜索后端融合、收费标签与权限筛选、Mock 降级边界、多首下载、网页解析与 SSRF 边界、网易云适配、清洗管线、Cookie、下载、UI 服务、24 小时采集与调度。测试使用本地 fixtures、Fake HTTP 响应和临时 SQLite，不会访问真实网络。
+当前全量离线测试 **123 个通过**，覆盖 Agent 回退、Tavily/Bing/DuckDuckGo 融合、Web 工具循环边界、搜索→抓取→回答、收费标签与权限筛选、多首下载、网页解析与 SSRF 边界、网易云适配、清洗管线、Cookie、下载、UI 服务、24 小时采集与调度。测试使用本地 fixtures、Fake HTTP 响应和临时 SQLite，不会访问真实网络。
 
 可重复的网页工具验收命令：
 

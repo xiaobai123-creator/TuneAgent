@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+from collections import Counter
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Callable, Mapping
@@ -626,6 +627,11 @@ class MusicToolExecutor:
                     ok=False,
                     content={"ok": False, "error": error},
                 )
+            source_counts = Counter(
+                str(result.get("source") or "unknown")
+                for result in results
+                if isinstance(result, dict)
+            )
             return ToolExecutionResult(
                 name=name,
                 ok=True,
@@ -633,6 +639,12 @@ class MusicToolExecutor:
                     "ok": True,
                     "query": query.strip(),
                     "count": len(results),
+                    "source_counts": dict(source_counts),
+                    "provider_status": getattr(
+                        results,
+                        "provider_status",
+                        {},
+                    ),
                     "results": results,
                 },
             )

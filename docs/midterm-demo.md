@@ -28,7 +28,7 @@ systemctl is-enabled tuneagent-watch
 
 预期：
 
-- 测试输出 `112 passed`
+- 测试输出 `123 passed`
 - 采集状态显示总轮次大于 0、失败 0
 - 服务输出 `active` 和 `enabled`
 
@@ -49,12 +49,14 @@ systemctl is-enabled tuneagent-watch
 先证明测试不依赖外网：
 
 ```bash
-.venv/bin/python -m pytest -q tests/test_web_fetch.py tests/test_agent_engine.py
+.venv/bin/python -m pytest -q tests/test_tavily_search.py \
+  tests/test_web_fetch.py tests/test_agent_engine.py
 ```
 
 讲解要点：
 
 - `test_web_fetch.py` 使用固定 HTML 与 Fake HTTP 响应，验证标题/正文提取、脚本剔除、截断、HTTP/JSON 错误、非法协议和私网拦截；
+- `test_tavily_search.py` 使用 Mock 响应验证 Tavily 鉴权、额度、429、超时、三源融合和 URL 去重；
 - Agent 测试使用 Scripted LLM，按“搜索 → 抓取 → 最终回答”执行三轮，断言 URL 被传入抓取工具、正文被作为 `tool` 消息回传模型；
 - 这里没有请求真实 Bing 或真实网页，因此只说明工具逻辑可重复，不把它称为在线搜索结果。
 
@@ -75,11 +77,14 @@ systemctl is-enabled tuneagent-watch
 预期调用顺序：
 
 1. 模型聊天并判断需要最新公开资料；
-2. `TOOL_STARTED web_search`；内部并发请求 Bing RSS 与 DuckDuckGo HTML，按 URL 融合并给每条结果标注 `source`；
-3. 如果只有 Bing 或 DuckDuckGo 其中一路成功，另一路的失败不会中断检索；
+2. `TOOL_STARTED web_search`；配置 Tavily 时内部并发请求 Tavily、Bing RSS 与 DuckDuckGo HTML，按 URL 融合并给每条结果标注 `source`；
+3. CLI 来源计数只统计真实返回结果的 Provider，例如“Tavily 3，Bing 2；DuckDuckGo 不可用”；
 4. 模型从结果中选择 URL，触发 `TOOL_STARTED web_fetch`；
 5. 界面显示“已读取网页正文”；
 6. 最终回答依据正文概括，并保留可点击来源。
+
+Web 助手一般最多执行 2 次搜索和 2 次抓取。403/404 后不会重复抓同一 URL，
+最多换一个更相关结果；正文仍不可用时应基于摘要回答并明确“未读取正文”。
 
 现场记录以下事实，不预先填写成功结果：
 
@@ -94,7 +99,7 @@ systemctl is-enabled tuneagent-watch
 如果 `web_fetch` 失败，应看到明确错误或“未获取到正文”的说明，模型不能拿搜索摘要冒充原文。
 如果模型 API 或外网不稳定，直接切换到下面的离线可重复演示，并如实说明在线链路本次未完成。
 
-#### 2026-11-29 在线验收记录
+#### 2026-11-29 历史在线验收记录（旧版循环上限）
 
 基线提交为 `9588133`。在真实源仓库交互 shell 中使用已配置的 DeepSeek Key
 启动 CLI，而不是 Codex 工具沙箱：
@@ -139,6 +144,9 @@ CLI 实际工具调用序列：
 
 针对在线模型不可用的边界，代码会明确提示 `web_search/web_fetch` 无法执行且没有产生
 在线来源，不再展示误导性的空音乐结果。
+
+当前版本已将 Web 工具轮次默认值调整为最多 6 轮，且每次请求最多 2 次搜索和
+2 次抓取；上表是引入该限制前的历史链路记录，新验收应按当前预算重新执行。
 
 ### 3:00–4:00 单次命令模式：音乐搜索 + 清洗
 
@@ -199,7 +207,7 @@ systemctl is-enabled tuneagent-watch
 
 说明：
 
-- 112 个测试全部离线，不依赖真实网络；
+- 123 个测试全部离线，不依赖真实网络；
 - 覆盖 Agent 回退、搜索→抓取→回答、多搜索后端融合、收费标签与账号权限、多首下载、网页正文解析与私网防护、网易云适配、清洗、UI、采集和调度；
 - 采集测试使用临时 SQLite 和 fake 数据源，不会污染演示数据。
 

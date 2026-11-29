@@ -30,7 +30,7 @@ TuneAgent 要解决两件事：
         v
   MusicToolExecutor
         ├─> NeteaseAdapter / MockNeteaseAdapter
-        ├─> platforms/web_search.py（Bing RSS + DuckDuckGo HTML 融合）
+        ├─> platforms/web_search.py（Tavily + Bing + DuckDuckGo 融合）
         ├─> platforms/web_fetch.py（HTTP(S) 正文读取与安全校验）
         └─> RealNeteaseDownloader（可选，Cookie + 用户确认）
         │
@@ -60,7 +60,7 @@ TuneAgent 要解决两件事：
 | `tuneagent/platforms/netease.py` | 网易云公开搜索接口适配 |
 | `tuneagent/platforms/mock.py` | 本地 fixture 适配器，供离线演示和测试 |
 | `tuneagent/platforms/real_download.py` | 账号标准音质权限检测、受控下载、原子写入、SHA-256 清单 |
-| `tuneagent/platforms/web_search.py` | 并发查询 Bing RSS 与 DuckDuckGo HTML，解析、去重并标注来源 |
+| `tuneagent/platforms/web_search.py` | 并发融合 Tavily、Bing RSS 与 DuckDuckGo HTML，规范化 URL、去重并标注来源 |
 | `tuneagent/platforms/web_fetch.py` | 抓取公开静态网页，校验 URL/DNS/重定向，提取标题和可见正文 |
 | `tuneagent/cleaning/models.py` | 平台无关的 `Song` 模型 |
 | `tuneagent/cleaning/pipeline.py` | 去重、免费/VIP/付费统计、all/free/playable 筛选和清洗报告 |
@@ -100,11 +100,17 @@ TuneAgent 要解决两件事：
 
 需要实时公开资料时，Agent 使用标准 OpenAI 工具调用完成两段式链路：
 
-1. 模型调用 `web_search(query, max_results)`；工具并发查询 Bing RSS 和 DuckDuckGo HTML，每个后端有独立超时与重试；
-2. 两路结果按稳定顺序交错合并，以 URL 去重并保留首次出现，每条结果写入 `source`；单后端失败时照常返回另一路结果；
-3. 模型获得标题、URL、摘要、发布时间和来源，需要正文依据时选 URL 调用 `web_fetch(url, max_chars)`；
-4. 抓取工具校验地址和 DNS 后发出 HTTP(S) 请求，提取页面标题和可见正文；
-5. 结构化正文以 `tool` 消息回传模型，模型据此回答并保留来源链接。
+1. 配置 `TAVILY_API_KEY` 时，`web_search(query, max_results)` 并发查询 Tavily Search、Bing RSS 和 DuckDuckGo HTML；没有 Key 或 `TAVILY_ENABLED=false` 时只查询后两者；
+2. 各后端有独立超时和有限重试。Tavily 的 401/400/432/433 属于不可重试错误，网络超时和 429 最多重试一次；
+3. 结果 URL 统一协议与主机大小写、默认端口、末尾斜杠，移除常见跟踪参数，再按 URL 去重；Tavily 有 score 时按其自身分数优先，Bing 和 DuckDuckGo 交错补足；
+4. 每条结果保留真实 `source`，同一 URL 的其他来源记录在 `sources`；不同 Provider 的分数不互相比较；
+5. 模型获得标题、URL、摘要、发布时间和来源，需要正文依据时选 URL 调用 `web_fetch(url, max_chars)`；
+6. 抓取工具校验地址和 DNS 后发出 HTTP(S) 请求，提取页面标题和可见正文；
+7. 结构化正文以 `tool` 消息回传模型，模型据此回答并保留来源链接。
+
+Web 工具循环默认最多 6 轮；每轮对话一般最多 2 次搜索和 2 次抓取。
+同一 URL 不会重复抓取，工具预算耗尽后利用已有摘要给出有限回答并说明
+“未读取正文”，而不是只报告循环超限。
 
 `web_fetch` 的边界：
 
@@ -186,7 +192,7 @@ TS 骨架中的 `apps/cli` 保留了一个可选桥接壳，可以转调 Python 
 python -m pytest -q
 ```
 
-当前 112 个测试通过，全部使用本地 fixtures、Fake HTTP 响应、Mock 适配器、Fake 数据源和临时 SQLite。
+当前 123 个测试通过，全部使用本地 fixtures、Fake HTTP 响应、Mock 适配器、Fake 数据源和临时 SQLite。
 
 ## 10. 设计取舍与限制
 
