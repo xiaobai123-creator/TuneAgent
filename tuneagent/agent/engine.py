@@ -27,6 +27,11 @@ _OFFLINE_DOWNLOAD_PATTERN = re.compile(
     r"^\s*(?:/download|下载)\s+(\d+)\s*$",
     re.IGNORECASE,
 )
+_OFFLINE_WEB_PATTERN = re.compile(
+    r"(?:网页|联网|新闻|实时信息|原文|来源链接|公开资料|"
+    r"官方(?:发布|文档|网站)|https?://)",
+    re.IGNORECASE,
+)
 
 SYSTEM_PROMPT = """你是 TuneAgent，一个中文音乐搜索、下载与公开网页资料助手。
 
@@ -300,6 +305,16 @@ class AgentEngine:
         emit: Callable[..., None],
         confirm_download: ConfirmationHandler | None,
     ) -> str:
+        if _OFFLINE_WEB_PATTERN.search(user_text):
+            text = (
+                "当前为离线规则模式，无法执行真实网页搜索或正文抓取。"
+                "web_search/web_fetch 需要可用的在线模型和外部网络；"
+                "请恢复网络后重试。本次没有产生在线来源。"
+            )
+            emit(EventKind.ERROR, text)
+            emit(EventKind.ASSISTANT_MESSAGE, text)
+            return text
+
         download_match = _OFFLINE_DOWNLOAD_PATTERN.match(user_text)
         if download_match:
             song_id = int(download_match.group(1))

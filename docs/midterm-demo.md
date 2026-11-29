@@ -28,7 +28,7 @@ systemctl is-enabled tuneagent-watch
 
 预期：
 
-- 测试输出 `93 passed`
+- 测试输出 `94 passed`
 - 采集状态显示总轮次大于 0、失败 0
 - 服务输出 `active` 和 `enabled`
 
@@ -93,6 +93,52 @@ systemctl is-enabled tuneagent-watch
 如果 `web_fetch` 失败，应看到明确错误或“未获取到正文”的说明，模型不能拿搜索摘要冒充原文。
 如果模型 API 或外网不稳定，直接切换到下面的离线可重复演示，并如实说明在线链路本次未完成。
 
+#### 2026-11-29 在线验收记录
+
+基线提交为 `9588133`。在真实源仓库交互 shell 中使用已配置的 DeepSeek Key
+启动 CLI，而不是 Codex 工具沙箱：
+
+```bash
+printf '请搜索 Python 最新稳定版的官方发布说明，读取原文，概括三项变化并附来源链接。\n/exit\n' \
+  | .venv/bin/python scripts/interactive_cli.py
+```
+
+CLI 实际工具调用序列：
+
+```text
+>> 调用工具：web_search
+已检索到 5 条网页结果
+>> 调用工具：web_search
+已检索到 5 条网页结果
+>> 调用工具：web_fetch
+已读取网页正文：Download Python | Python.org
+>> 调用工具：web_fetch
+已读取网页正文：What’s new in Python 3.15 — Python 3.15.2 documentation
+>> 调用工具：web_fetch
+已读取网页正文：Python Release Python 3.15.2 | Python.org
+```
+
+随后使用同一真实 `AgentEngine` 导出工具参数，实际抓取结果如下：
+
+| 工具 | 请求 URL | 最终 URL | 页面标题 | 结果 |
+| --- | --- | --- | --- | --- |
+| `web_fetch` | `https://docs.python.org/zh-cn/` | `https://docs.python.org/zh-cn/3/` | `Python 3.15.2 documentation` | 正文成功，未截断 |
+| `web_fetch` | `https://www.python.org/downloads/` | `https://www.python.org/downloads/` | `Download Python | Python.org` | 正文成功，已截断 |
+| `web_fetch` | `https://docs.python.org/zh-cn/3/whatsnew/3.15.html` | `https://docs.python.org/zh-cn/3/whatsnew/3.15.html` | `Python 3.15 有什么新变化 — Python 3.15.2 文档` | 正文成功，已截断 |
+
+最终回答依据抓取正文概括 PEP 810、PEP 814 和 PEP 799，并保留以下可点击来源：
+
+- <https://docs.python.org/3/whatsnew/3.15.html>
+- <https://www.python.org/downloads/release/python-3152/>
+- <https://www.python.org/downloads/>
+
+`www.python.org/downloads/` 页面在未执行 JavaScript 时显示了回退提示，但版本号和日期表格
+仍正常出现在抓取正文中；该限制已在最终回答中如实说明。本次链路未使用 Mock、fixture
+或搜索摘要代替正文。
+
+针对在线模型不可用的边界，代码会明确提示 `web_search/web_fetch` 无法执行且没有产生
+在线来源，不再展示误导性的空音乐结果。
+
 ### 3:00–4:00 单次命令模式：音乐搜索 + 清洗
 
 这条命令默认使用本地 Mock 数据，不依赖网络和 API Key，适合稳定演示：
@@ -152,7 +198,7 @@ systemctl is-enabled tuneagent-watch
 
 说明：
 
-- 93 个测试全部离线，不依赖真实网络；
+- 94 个测试全部离线，不依赖真实网络；
 - 覆盖 Agent 回退、搜索→抓取→回答、网页正文解析与私网防护、网易云适配、清洗、下载、Web 搜索、UI、采集和调度；
 - 采集测试使用临时 SQLite 和 fake 数据源，不会污染演示数据。
 

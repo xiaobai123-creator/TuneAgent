@@ -191,6 +191,23 @@ class AgentEngineTests(unittest.TestCase):
         self.assertEqual(len(search_events[0].data["songs"]), 5)
         self.assertIn("最终 Top 5", result.final_text)
 
+    def test_offline_web_request_does_not_fall_back_to_music(self) -> None:
+        tools = MusicToolExecutor(PROJECT_ROOT, adapter_mode="mock")
+        engine = AgentEngine(None, tools)
+        events = []
+
+        result = engine.run_turn(
+            "搜索 Python 最新稳定版的官方发布说明，读取原文并附来源链接",
+            event_sink=events.append,
+        )
+
+        self.assertIn("web_search/web_fetch", result.final_text)
+        self.assertIn("没有产生在线来源", result.final_text)
+        self.assertFalse(
+            any(event.kind == EventKind.SEARCH_RESULT for event in events)
+        )
+        self.assertTrue(any(event.kind == EventKind.ERROR for event in events))
+
     def test_online_engine_executes_tool_call_and_returns_final_text(self) -> None:
         tools = MusicToolExecutor(PROJECT_ROOT, adapter_mode="mock")
         llm = ScriptedLLM()
