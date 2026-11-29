@@ -62,7 +62,7 @@ class RunOutcome:
         return (
             f"采集成功（run #{self.run_id}）：原始 {counts.raw_count} -> "
             f"去重 {counts.dedup_count} -> 有效 {counts.valid_count}"
-            f"（可用 {counts.available_count}）；新上榜 {counts.new_count}，"
+            f"（免费 {counts.available_count}）；新上榜 {counts.new_count}，"
             f"首次发现 {counts.first_seen_count}，掉榜 {counts.dropped_count}，"
             f"排名上升 {counts.rank_up_count}，下降 {counts.rank_down_count}"
         )

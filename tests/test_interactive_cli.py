@@ -18,6 +18,7 @@ from interactive_cli import (  # noqa: E402
     availability_label,
     display_download_path,
     interactive_login,
+    permission_label,
     render_event,
 )
 from tuneagent.agent.events import AgentEvent, EventKind  # noqa: E402
@@ -25,10 +26,13 @@ from tuneagent.agent.events import AgentEvent, EventKind  # noqa: E402
 
 class InteractiveCLITests(unittest.TestCase):
     def test_availability_labels(self) -> None:
-        self.assertEqual(availability_label(0)[0], "✅ 免费可下")
-        self.assertEqual(availability_label(1)[0], "✅ 免费可下")
-        self.assertEqual(availability_label(8)[0], "🔒 VIP受限")
-        self.assertEqual(availability_label(None)[0], "❔ 状态未知")
+        self.assertEqual(availability_label(0)[0], "免费")
+        self.assertEqual(availability_label(1)[0], "VIP 歌曲")
+        self.assertEqual(availability_label(4)[0], "付费专辑")
+        self.assertEqual(availability_label(8)[0], "VIP/版权受限")
+        self.assertEqual(availability_label(None)[0], "权限未知")
+        self.assertEqual(permission_label("not_checked")[0], "未检测")
+        self.assertEqual(permission_label("restricted")[0], "当前账号不可下载")
 
     def test_download_path_is_relative_and_posix_style(self) -> None:
         path = PROJECT_ROOT / "downloads" / "song.mp3"

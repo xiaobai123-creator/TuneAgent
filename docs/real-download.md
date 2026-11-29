@@ -15,6 +15,17 @@ The downloader never logs the cookie or the resolved audio URL. It requests
 standard-quality MP3 only, writes audio atomically, and records a sidecar
 manifest without credentials.
 
+## Account access checks
+
+`check_song_access(song_ids)` checks up to 10 songs with the current account's
+standard-quality URL endpoint. It returns only `accessible`, `restricted`,
+`not_logged_in`, or `error`, plus the platform `code`/`fee` when available. It
+does not request audio bytes, return temporary audio URLs, or expose cookies.
+
+Login state is not proof of VIP access, and the `fee` field is not proof that a
+particular account can download a song. Use the access check for the current
+account; never infer VIP status from `fee`.
+
 ## Cookie configuration
 
 Preferred option: create a protected cookie file.

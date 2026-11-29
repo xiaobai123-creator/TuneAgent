@@ -66,9 +66,11 @@ class FakeNeteaseClient:
         }
         self.audio_chunks = audio_chunks or [b"ID3", b"\x04\x00", b"\x00" * 64]
         self.encoded_requests: list[dict[str, Any]] = []
+        self.get_calls: list[str] = []
 
     def get(self, url: str, **kwargs: Any) -> FakeResponse:
         del kwargs
+        self.get_calls.append(url)
         if url == DEFAULT_ACCOUNT_URL:
             return FakeResponse(self.account_payload)
         return FakeResponse(
@@ -160,9 +162,56 @@ class RealNeteaseDownloaderTests(unittest.TestCase):
             }
         )
         downloader = RealNeteaseDownloader(client=client)
-        with self.assertRaisesRegex(AccessRestrictedError, "VIP"):
+        with self.assertRaisesRegex(AccessRestrictedError, "不能下载"):
             with tempfile.TemporaryDirectory() as temporary_directory:
                 downloader.download(12345, temporary_directory)
+
+    def test_song_access_check_does_not_request_audio(self) -> None:
+        client = FakeNeteaseClient(
+            url_payload={
+                "code": 200,
+                "data": [
+                    {
+                        "id": 101,
+                        "code": 200,
+                        "fee": 0,
+                        "url": "https://audio.test/101.mp3",
+                    },
+                    {
+                        "id": 202,
+                        "code": -110,
+                        "fee": 1,
+                        "url": None,
+                    },
+                ],
+            }
+        )
+        downloader = RealNeteaseDownloader(client=client)
+
+        results = downloader.check_song_access([101, 202])
+
+        self.assertTrue(results[0].accessible)
+        self.assertEqual(results[0].status, "accessible")
+        self.assertFalse(results[1].accessible)
+        self.assertEqual(results[1].status, "restricted")
+        self.assertEqual(results[1].code, -110)
+        self.assertEqual(results[1].fee, 1)
+        self.assertEqual(client.get_calls, [DEFAULT_ACCOUNT_URL])
+        serialized = json.dumps([item.to_dict() for item in results])
+        self.assertNotIn("audio.test", serialized)
+        self.assertNotIn("MUSIC_U", serialized)
+
+    def test_expired_cookie_stops_access_check_before_audio(self) -> None:
+        client = FakeNeteaseClient(
+            account_payload={"code": 200, "account": None}
+        )
+        downloader = RealNeteaseDownloader(client=client)
+
+        with self.assertRaisesRegex(CookieExpiredError, "Cookie"):
+            downloader.check_song_access([101, 202])
+
+        self.assertEqual(client.get_calls, [DEFAULT_ACCOUNT_URL])
+        self.assertEqual(client.encoded_requests, [])
 
 
 if __name__ == "__main__":

@@ -136,4 +136,10 @@ The model can only pass a numeric song ID to `download_song`. The terminal
 requests confirmation before the controlled downloader runs. Cookie values and
 resolved audio URLs are never included in tool results or manifests.
 
+Searches default to `availability=all`. Use `free` only when the user asks for
+free tracks, and `playable` when they explicitly ask what the current account
+can download. `playable` requires a valid cookie and a real access check; it
+does not infer access from `fee`. Multi-song requests are resolved to separate
+song IDs and confirmed one by one.
+
 Only download songs that your own account is legitimately allowed to access.

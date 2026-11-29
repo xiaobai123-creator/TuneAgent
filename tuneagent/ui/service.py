@@ -11,7 +11,16 @@ from tuneagent.platforms.base import AdapterError, PlatformAdapter
 from tuneagent.platforms.mock import MockNeteaseAdapter
 
 DEFAULT_PLATFORM_LABEL = "网易云 Mock"
-RESULT_HEADERS = ("序号", "歌名", "歌手", "专辑", "时长", "fee")
+RESULT_HEADERS = (
+    "序号",
+    "歌名",
+    "歌手",
+    "专辑",
+    "时长",
+    "fee",
+    "收费属性",
+    "账号权限",
+)
 
 
 @dataclass(frozen=True, slots=True)
@@ -74,11 +83,14 @@ def _report_markdown(result_report: CleaningReport, candidate_count: int) -> str
 |---|---:|
 | 原始候选 | {result_report.raw_count} |
 | 去重后 | {result_report.deduplicated_count} |
-| 可用歌曲 | {result_report.available_count} |
+| 免费歌曲 | {result_report.free_count} |
+| VIP 歌曲 | {result_report.vip_count} |
+| 付费专辑 | {result_report.paid_count} |
+| 费用未知 | {result_report.unknown_fee_count} |
 | 最终结果 | {result_report.final_count} |
 
 - 重复记录：{result_report.duplicate_count}
-- 不可用记录：{result_report.unavailable_count}
+- 权限未检测：{result_report.permission_unknown_count}
 - 候选请求数量：{candidate_count}
 
 ### 排序依据
@@ -123,6 +135,8 @@ def run_search(
             song.album or "未知专辑",
             format_duration(song.duration_ms),
             song.fee if song.fee is not None else "-",
+            song.fee_label,
+            "未检测",
         ]
         for index, song in enumerate(result.songs, start=1)
     ]
@@ -145,8 +159,8 @@ def run_search(
             success=False,
             rows=[],
             status_markdown=(
-                "### 没有可用歌曲\n\n"
-                "候选歌曲可能都是 VIP、付费或费用状态未知。"
+                "### 没有搜索结果\n\n"
+                "当前筛选条件下没有可展示歌曲。"
             ),
             report_markdown=report_markdown,
             intent=intent,
@@ -156,14 +170,15 @@ def run_search(
     shortfall = ""
     if result.report.final_count < result.report.target_limit:
         shortfall = (
-            f" 当前仅有 {result.report.final_count} 首可用歌曲，"
+            f" 当前仅有 {result.report.final_count} 首歌曲，"
             f"少于目标 {result.report.target_limit} 首。"
         )
     return UIResult(
         success=True,
         rows=rows,
         status_markdown=(
-            f"### 搜索完成\n\n已返回 {result.report.final_count} 首可用歌曲。"
+            f"### 搜索完成\n\n已返回 {result.report.final_count} 首歌曲，"
+            "账号下载权限未检测。"
             f"{shortfall}"
         ),
         report_markdown=report_markdown,

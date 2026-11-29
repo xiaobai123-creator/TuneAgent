@@ -6,24 +6,26 @@ TuneAgent 是一个面向“数据爬虫与清洗”课程的本地 Agent。它�
 
 ## 现在能做什么
 
-- **自然语言搜索**：输入“国风 按热度 前15”，Agent 调用搜索工具，返回清洗后的可播放歌曲。
-- **数据清洗**：按歌曲 ID 和“标准化标题 + 歌手”去重，过滤 VIP/不可用歌曲，统计缺失字段和清洗漏斗。
+- **自然语言搜索**：输入“国风 按热度 前15”，Agent 调用搜索工具，默认返回完整结果，并分别展示收费属性和账号权限。
+- **数据清洗**：按歌曲 ID 和“标准化标题 + 歌手”去重、排序并统计免费/VIP/付费；不再把收费歌曲默认丢弃。
 - **联网搜索**：并发融合 Bing RSS 与 DuckDuckGo HTML 两个后端，按 URL 去重；单后端失败时自动降级，结果标注 `source` 并保留来源链接。
 - **网页正文读取**：Agent 可把搜索得到的 URL 交给 `web_fetch`，读取公开静态网页正文；支持标题提取、脚本剔除、正文截断，并阻止访问本机、私网和云元数据地址。
-- **受控下载**：使用自己的网易云 Cookie，只下载标准音质 MP3，终端二次确认，不绕过 VIP 或版权限制。
+- **账号权限检测**：复用标准音质歌曲地址接口逐首检查当前账号权限，只返回状态，不下载音频、不暴露临时 URL。
+- **受控下载**：使用自己的网易云 Cookie，只下载标准音质 MP3；多首歌逐首确认、逐首汇报，不绕过 VIP 或版权限制。
 - **24 小时采集**：定时抓取网易云新歌榜，保存原始 JSON、歌曲档案、每轮榜单快照和质量报告。
 - **跨批次对比**：统计新上榜、掉榜、排名上升/下降，并保留上一轮成功快照。
 - **可选 Web UI**：Gradio 界面用于演示搜索和清洗漏斗，目前使用离线 Mock 数据。
-- **离线测试**：97 个测试，不依赖真实网络和模型 API。
+- **离线测试**：110 个测试，不依赖真实网络和模型 API。
 
 ## 当前工具与真实运行边界
 
 | 工具 | 作用 | 真实运行边界 |
 | --- | --- | --- |
-| `search_music` | 搜索网易云音乐并执行清洗 | 优先请求网易云公开搜索；不可用时自动回退本地 Mock，并在结果中说明 |
+| `search_music` | 搜索网易云音乐并执行清洗 | `availability=all` 默认展示全部，`free` 仅 fee=0，`playable` 必须实际检测当前账号权限 |
+| `check_song_access` | 检查最多 10 首歌的标准音质权限 | 只检查权限，不下载音频，不返回临时音频 URL 或 Cookie |
 | `web_search` | 融合 Bing RSS 与 DuckDuckGo HTML 搜索公开网页 | 两个后端真实并发请求、独立超时；单源失败不影响另一源，全部失败才返回错误 |
 | `web_fetch` | 读取搜索结果的网页正文 | 真实请求公开 HTTP(S) 静态页面；不执行 JavaScript，不启动浏览器，不访问私网 |
-| `download_song` | 下载用户有权访问的歌曲 | 真实下载，需要用户自己的 Cookie 和终端二次确认 |
+| `download_song` | 下载用户有权访问的歌曲 | 真实下载，需要用户自己的 Cookie；多首请求逐项调用并逐首确认 |
 
 交互式 Agent 的典型链路是：用户请求 → 模型判断是否需要实时资料 →
 `web_search` 获取标题和 URL → `web_fetch` 读取正文 → 模型依据正文回答并保留来源。
@@ -138,7 +140,7 @@ python scripts/run_watch.py
 
 - 保存原始榜单 JSON，并按内容哈希去重；
 - 解析成歌曲记录，统计无法解析、时长非法、缺失字段；
-- 统计免费可用、VIP/付费、专辑/时长/歌手/费用缺失；
+- 统计免费、VIP/付费、专辑/时长/歌手/费用缺失；
 - 与上一轮成功快照对比，记录新上榜、掉榜、排名变化；
 - 失败时按 300 秒 → 3600 秒退避，并且不覆盖上一轮成功快照。
 
@@ -186,7 +188,7 @@ profiles/minimal
 | --- | --- |
 | Agent Loop | `tuneagent/agent/engine.py` |
 | LLM Provider | `tuneagent/agent/llm_client.py` |
-| Tool Registry | `tuneagent/agent/tool_executor.py`（含 `search_music`、`web_search`、`web_fetch`、`download_song`） |
+| Tool Registry | `tuneagent/agent/tool_executor.py`（含 `search_music`、`check_song_access`、`web_search`、`web_fetch`、`download_song`） |
 | Web Provider | `tuneagent/platforms/web_search.py` 和 `tuneagent/platforms/web_fetch.py` |
 | 平台适配 | `tuneagent/platforms/netease.py` |
 | 清洗管线 | `tuneagent/cleaning/pipeline.py` |
@@ -205,7 +207,7 @@ python -m pip install -e ".[all]"
 python -m pytest -q
 ```
 
-当前全量离线测试 **97 个通过**，覆盖 Agent 回退、搜索→抓取→回答工具循环、多搜索后端融合、网页解析与 SSRF 边界、网易云适配、清洗管线、Cookie、下载、UI 服务、24 小时采集与调度。测试使用本地 fixtures、Fake HTTP 响应和临时 SQLite，不会访问真实网络。
+当前全量离线测试 **110 个通过**，覆盖 Agent 回退、搜索→抓取→回答工具循环、多搜索后端融合、收费标签与权限筛选、多首下载、网页解析与 SSRF 边界、网易云适配、清洗管线、Cookie、下载、UI 服务、24 小时采集与调度。测试使用本地 fixtures、Fake HTTP 响应和临时 SQLite，不会访问真实网络。
 
 可重复的网页工具验收命令：
 

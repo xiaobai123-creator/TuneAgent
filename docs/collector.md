@@ -276,7 +276,7 @@ SELECT * FROM source_state;
 
 ```json
 {
-  "summary": "原始 8 条 -> 去重后 5 条 -> 有效 4 条（可用 2，VIP/付费 2，无效 3）",
+  "summary": "原始 8 条 -> 去重后 5 条 -> 有效 4 条（免费 1，收费/VIP 3，无效 3）",
   "raw_count": 8,
   "parsed_count": 6,
   "deduplicated_count": 5,
@@ -287,8 +287,8 @@ SELECT * FROM source_state;
   "invalid_duration_count": 1,
   "invalid_count": 3,
   "invalid_rate": 0.375,
-  "available_count": 2,
-  "vip_count": 2
+  "available_count": 1,
+  "vip_count": 3
 }
 ```
 
@@ -300,8 +300,8 @@ SELECT * FROM source_state;
 - `deduplicated_count`：解析成功且去重后的数量。
 - `invalid_duration_count`：时长为 `0` 或负数的记录，直接丢弃。
 - `valid_count`：进入数据库的有效歌曲数。
-- `available_count`：`fee in (0, 1)`，可正常播放的歌曲数。
-- `vip_count`：有 `fee` 字段但不属于免费范围的歌曲数；保留在库中用于分析，但不会被推荐。
+- `available_count`：历史字段名，当前表示 `fee=0` 的免费歌曲数，不代表账号下载权限。
+- `vip_count`：有 `fee` 字段且不是 `fee=0` 的收费/VIP 歌曲数；采集器保留这些记录用于榜单分析。
 - `missing_*_count` / `missing_*_rate`：有效歌曲中专辑、时长、歌手、`fee` 缺失的数量与比例。
 
 注意：缺失字段统计只针对最终有效歌曲。例如时长非法的歌曲已经被丢弃，不会再计入「缺失 `fee`」。

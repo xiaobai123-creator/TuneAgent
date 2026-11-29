@@ -4,7 +4,7 @@ import json
 import unittest
 from pathlib import Path
 
-from tuneagent.cleaning.models import Song
+from tuneagent.cleaning.models import Song, fee_label
 from tuneagent.cleaning.pipeline import CleaningPipeline
 
 CLEANED_FIXTURE_PATH = (
@@ -51,7 +51,7 @@ class CleaningPipelineTests(unittest.TestCase):
         self.assertEqual(result.report.deduplicated_count, 2)
         self.assertEqual(result.report.duplicate_count, 2)
 
-    def test_filters_vip_paid_and_unknown_fee_tracks(self) -> None:
+    def test_default_keeps_vip_paid_and_unknown_fee_tracks(self) -> None:
         songs = [
             make_song(10, "免费 0", fee=0),
             make_song(20, "免费 1", fee=1),
@@ -61,9 +61,33 @@ class CleaningPipelineTests(unittest.TestCase):
 
         result = self.pipeline.run(songs, sort_by="hot", limit=15)
 
-        self.assertEqual([song.id for song in result.songs], [10, 20])
-        self.assertEqual(result.report.available_count, 2)
-        self.assertEqual(result.report.unavailable_count, 2)
+        self.assertEqual([song.id for song in result.songs], [10, 20, 30, 40])
+        self.assertEqual(result.report.free_count, 1)
+        self.assertEqual(result.report.vip_count, 2)
+        self.assertEqual(result.report.paid_count, 0)
+        self.assertEqual(result.report.unknown_fee_count, 1)
+        self.assertEqual(result.report.permission_unknown_count, 4)
+        self.assertEqual(result.report.availability, "all")
+
+    def test_free_filter_keeps_only_fee_zero(self) -> None:
+        songs = [
+            make_song(10, "免费", fee=0),
+            make_song(20, "VIP", fee=1),
+            make_song(30, "付费专辑", fee=4),
+            make_song(40, "受限", fee=8),
+            make_song(50, "未知", fee=None),
+        ]
+
+        result = self.pipeline.run(
+            songs,
+            sort_by="hot",
+            limit=15,
+            availability="free",
+        )
+
+        self.assertEqual([song.id for song in result.songs], [10])
+        self.assertEqual(result.report.final_count, 1)
+        self.assertEqual(result.report.permission_unknown_count, 1)
 
     def test_reports_counts_and_applies_final_limit(self) -> None:
         songs = [
@@ -73,7 +97,11 @@ class CleaningPipelineTests(unittest.TestCase):
 
         result = self.pipeline.run(songs, sort_by="hot", limit=3)
 
-        self.assertEqual(result.report.summary(), "原始 5 条 -> 去重后 5 条 -> 可用 5 条 -> 最终 Top 3")
+        self.assertEqual(
+            result.report.summary(),
+            "原始 5 条 -> 去重后 5 条 -> 免费 5 / VIP 0 / 付费 0"
+            " / 费用未知 0 -> 权限未检测 3 -> 最终 Top 3",
+        )
         self.assertEqual([song.id for song in result.songs], [1, 2, 3])
         self.assertEqual(result.report.final_count, 3)
 
@@ -93,14 +121,13 @@ class CleaningPipelineTests(unittest.TestCase):
         self.assertIn("歌曲 ID 降序", likes_result.report.sort_metric_name)
         self.assertIn("缺少点赞量", likes_result.report.sort_fallback_reason)
 
-    def test_saved_fixture_contains_only_available_songs(self) -> None:
+    def test_saved_legacy_fixture_does_not_treat_fee_one_as_free(self) -> None:
         payload = json.loads(CLEANED_FIXTURE_PATH.read_text(encoding="utf-8"))
 
         self.assertEqual(payload["report"]["raw_count"], 20)
-        self.assertEqual(payload["report"]["available_count"], 7)
-        self.assertEqual(payload["report"]["final_count"], 7)
         self.assertTrue(payload["songs"])
-        self.assertTrue(all(song["fee"] in {0, 1} for song in payload["songs"]))
+        vip_song = next(song for song in payload["songs"] if song["fee"] == 1)
+        self.assertEqual(fee_label(vip_song["fee"]), "VIP 歌曲")
 
 
 if __name__ == "__main__":

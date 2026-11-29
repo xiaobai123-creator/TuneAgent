@@ -89,6 +89,37 @@ class RealDownloadResult:
     sha256: str
 
 
+@dataclass(frozen=True, slots=True)
+class SongAccessResult:
+    """Account-specific standard-quality access without exposing audio URLs."""
+
+    song_id: int
+    accessible: bool | None
+    status: str
+    message: str = ""
+    code: Any = None
+    fee: int | None = None
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "song_id": self.song_id,
+            "accessible": self.accessible,
+            "status": self.status,
+            "message": self.message,
+            "code": self.code,
+            "fee": self.fee,
+        }
+
+
+@dataclass(frozen=True, slots=True)
+class _SongAddress:
+    song_id: int
+    url: str = ""
+    code: Any = None
+    fee: int | None = None
+    message: str = ""
+
+
 def parse_cookie_header(raw_value: str) -> dict[str, str]:
     """Parse a full Cookie header or a bare MUSIC_U value."""
     value = raw_value.strip()
@@ -262,12 +293,15 @@ class RealNeteaseDownloader:
         """Validate the configured cookie without downloading any audio."""
         self._ensure_logged_in()
 
-    def _resolve_audio_url(self, song_id: int) -> str:
+    def _request_song_addresses(
+        self,
+        song_ids: list[int],
+    ) -> dict[int, _SongAddress]:
         try:
             response = self.client.encoded_post(
                 DEFAULT_SONG_URL_ENDPOINT,
                 {
-                    "ids": json.dumps([song_id]),
+                    "ids": json.dumps(song_ids),
                     "level": "standard",
                     "encodeType": "mp3",
                 },
@@ -285,21 +319,110 @@ class RealNeteaseDownloader:
 
         payload = _response_json(response, stage="歌曲地址接口")
         data = payload.get("data")
-        if not isinstance(data, list) or not data or not isinstance(data[0], dict):
-            raise AccessRestrictedError(f"歌曲 {song_id} 没有可用的下载数据")
+        payload_code = payload.get("code", "unknown")
+        addresses: dict[int, _SongAddress] = {}
+        if isinstance(data, list):
+            for index, item in enumerate(data):
+                if not isinstance(item, dict):
+                    continue
+                raw_song_id = item.get("id")
+                if isinstance(raw_song_id, int) and not isinstance(raw_song_id, bool):
+                    song_id = raw_song_id
+                elif index < len(song_ids):
+                    song_id = song_ids[index]
+                else:
+                    continue
+                audio_url = item.get("url")
+                valid_url = isinstance(audio_url, str) and audio_url.startswith(
+                    ("https://", "http://")
+                )
+                code = item.get("code", payload_code)
+                fee_value = item.get("fee")
+                fee = (
+                    fee_value
+                    if isinstance(fee_value, int)
+                    and not isinstance(fee_value, bool)
+                    else None
+                )
+                message = ""
+                if not valid_url:
+                    message = (
+                        f"歌曲 {song_id} 无可用标准音质地址，"
+                        f"当前账号不能下载（code={code}, fee={fee}）"
+                    )
+                addresses[song_id] = _SongAddress(
+                    song_id=song_id,
+                    url=audio_url if valid_url else "",
+                    code=code,
+                    fee=fee,
+                    message=message,
+                )
 
-        item = data[0]
-        audio_url = item.get("url")
-        if not isinstance(audio_url, str) or not audio_url.startswith(
-            ("https://", "http://")
-        ):
-            code = item.get("code", payload.get("code", "unknown"))
-            fee = item.get("fee", "unknown")
-            raise AccessRestrictedError(
-                f"歌曲 {song_id} 无可用地址，可能受 VIP、地区或版权限制"
-                f"（code={code}, fee={fee}）"
+        for song_id in song_ids:
+            if song_id in addresses:
+                continue
+            addresses[song_id] = _SongAddress(
+                song_id=song_id,
+                code=payload_code,
+                message=(
+                    f"歌曲 {song_id} 的地址接口未返回结果；"
+                    f"当前账号不能下载（code={payload_code}）"
+                ),
             )
-        return audio_url
+        return addresses
+
+    def check_song_access(
+        self,
+        song_ids: Iterable[int],
+    ) -> tuple[SongAccessResult, ...]:
+        """Check account access without requesting or saving audio data."""
+        requested_ids: list[int] = []
+        for song_id in song_ids:
+            if (
+                isinstance(song_id, bool)
+                or not isinstance(song_id, int)
+                or song_id <= 0
+            ):
+                raise ValueError("song_id must be a positive integer")
+            if song_id not in requested_ids:
+                requested_ids.append(song_id)
+        if not requested_ids:
+            raise ValueError("song_ids must not be empty")
+
+        self._ensure_logged_in()
+        addresses = self._request_song_addresses(requested_ids)
+        results: list[SongAccessResult] = []
+        for song_id in requested_ids:
+            address = addresses[song_id]
+            if address.url:
+                results.append(
+                    SongAccessResult(
+                        song_id=song_id,
+                        accessible=True,
+                        status="accessible",
+                        message="当前账号标准音质可下载",
+                        code=address.code,
+                        fee=address.fee,
+                    )
+                )
+            else:
+                results.append(
+                    SongAccessResult(
+                        song_id=song_id,
+                        accessible=False,
+                        status="restricted",
+                        message=address.message,
+                        code=address.code,
+                        fee=address.fee,
+                    )
+                )
+        return tuple(results)
+
+    def _resolve_audio_url(self, song_id: int) -> str:
+        address = self._request_song_addresses([song_id])[song_id]
+        if address.url:
+            return address.url
+        raise AccessRestrictedError(address.message)
 
     def download(
         self,

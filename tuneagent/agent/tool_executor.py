@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import os
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Callable, Mapping
 
@@ -11,16 +11,20 @@ from tuneagent.cleaning.models import Song
 from tuneagent.cleaning.pipeline import (
     CleaningPipeline,
     CleaningReport,
+    SUPPORTED_AVAILABILITY_VALUES,
     SUPPORTED_SORT_VALUES,
 )
 from tuneagent.platforms.base import AdapterError, PlatformAdapter
 from tuneagent.platforms.mock import MockNeteaseAdapter
 from tuneagent.platforms.netease import NeteaseAdapter
 from tuneagent.platforms.real_download import (
+    CookieExpiredError,
+    MissingCredentialsError,
     ProgressCallback,
     RealDownloadError,
     RealDownloadResult,
     RealNeteaseDownloader,
+    SongAccessResult,
 )
 from tuneagent.platforms.web_fetch import (
     DEFAULT_MAX_CHARS,
@@ -34,8 +38,10 @@ SEARCH_TOOL = {
     "function": {
         "name": "search_music",
         "description": (
-            "Search Netease music through TuneAgent, clean the results, and "
-            "return playable songs. Use this whenever the user asks to search."
+            "Search Netease music, deduplicate and classify results. Default "
+            "availability=all keeps free, VIP and paid songs. Use free only "
+            "when the user explicitly wants free tracks; playable checks the "
+            "current account's standard-quality access."
         ),
         "parameters": {
             "type": "object",
@@ -56,12 +62,22 @@ SEARCH_TOOL = {
                     "type": "integer",
                     "minimum": 1,
                     "maximum": 100,
-                    "description": "Maximum number of playable songs to return.",
+                    "description": "Maximum number of songs to return.",
                 },
                 "platform": {
                     "type": "string",
                     "enum": ["netease"],
                     "description": "Music platform. Only netease is enabled.",
+                },
+                "availability": {
+                    "type": "string",
+                    "enum": sorted(SUPPORTED_AVAILABILITY_VALUES),
+                    "default": "all",
+                    "description": (
+                        "all returns the complete deduplicated result; free "
+                        "keeps only fee=0; playable checks current account "
+                        "standard-quality access before filtering."
+                    ),
                 },
             },
             "required": ["keyword", "sort_by", "limit"],
@@ -151,8 +167,35 @@ DOWNLOAD_TOOL = {
     },
 }
 
+CHECK_SONG_ACCESS_TOOL = {
+    "type": "function",
+    "function": {
+        "name": "check_song_access",
+        "description": (
+            "检查当前网易云账号对最多 10 首歌曲的标准音质下载权限。"
+            "只检查权限，不下载音频，不返回临时音频地址或 Cookie。"
+        ),
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "song_ids": {
+                    "type": "array",
+                    "items": {"type": "integer", "minimum": 1},
+                    "minItems": 1,
+                    "maxItems": 10,
+                    "uniqueItems": True,
+                    "description": "要逐首检查权限的网易云歌曲 ID。",
+                }
+            },
+            "required": ["song_ids"],
+            "additionalProperties": False,
+        },
+    },
+}
+
 TOOL_DEFINITIONS = [
     SEARCH_TOOL,
+    CHECK_SONG_ACCESS_TOOL,
     WEB_SEARCH_TOOL,
     WEB_FETCH_TOOL,
     DOWNLOAD_TOOL,
@@ -161,20 +204,74 @@ TOOL_DEFINITIONS = [
 DownloaderFactory = Callable[[], RealNeteaseDownloader]
 
 
+def _permission_label(status: str) -> str:
+    labels = {
+        "not_checked": "未检测",
+        "accessible": "当前账号可下载",
+        "restricted": "当前账号不可下载",
+        "not_logged_in": "未登录/未检测",
+        "error": "检测失败",
+    }
+    return labels.get(status, "未检测")
+
+
+def _access_failure_results(
+    song_ids: list[int],
+    *,
+    status: str,
+    message: str,
+) -> list[dict[str, Any]]:
+    return [
+        SongAccessResult(
+            song_id=song_id,
+            accessible=None,
+            status=status,
+            message=message,
+        ).to_dict()
+        for song_id in song_ids
+    ]
+
+
 @dataclass(frozen=True, slots=True)
 class SearchToolResult:
     songs: tuple[Song, ...]
     report: CleaningReport
     source: str
     fallback_reason: str = ""
+    availability: str = "all"
+    permission_status: str = "not_checked"
+    access_by_song_id: Mapping[int, SongAccessResult] = field(
+        default_factory=dict
+    )
+    error: str = ""
+
+    @property
+    def ok(self) -> bool:
+        return not self.error
 
     def to_tool_content(self) -> dict[str, Any]:
+        songs: list[dict[str, Any]] = []
+        for song in self.songs:
+            payload = song.to_dict()
+            access = self.access_by_song_id.get(song.id)
+            payload["permission_status"] = (
+                access.status if access else self.permission_status
+            )
+            payload["permission_label"] = _permission_label(
+                str(payload["permission_status"])
+            )
+            if access:
+                payload["permission"] = access.to_dict()
+            songs.append(payload)
         return {
-            "ok": True,
+            "ok": self.ok,
+            "error": self.error,
             "source": self.source,
             "fallback_reason": self.fallback_reason,
+            "availability": self.availability,
+            "permission_status": self.permission_status,
             "report": self.report.to_dict(),
-            "songs": [song.to_dict() for song in self.songs],
+            "songs": songs,
         }
 
 
@@ -248,6 +345,7 @@ class MusicToolExecutor:
         limit: int,
         platform: str = "netease",
         *,
+        availability: str = "all",
         prefer_mock: bool = False,
     ) -> SearchToolResult:
         if not isinstance(keyword, str) or not keyword.strip():
@@ -260,6 +358,12 @@ class MusicToolExecutor:
             raise ValueError("limit must be an integer")
         if not 1 <= limit <= 100:
             raise ValueError("limit must be between 1 and 100")
+        if availability not in SUPPORTED_AVAILABILITY_VALUES:
+            supported = ", ".join(sorted(SUPPORTED_AVAILABILITY_VALUES))
+            raise ValueError(
+                f"unsupported availability {availability!r}; "
+                f"expected one of {supported}"
+            )
 
         adapter, source, fallback_reason = self._search_adapter(prefer_mock)
         candidate_limit = min(100, limit * 3)
@@ -274,12 +378,73 @@ class MusicToolExecutor:
             else:
                 raise
 
-        cleaned = CleaningPipeline().run(candidates, sort_by=sort_by, limit=limit)
+        pipeline = CleaningPipeline()
+        access_by_song_id: dict[int, SongAccessResult] = {}
+        permission_status = "not_checked"
+        error = ""
+        if availability == "playable":
+            overview = pipeline.run(
+                candidates,
+                sort_by=sort_by,
+                limit=candidate_limit,
+                availability="all",
+            )
+            requested_ids = [song.id for song in overview.songs]
+            checked_ids: set[int] = set()
+            permitted_ids: set[int] = set()
+            try:
+                if requested_ids:
+                    access_results = self.downloader_factory().check_song_access(
+                        requested_ids
+                    )
+                    for access in access_results:
+                        access_by_song_id[access.song_id] = access
+                        checked_ids.add(access.song_id)
+                        if access.accessible is True:
+                            permitted_ids.add(access.song_id)
+                permission_status = "checked"
+            except MissingCredentialsError as access_error:
+                permission_status = "not_logged_in"
+                error = (
+                    f"{access_error}；无法检测当前账号权限，"
+                    "playable 筛选未执行"
+                )
+            except CookieExpiredError as access_error:
+                permission_status = "not_logged_in"
+                error = (
+                    f"{access_error}；无法检测当前账号权限，"
+                    "playable 筛选未执行"
+                )
+            except (OSError, RealDownloadError, ValueError) as access_error:
+                permission_status = "error"
+                error = (
+                    f"账号权限检测失败：{access_error}；"
+                    "playable 筛选未执行"
+                )
+            cleaned = pipeline.run(
+                candidates,
+                sort_by=sort_by,
+                limit=limit,
+                availability="playable",
+                permitted_song_ids=permitted_ids,
+                permission_checked_song_ids=checked_ids,
+            )
+        else:
+            cleaned = pipeline.run(
+                candidates,
+                sort_by=sort_by,
+                limit=limit,
+                availability=availability,
+            )
         return SearchToolResult(
             songs=cleaned.songs,
             report=cleaned.report,
             source=source,
             fallback_reason=fallback_reason,
+            availability=availability,
+            permission_status=permission_status,
+            access_by_song_id=access_by_song_id,
+            error=error,
         )
 
     def download_song(
@@ -323,6 +488,54 @@ class MusicToolExecutor:
             "message": "网易云 Cookie 有效，账号已登录",
         }
 
+    def check_song_access(self, song_ids: list[int]) -> dict[str, Any]:
+        if (
+            not isinstance(song_ids, list)
+            or not 1 <= len(song_ids) <= 10
+        ):
+            raise ValueError("song_ids 必须包含 1 到 10 个歌曲 ID")
+        normalized_ids: list[int] = []
+        for song_id in song_ids:
+            if (
+                isinstance(song_id, bool)
+                or not isinstance(song_id, int)
+                or song_id <= 0
+            ):
+                raise ValueError("song_ids 中的每一项都必须是正整数")
+            if song_id not in normalized_ids:
+                normalized_ids.append(song_id)
+
+        try:
+            results = self.downloader_factory().check_song_access(normalized_ids)
+        except (MissingCredentialsError, CookieExpiredError) as error:
+            return {
+                "ok": False,
+                "status": "not_logged_in",
+                "error": str(error),
+                "results": _access_failure_results(
+                    normalized_ids,
+                    status="not_logged_in",
+                    message=str(error),
+                ),
+            }
+        except (OSError, RealDownloadError, ValueError) as error:
+            return {
+                "ok": False,
+                "status": "error",
+                "error": str(error),
+                "results": _access_failure_results(
+                    normalized_ids,
+                    status="error",
+                    message=str(error),
+                ),
+            }
+        return {
+            "ok": True,
+            "status": "checked",
+            "error": "",
+            "results": [result.to_dict() for result in results],
+        }
+
     def execute(
         self,
         name: str,
@@ -337,24 +550,39 @@ class MusicToolExecutor:
             sort_by = arguments.get("sort_by", "hot")
             limit = arguments.get("limit", 15)
             platform = arguments.get("platform", "netease")
+            availability = arguments.get("availability", "all")
             if not isinstance(keyword, str) or not isinstance(sort_by, str):
                 raise ValueError("search_music 参数类型错误")
             if not isinstance(limit, int) or isinstance(limit, bool):
                 raise ValueError("search_music.limit 必须是整数")
             if not isinstance(platform, str):
                 raise ValueError("search_music.platform 必须是字符串")
+            if not isinstance(availability, str):
+                raise ValueError("search_music.availability 必须是字符串")
             result = self.search_music(
                 keyword,
                 sort_by,
                 limit,
                 platform,
+                availability=availability,
                 prefer_mock=prefer_mock,
             )
             return ToolExecutionResult(
                 name=name,
-                ok=True,
+                ok=result.ok,
                 content=result.to_tool_content(),
                 search_result=result,
+            )
+
+        if name == "check_song_access":
+            song_ids = arguments.get("song_ids")
+            if not isinstance(song_ids, list):
+                raise ValueError("check_song_access.song_ids 必须是数组")
+            content = self.check_song_access(song_ids)
+            return ToolExecutionResult(
+                name=name,
+                ok=bool(content["ok"]),
+                content=content,
             )
 
         if name == "web_search":

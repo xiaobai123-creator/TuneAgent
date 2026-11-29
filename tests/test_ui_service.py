@@ -15,12 +15,13 @@ class UIServiceTests(unittest.TestCase):
         result = run_search("国风 按热度 前15")
 
         self.assertTrue(result.success)
-        self.assertEqual(len(result.rows), 7)
+        self.assertEqual(len(result.rows), 15)
         self.assertEqual(len(result.rows[0]), len(RESULT_HEADERS))
         self.assertEqual(result.rows[0][1], "落了白")
         self.assertEqual(result.rows[0][2], "蒋雪儿Snow.J")
         self.assertIn("原始 20 条 -> 去重后 20 条", result.report_markdown)
-        self.assertIn("可用 7 条", result.report_markdown)
+        self.assertIn("免费", result.report_markdown)
+        self.assertIn("权限未检测", result.report_markdown)
         self.assertIn("原始榜单顺序", result.report_markdown)
 
     def test_like_sort_shows_fallback_reason(self) -> None:
@@ -29,7 +30,7 @@ class UIServiceTests(unittest.TestCase):
         self.assertTrue(result.success)
         self.assertIn("歌曲 ID 降序（回退）", result.report_markdown)
         self.assertIn("缺少点赞量", result.report_markdown)
-        self.assertEqual(result.rows[0][1], "春庭雪（这一世 太漫长却止步咫尺天涯间）")
+        self.assertEqual(result.rows[0][1], "牡丹亭")
 
     def test_empty_input_returns_friendly_error(self) -> None:
         result = run_search("   ")

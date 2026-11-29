@@ -40,7 +40,7 @@ from tuneagent.agent.llm_client import (
     LLMNoModelsError,
 )
 from tuneagent.agent.tool_executor import MusicToolExecutor
-from tuneagent.cleaning.models import Song
+from tuneagent.cleaning.models import Song, fee_label
 from tuneagent.platforms.netease_auth import NeteaseAuthService
 from tuneagent.platforms.real_download import RealDownloadError
 
@@ -117,12 +117,29 @@ def format_duration(duration_ms: int | None) -> str:
 
 
 def availability_label(fee: Any) -> tuple[str, str]:
-    if isinstance(fee, int) and not isinstance(fee, bool):
-        if fee in {0, 1}:
-            return "✅ 免费可下", "green"
-        if fee == 8:
-            return "🔒 VIP受限", "red"
-    return "❔ 状态未知", "dim"
+    numeric_fee = (
+        fee if isinstance(fee, int) and not isinstance(fee, bool) else None
+    )
+    label = fee_label(numeric_fee)
+    styles = {
+        "免费": "green",
+        "VIP 歌曲": "yellow",
+        "付费专辑": "magenta",
+        "VIP/版权受限": "red",
+        "权限未知": "dim",
+    }
+    return label, styles[label]
+
+
+def permission_label(status: Any) -> tuple[str, str]:
+    labels = {
+        "not_checked": ("未检测", "dim"),
+        "accessible": ("当前账号可下载", "green"),
+        "restricted": ("当前账号不可下载", "red"),
+        "not_logged_in": ("未登录/未检测", "yellow"),
+        "error": ("检测失败", "red"),
+    }
+    return labels.get(str(status), ("未检测", "dim"))
 
 
 def display_download_path(raw_path: Any) -> str:
@@ -144,7 +161,7 @@ def render_search_result(
         return
 
     table = Table(
-        title="清洗后的歌曲",
+        title="搜索结果（收费属性与账号权限分离）",
         header_style="bold magenta",
         border_style="bright_blue",
         show_lines=False,
@@ -156,13 +173,17 @@ def render_search_result(
     table.add_column("专辑", style="white")
     table.add_column("时长", justify="right")
     table.add_column("fee", justify="right")
-    table.add_column("可用性", no_wrap=True)
+    table.add_column("收费属性", no_wrap=True)
+    table.add_column("账号权限", no_wrap=True)
 
     for index, raw_song in enumerate(songs, start=1):
         if not isinstance(raw_song, dict):
             continue
         fee = raw_song.get("fee", "-")
-        availability, availability_style = availability_label(fee)
+        fee_property, fee_style = availability_label(fee)
+        permission, permission_style = permission_label(
+            raw_song.get("permission_status", "not_checked")
+        )
         table.add_row(
             Text(str(index)),
             Text(str(raw_song.get("id", "-"))),
@@ -171,7 +192,8 @@ def render_search_result(
             Text(str(raw_song.get("album") or "未知专辑")),
             Text(format_duration(raw_song.get("duration_ms"))),
             Text(str(fee)),
-            Text(availability, style=availability_style),
+            Text(fee_property, style=fee_style),
+            Text(permission, style=permission_style),
         )
     console.print(table)
 
@@ -335,10 +357,13 @@ def main() -> int:
                 Panel(
                     Markdown(
                         "**自然语言示例**\n\n"
-                        f"- `{DEFAULT_PROMPT}`\n"
+                        f"- `{DEFAULT_PROMPT}`（默认展示全部）\n"
+                        "- `只要免费的国风歌曲，前10`\n"
+                        "- `查看当前账号能下载的国风歌曲，前10`\n"
                         "- `搜一下国风最火的5首`\n"
                         "- `搜索 Python 最新稳定版的官方发布说明，"
                         "读取原文并总结，附来源链接`\n"
+                        "- `下载第4条和第8条`（每首单独确认）\n"
                         "- `下载 3334714206`（离线模式）\n\n"
                         "**命令**\n\n"
                         "- `/model` 查看模型，`/model 2` 切换\n"
@@ -369,14 +394,9 @@ def main() -> int:
             continue
 
         last_progress_bucket = -1
-        download_succeeded = False
 
         def handle_event(event: AgentEvent) -> None:
-            nonlocal download_succeeded, last_progress_bucket
-            if event.kind == EventKind.DOWNLOAD_RESULT:
-                download_succeeded = True
-            if event.kind == EventKind.ASSISTANT_MESSAGE and download_succeeded:
-                return
+            nonlocal last_progress_bucket
             if event.kind == EventKind.DOWNLOAD_PROGRESS:
                 downloaded = int(event.data.get("downloaded", 0))
                 total_value = event.data.get("total")

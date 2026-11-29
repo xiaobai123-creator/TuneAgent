@@ -6,7 +6,7 @@ from dataclasses import dataclass
 from typing import Any, Iterable
 
 from tuneagent.cleaning.models import Song
-from tuneagent.cleaning.pipeline import CleaningPipeline, is_available
+from tuneagent.cleaning.pipeline import CleaningPipeline, is_free
 
 
 @dataclass(frozen=True, slots=True)
@@ -61,7 +61,7 @@ class CollectedCleaningReport:
         return (
             f"原始 {self.raw_count} 条 -> 去重后 {self.deduplicated_count} 条"
             f" -> 有效 {self.valid_count} 条"
-            f"（可用 {self.available_count}，VIP/付费 {self.vip_count}，"
+            f"（免费 {self.available_count}，收费/VIP {self.vip_count}，"
             f"无效 {self.invalid_count}{missing_note}）"
         )
 
@@ -134,11 +134,11 @@ def clean_collected_songs(
             continue
         valid.append(song)
 
-    available_count = sum(1 for song in valid if is_available(song))
+    available_count = sum(1 for song in valid if is_free(song))
     vip_count = sum(
         1
         for song in valid
-        if song.fee is not None and not is_available(song)
+        if song.fee is not None and not is_free(song)
     )
 
     report = CollectedCleaningReport(

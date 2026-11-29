@@ -35,7 +35,7 @@ TuneAgent 要解决两件事：
         └─> RealNeteaseDownloader（可选，Cookie + 用户确认）
         │
         v
-  CleaningPipeline（去重、可用性过滤、排序回退）
+  CleaningPipeline（去重、收费分类、显式筛选、排序回退）
 
 采集链路
   scripts/run_watch.py
@@ -59,11 +59,11 @@ TuneAgent 要解决两件事：
 | `tuneagent/agent/intent_parser.py` | 离线规则解析，例如“国风 按热度 前15” |
 | `tuneagent/platforms/netease.py` | 网易云公开搜索接口适配 |
 | `tuneagent/platforms/mock.py` | 本地 fixture 适配器，供离线演示和测试 |
-| `tuneagent/platforms/real_download.py` | 受控真实下载：Cookie、标准 MP3、原子写入、SHA-256 清单 |
+| `tuneagent/platforms/real_download.py` | 账号标准音质权限检测、受控下载、原子写入、SHA-256 清单 |
 | `tuneagent/platforms/web_search.py` | 并发查询 Bing RSS 与 DuckDuckGo HTML，解析、去重并标注来源 |
 | `tuneagent/platforms/web_fetch.py` | 抓取公开静态网页，校验 URL/DNS/重定向，提取标题和可见正文 |
 | `tuneagent/cleaning/models.py` | 平台无关的 `Song` 模型 |
-| `tuneagent/cleaning/pipeline.py` | 单次搜索的清洗：去重、过滤不可用、排序回退、清洗报告 |
+| `tuneagent/cleaning/pipeline.py` | 去重、免费/VIP/付费统计、all/free/playable 筛选和清洗报告 |
 | `tuneagent/collector/chart.py` | 网易云榜单抓取与解析 |
 | `tuneagent/collector/cleaning.py` | 采集批次清洗：去重、非法时长、缺失字段、可用/VIP 统计 |
 | `tuneagent/collector/store.py` | SQLite schema、运行记录、原始数据、歌曲、快照、状态 |
@@ -79,15 +79,17 @@ TuneAgent 要解决两件事：
 
 1. `scripts/interactive_cli.py` 读取输入，交给 `AgentEngine`。
 2. `AgentEngine` 把系统提示和用户消息发给 `LLMClient`。
-3. 模型返回工具调用，例如 `search_music(keyword="国风", sort_by="hot", limit=15)`。
+3. 模型返回工具调用，例如 `search_music(keyword="国风", sort_by="hot", limit=15, availability="all")`。
 4. `MusicToolExecutor` 校验参数，选择 `NeteaseAdapter`；真实搜索不可用时自动回退 `MockNeteaseAdapter`。
 5. 搜索结果进入 `CleaningPipeline`：
    - 按歌曲 ID 或“标准化标题 + 标准化歌手”去重；
-   - 只保留 `fee in (0, 1)` 的可用歌曲；
+   - 默认 `availability=all` 保留全部歌曲，分别统计免费、VIP、付费和费用未知；
+   - `free` 只保留 `fee=0`；`playable` 调用账号权限检测后只保留当前账号标准音质可访问的歌曲；
    - 按请求的排序字段排序；平台没有真实播放/点赞/收藏指标时，使用歌曲 ID 降序作为确定性回退，并在报告中如实说明；
    - 截取目标数量，生成 `CleaningReport`。
+   - 未执行账号检测时，歌曲权限状态明确标为“未检测”，不能从 `fee` 推断可下载。
 6. `AgentEngine` 把工具结果和清洗报告发回模型，模型组织最终回答。
-7. CLI 把事件渲染成表格、进度和状态；如果用户明确要求下载，终端还会再次确认，确认后才调用 `RealNeteaseDownloader`。
+7. CLI 分别展示收费属性和账号权限；多首下载由模型逐首调用 `download_song`，终端逐首确认，分别汇报结果。
 
 **离线模式**：没有配置模型 Key，或所有模型都失败时，`AgentEngine` 使用 `parse_intent` 解析请求，并用 Mock 适配器完成搜索。这样即使验收现场没有网络或 API Key，CLI 仍能演示完整的清洗流程。
 
@@ -121,7 +123,7 @@ TuneAgent 要解决两件事：
 5. `clean_collected_songs()`：
    - 按 ID 和标准化标题 + 歌手去重；
    - 丢弃时长为 0 或负数的记录；
-   - **保留 VIP/付费歌曲**，只统计 `available_count` 和 `vip_count`，因为榜单分析需要完整样本；
+   - **保留 VIP/付费歌曲**；历史兼容字段 `available_count` 只统计 `fee=0`，另有 `vip_count` 统计收费/VIP；
    - 统计专辑、时长、歌手、`fee` 缺失数量。
 6. `previous_snapshot()` 取最近一次成功运行的快照，计算：
    - `new_count`：本轮有、上一轮没有；
@@ -154,10 +156,10 @@ TuneAgent 要解决两件事：
 | --- | --- | --- |
 | Agent Loop | `AgentEngine` | 多轮模型/工具循环 |
 | LLM Provider | `LLMClient` | DeepSeek 主模型 + OpenAI 兼容备用 |
-| Tool Registry | `MusicToolExecutor` | `search_music`、`web_search`、`web_fetch`、`download_song` |
+| Tool Registry | `MusicToolExecutor` | `search_music`、`check_song_access`、`web_search`、`web_fetch`、`download_song` |
 | Web Provider | `platforms/web_search.py`、`platforms/web_fetch.py` | Bing + DuckDuckGo 融合搜索与 HTTP(S) 正文读取 |
 | 平台适配 | `platforms/netease.py` | 网易云公开搜索 |
-| 清洗 | `cleaning/pipeline.py` | 去重、可用性过滤、排序回退 |
+| 清洗 | `cleaning/pipeline.py` | 去重、收费分类、all/free/playable 筛选、排序回退 |
 | Bundle / Profile | `run.sh` / `run.bat` / `scripts` | 简化为脚本入口 |
 
 TS 骨架中的 `apps/cli` 保留了一个可选桥接壳，可以转调 Python 单次命令模式；主体 CLI、UI 和采集器都不依赖 Node 或 pnpm。仓库内目前没有老师或课程仓库明确要求“必须使用 TypeScript/Cordis”的依据，因此中期先以 Python 入口完成功能验收，TS 骨架作为“初始架构设计”的说明材料。若后续确认 Cordis 是硬性要求，再实现不桥接 Python 的最小纵向切片。
@@ -167,7 +169,8 @@ TS 骨架中的 `apps/cli` 保留了一个可选桥接壳，可以转调 Python 
 测试目标是把网络和模型 API 都隔离掉：
 
 - `tests/test_agent_engine.py`：工具循环、搜索→抓取→回答、模型失败、离线回退、事件；
-- `tests/test_cleaning_pipeline.py`：去重、可用性、排序回退；
+- `tests/test_cleaning_pipeline.py`：去重、收费分类、免费筛选、排序回退；
+- `tests/test_music_permissions.py`：收费标签、playable 权限场景、权限工具和多首下载；
 - `tests/test_collector.py`：榜单解析、清洗指标、SQLite、增量对比、重试、调度；
 - `tests/test_netease_adapter.py` / `test_mock_adapter.py`：平台适配；
 - `tests/test_real_download.py`：Cookie、下载边界、原子写入；
@@ -182,7 +185,7 @@ TS 骨架中的 `apps/cli` 保留了一个可选桥接壳，可以转调 Python 
 python -m pytest -q
 ```
 
-当前 97 个测试通过，全部使用本地 fixtures、Fake HTTP 响应、Mock 适配器、Fake 数据源和临时 SQLite。
+当前 110 个测试通过，全部使用本地 fixtures、Fake HTTP 响应、Mock 适配器、Fake 数据源和临时 SQLite。
 
 ## 10. 设计取舍与限制
 

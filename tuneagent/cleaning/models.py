@@ -5,6 +5,32 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from typing import Any, Mapping
 
+FREE_FEE = 0
+
+
+def fee_category(fee: int | None) -> str:
+    """Classify the platform fee field without implying download access."""
+    if fee == 0:
+        return "free"
+    if fee in {1, 8}:
+        return "vip"
+    if fee == 4:
+        return "paid_album"
+    return "unknown"
+
+
+def fee_label(fee: int | None) -> str:
+    """Return the user-facing fee label used in CLI and agent results."""
+    if fee == 0:
+        return "免费"
+    if fee == 1:
+        return "VIP 歌曲"
+    if fee == 4:
+        return "付费专辑"
+    if fee == 8:
+        return "VIP/版权受限"
+    return "权限未知"
+
 
 def _optional_int(value: Any) -> int | None:
     if isinstance(value, bool) or value is None:
@@ -57,6 +83,14 @@ class Song:
         """Return a display-friendly artist string for single-column output."""
         return " / ".join(self.artists) if self.artists else "未知歌手"
 
+    @property
+    def fee_category(self) -> str:
+        return fee_category(self.fee)
+
+    @property
+    def fee_label(self) -> str:
+        return fee_label(self.fee)
+
     def to_dict(self, *, include_raw: bool = False) -> dict[str, Any]:
         payload: dict[str, Any] = {
             "platform": self.platform,
@@ -67,6 +101,8 @@ class Song:
             "album": self.album,
             "duration_ms": self.duration_ms,
             "fee": self.fee,
+            "fee_category": self.fee_category,
+            "fee_label": self.fee_label,
             "copyright_id": self.copyright_id,
             "status": self.status,
         }
