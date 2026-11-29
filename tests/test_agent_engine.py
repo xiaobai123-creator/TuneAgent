@@ -6,6 +6,7 @@ import unittest
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
+from unittest.mock import patch
 
 from tuneagent.agent.engine import AgentEngine
 from tuneagent.agent.events import EventKind
@@ -96,6 +97,81 @@ class ScriptedLLM:
         )
 
 
+class WebChainLLM:
+    def __init__(self) -> None:
+        self.calls = 0
+        self.requested_url = ""
+        self.saw_search_result = False
+        self.saw_fetched_content = False
+
+    @property
+    def current_model(self) -> SimpleNamespace:
+        return SimpleNamespace(name="deepseek")
+
+    def has_any_api_key(self) -> bool:
+        return True
+
+    def complete(
+        self,
+        messages: list[dict[str, Any]],
+        tools: list[dict[str, Any]],
+        *,
+        on_switch: Any = None,
+    ) -> LLMCompletion:
+        del tools, on_switch
+        self.calls += 1
+        tool_messages = [
+            str(message.get("content", ""))
+            for message in messages
+            if message.get("role") == "tool"
+        ]
+        if self.calls == 1:
+            return LLMCompletion(
+                content="",
+                tool_calls=(
+                    ToolCall(
+                        id="search-1",
+                        name="web_search",
+                        arguments_json=json.dumps(
+                            {"query": "TuneAgent 最新资料"}
+                        ),
+                    ),
+                ),
+                model_name="deepseek",
+            )
+        if self.calls == 2:
+            self.saw_search_result = any(
+                "https://example.com/current" in content
+                for content in tool_messages
+            )
+            self.requested_url = "https://example.com/current"
+            return LLMCompletion(
+                content="",
+                tool_calls=(
+                    ToolCall(
+                        id="fetch-1",
+                        name="web_fetch",
+                        arguments_json=json.dumps(
+                            {"url": self.requested_url, "max_chars": 2000}
+                        ),
+                    ),
+                ),
+                model_name="deepseek",
+            )
+
+        self.saw_fetched_content = any(
+            "抓取得到的正文" in content for content in tool_messages
+        )
+        return LLMCompletion(
+            content=(
+                "根据网页正文，TuneAgent 已完成搜索与抓取闭环。"
+                "来源：https://example.com/current"
+            ),
+            tool_calls=(),
+            model_name="deepseek",
+        )
+
+
 class AgentEngineTests(unittest.TestCase):
     def test_offline_search_emits_structured_results(self) -> None:
         tools = MusicToolExecutor(PROJECT_ROOT, adapter_mode="mock")
@@ -130,6 +206,65 @@ class AgentEngineTests(unittest.TestCase):
         self.assertTrue(llm.asserted_tool_result)
         self.assertTrue(any(event.kind == EventKind.TOOL_STARTED for event in events))
         self.assertTrue(any(event.kind == EventKind.SEARCH_RESULT for event in events))
+
+    def test_web_search_then_fetch_passes_url_and_content_back_to_model(self) -> None:
+        tools = MusicToolExecutor(PROJECT_ROOT, adapter_mode="mock")
+        llm = WebChainLLM()
+        engine = AgentEngine(llm, tools)
+        events = []
+        search_results = [
+            {
+                "title": "当前资料",
+                "url": "https://example.com/current",
+                "snippet": "搜索摘要",
+                "published": "",
+            }
+        ]
+        fetched = {
+            "ok": True,
+            "url": "https://example.com/current",
+            "final_url": "https://example.com/current",
+            "title": "当前资料正文",
+            "content": "这是抓取得到的正文。",
+            "truncated": False,
+            "content_type": "text/html",
+        }
+
+        with (
+            patch(
+                "tuneagent.agent.tool_executor.search_web_safe",
+                return_value=(search_results, ""),
+            ),
+            patch(
+                "tuneagent.agent.tool_executor.fetch_web_safe",
+                return_value=(fetched, ""),
+            ) as fetch_mock,
+        ):
+            result = engine.run_turn(
+                "搜索 TuneAgent 最新资料并阅读原文",
+                event_sink=events.append,
+            )
+
+        self.assertTrue(llm.saw_search_result)
+        self.assertTrue(llm.saw_fetched_content)
+        fetch_mock.assert_called_once_with(
+            "https://example.com/current",
+            2000,
+        )
+        self.assertIn("https://example.com/current", result.final_text)
+        called_tools = [
+            event.data["tool"]
+            for event in events
+            if event.kind == EventKind.TOOL_STARTED
+        ]
+        self.assertEqual(called_tools, ["web_search", "web_fetch"])
+        self.assertTrue(
+            any(
+                event.kind == EventKind.STATUS
+                and "已读取网页正文" in event.message
+                for event in events
+            )
+        )
 
     def test_offline_download_requires_confirmation_and_emits_progress(self) -> None:
         downloader = FakeDownloader()

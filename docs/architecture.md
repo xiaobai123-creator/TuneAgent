@@ -31,6 +31,7 @@ TuneAgent 要解决两件事：
   MusicToolExecutor
         ├─> NeteaseAdapter / MockNeteaseAdapter
         ├─> platforms/web_search.py（Bing RSS）
+        ├─> platforms/web_fetch.py（HTTP(S) 正文读取与安全校验）
         └─> RealNeteaseDownloader（可选，Cookie + 用户确认）
         │
         v
@@ -53,13 +54,14 @@ TuneAgent 要解决两件事：
 | --- | --- |
 | `tuneagent/agent/engine.py` | Agent 多轮循环：组织消息、调用模型、执行工具、发出事件；在线失败时回退离线规则 |
 | `tuneagent/agent/llm_client.py` | OpenAI 兼容客户端，模型列表、主备切换、工具调用解析 |
-| `tuneagent/agent/tool_executor.py` | 工具定义、参数校验、搜索/联网/下载执行 |
+| `tuneagent/agent/tool_executor.py` | 工具定义、参数校验、音乐搜索/网页搜索/正文抓取/下载执行 |
 | `tuneagent/agent/events.py` | 与展示层无关的事件对象（文本、工具开始/结束、错误等） |
 | `tuneagent/agent/intent_parser.py` | 离线规则解析，例如“国风 按热度 前15” |
 | `tuneagent/platforms/netease.py` | 网易云公开搜索接口适配 |
 | `tuneagent/platforms/mock.py` | 本地 fixture 适配器，供离线演示和测试 |
 | `tuneagent/platforms/real_download.py` | 受控真实下载：Cookie、标准 MP3、原子写入、SHA-256 清单 |
 | `tuneagent/platforms/web_search.py` | 通过 Bing RSS 搜索公开网页，解析标题、链接、摘要 |
+| `tuneagent/platforms/web_fetch.py` | 抓取公开静态网页，校验 URL/DNS/重定向，提取标题和可见正文 |
 | `tuneagent/cleaning/models.py` | 平台无关的 `Song` 模型 |
 | `tuneagent/cleaning/pipeline.py` | 单次搜索的清洗：去重、过滤不可用、排序回退、清洗报告 |
 | `tuneagent/collector/chart.py` | 网易云榜单抓取与解析 |
@@ -91,7 +93,25 @@ TuneAgent 要解决两件事：
 
 **Web UI**：`scripts/run_ui.py` 复用 `tuneagent/ui/service.py`，目前只提供 Mock 平台，用于展示搜索、去重和清洗漏斗，不承担真实下载。
 
-## 5. 24 小时采集的数据流
+## 5. 网页搜索与正文抓取
+
+需要实时公开资料时，Agent 使用标准 OpenAI 工具调用完成两段式链路：
+
+1. 模型调用 `web_search(query, max_results)`，获得标题、URL、摘要和发布时间；
+2. 若回答需要正文依据，模型选一个 URL 调用 `web_fetch(url, max_chars)`；
+3. 抓取工具校验地址和 DNS 后发出 HTTP(S) 请求，提取页面标题和可见正文；
+4. 结构化正文以 `tool` 消息回传模型，模型据此回答并保留来源链接。
+
+`web_fetch` 的边界：
+
+- 只接受 `http/https`，不接受 URL 内嵌用户名或密码；
+- 请求前及每次重定向前解析 DNS，拒绝回环、私网、链路本地、组播、保留地址和云元数据地址；
+- 限制重定向次数、请求超时、响应字节数和最终正文长度；
+- 只接受文本、HTML、JSON 和 XML 类内容，不把 PDF 或未知二进制当作正文；
+- 用标准库 `HTMLParser` 去除 `script/style/noscript`，不执行网页中的命令；
+- 不做 JavaScript 渲染、登录、Cookie 注入或私有资源访问。
+
+## 6. 24 小时采集的数据流
 
 1. `run_watch.py` 创建 `CollectorStore` 和 `NeteaseChartSource`，交给 `CollectorRunner`。
 2. `Scheduler` 立即执行第一轮，之后按 `interval_seconds`（默认 1800 秒）循环。
@@ -112,7 +132,7 @@ TuneAgent 要解决两件事：
 
 第一轮没有历史快照，因此 `new_count = 0`，当前所有歌曲都记为“首次发现”；这是基线，不是异常。
 
-## 6. SQLite 数据模型
+## 7. SQLite 数据模型
 
 | 表 | 作用 |
 | --- | --- |
@@ -125,7 +145,7 @@ TuneAgent 要解决两件事：
 
 时间统一以 UTC ISO 8601 存储，`--status` 显示时转换为本地时间。详细 SQL 和清理方式见 [采集器文档](collector.md)。
 
-## 7. 与初始 Cordis / TypeScript 骨架的关系
+## 8. 与初始 Cordis / TypeScript 骨架的关系
 
 项目最初按 DeepSeek Harness / Cordis 的插件化风格搭了一套 TypeScript 骨架。它保留了分层和依赖注入的设计思路，但大部分插件仍是 `not implemented`，不是当前运行路径。
 
@@ -133,24 +153,25 @@ TuneAgent 要解决两件事：
 | --- | --- | --- |
 | Agent Loop | `AgentEngine` | 多轮模型/工具循环 |
 | LLM Provider | `LLMClient` | DeepSeek 主模型 + OpenAI 兼容备用 |
-| Tool Registry | `MusicToolExecutor` | `search_music`、`web_search`、`download_song` |
-| Web Provider | `platforms/web_search.py` | Bing RSS |
+| Tool Registry | `MusicToolExecutor` | `search_music`、`web_search`、`web_fetch`、`download_song` |
+| Web Provider | `platforms/web_search.py`、`platforms/web_fetch.py` | Bing RSS 搜索与 HTTP(S) 正文读取 |
 | 平台适配 | `platforms/netease.py` | 网易云公开搜索 |
 | 清洗 | `cleaning/pipeline.py` | 去重、可用性过滤、排序回退 |
 | Bundle / Profile | `run.sh` / `run.bat` / `scripts` | 简化为脚本入口 |
 
-TS 骨架中的 `apps/cli` 保留了一个可选桥接壳，可以转调 Python 单次命令模式；主体 CLI、UI 和采集器都不依赖 Node 或 pnpm。中期验收以 Python 入口为准，TS 骨架作为“初始架构设计”的说明材料，不强行把已经实现的 Python 代码改写成 Cordis 插件树。
+TS 骨架中的 `apps/cli` 保留了一个可选桥接壳，可以转调 Python 单次命令模式；主体 CLI、UI 和采集器都不依赖 Node 或 pnpm。仓库内目前没有老师或课程仓库明确要求“必须使用 TypeScript/Cordis”的依据，因此中期先以 Python 入口完成功能验收，TS 骨架作为“初始架构设计”的说明材料。若后续确认 Cordis 是硬性要求，再实现不桥接 Python 的最小纵向切片。
 
-## 8. 测试策略
+## 9. 测试策略
 
 测试目标是把网络和模型 API 都隔离掉：
 
-- `tests/test_agent_engine.py`：工具循环、模型失败、离线回退、事件；
+- `tests/test_agent_engine.py`：工具循环、搜索→抓取→回答、模型失败、离线回退、事件；
 - `tests/test_cleaning_pipeline.py`：去重、可用性、排序回退；
 - `tests/test_collector.py`：榜单解析、清洗指标、SQLite、增量对比、重试、调度；
 - `tests/test_netease_adapter.py` / `test_mock_adapter.py`：平台适配；
 - `tests/test_real_download.py`：Cookie、下载边界、原子写入；
 - `tests/test_web_search.py`：Bing RSS 解析和链接校验；
+- `tests/test_web_fetch.py`：标题/正文提取、脚本剔除、截断、HTTP/JSON 错误、协议和私网防护；
 - `tests/test_ui_service.py`：Gradio 服务的清洗报告。
 
 运行：
@@ -159,25 +180,26 @@ TS 骨架中的 `apps/cli` 保留了一个可选桥接壳，可以转调 Python 
 python -m pytest -q
 ```
 
-当前 81 个测试通过，全部使用本地 fixtures、Mock 适配器、Fake 数据源和临时 SQLite。
+当前 93 个测试通过，全部使用本地 fixtures、Fake HTTP 响应、Mock 适配器、Fake 数据源和临时 SQLite。
 
-## 9. 设计取舍与限制
+## 10. 设计取舍与限制
 
 - **只接入网易云一个平台**：课程项目优先做深一条链路，而不是铺很多平台。
 - **公开接口可能变化**：采集器有超时、重试和退避，但不能保证接口永远可用；失败会保留上一轮成功快照。
 - **UI 只演示 Mock 数据**：真实搜索和下载以交互式 CLI 为主，避免在浏览器里暴露 Cookie 或下载权限。
+- **抓取不执行 JavaScript**：只面向公开静态页面，复杂客户端渲染页面可能只能得到空正文或有限正文；工具会如实返回空正文。
 - **下载只支持标准音质 MP3**：不做 VIP/版权绕过，不做批量下载。
 - **采集器只存元数据**：不下载音频；原始 JSON 约 330 KB/轮，长期运行时可按文档清理旧原始数据。
 - **对话状态在进程内**：CLI 只持久化输入历史，退出后不保留完整会话；采集数据则持久化在 SQLite。
 - **排序指标有回退**：网易云公开接口不提供播放/点赞/收藏量，相关排序使用歌曲 ID 降序，并在报告中明确说明，不假装是真实热度。
 - **TS 骨架不是生产代码**：它用于说明初始架构，当前主流程不需要 Node/pnpm。
 
-## 10. 后续演进
+## 11. 后续演进
 
 优先级从高到低：
 
-1. **P1 功能**：增加关键词/其他榜单采集源、Gradio 历史页、Agent 查询采集历史的工具、CSV/JSON 导出。
-2. **展示整理**：把 TS 骨架归档到单独目录或分支，统一入口命名，补充中期/答辩演示材料。
-3. **可选重构**：等核心功能和验收完成后再考虑目录合并，不在验收前动运行代码。
+1. **确认 DSH 口径**：向老师确认是否强制 TypeScript/Cordis、插件名、最小工具和启动命令。
+2. **P1 功能**：增加关键词/其他榜单采集源、Gradio 历史页、Agent 查询采集历史的工具、CSV/JSON 导出。
+3. **架构收敛**：若 Cordis 是硬性要求，用约三周完成最小纵向切片；否则保留 Python 主实现并归档未使用的 TS 骨架。
 
 相关文档：[README](../README.md)、[采集器](collector.md)、[交互式 CLI](interactive-cli.md)、[真实下载](real-download.md)、[中期演示清单](midterm-demo.md)。

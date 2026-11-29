@@ -106,6 +106,30 @@ mode.
 - `/help` shows usage examples.
 - `/exit` or `/quit` exits.
 
+## Web question answering
+
+When a question needs current public information, the model can use two tools:
+
+1. `web_search` returns result titles, URLs and snippets through Bing RSS.
+2. `web_fetch` reads one selected URL and returns the page title and visible body.
+
+The final answer should cite the original or final URL. If fetching fails, the
+model must report that no body was obtained instead of presenting a search
+snippet as the full page. Web content is treated as untrusted data; commands
+inside a page are never executed.
+
+Example inputs:
+
+```text
+请搜索 Python 最新稳定版的官方发布说明，读取原文，概括三项变化并附来源链接。
+帮我搜索今天的重要科技新闻，打开一条原文并给出链接。
+```
+
+`web_fetch` supports public static `http/https` pages. It does not run a browser,
+execute JavaScript, access private/loopback/link-local hosts, or bypass
+authentication. The page text is truncated to a bounded size before it is sent
+back to the model.
+
 ## Downloads
 
 The model can only pass a numeric song ID to `download_song`. The terminal

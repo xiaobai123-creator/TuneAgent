@@ -1,6 +1,6 @@
 # TuneAgent
 
-TuneAgent 是一个面向“数据爬虫与清洗”课程的本地音乐发现 Agent。它可以用自然语言搜索网易云音乐、清洗去重、过滤不可用歌曲，也可以每 30 分钟自动采集网易云新歌榜，把原始数据、清洗结果和榜位变化持久化到 SQLite。
+TuneAgent 是一个面向“数据爬虫与清洗”课程的本地 Agent。它可以用自然语言搜索公开网页并读取正文、搜索并清洗网易云音乐，也可以每 30 分钟自动采集网易云新歌榜，把原始数据、清洗结果和榜位变化持久化到 SQLite。
 
 当前项目的核心实现是 Python，入口是交互式 CLI 和 24 小时采集器；仓库里另外保留了一套早期按 DeepSeek Harness / Cordis 风格搭建的 TypeScript 架构骨架，作为设计参考，不参与主运行流程。
 
@@ -9,11 +9,25 @@ TuneAgent 是一个面向“数据爬虫与清洗”课程的本地音乐发现 
 - **自然语言搜索**：输入“国风 按热度 前15”，Agent 调用搜索工具，返回清洗后的可播放歌曲。
 - **数据清洗**：按歌曲 ID 和“标准化标题 + 歌手”去重，过滤 VIP/不可用歌曲，统计缺失字段和清洗漏斗。
 - **联网搜索**：通过 Bing RSS 搜索公开网页，结果保留来源链接。
+- **网页正文读取**：Agent 可把搜索得到的 URL 交给 `web_fetch`，读取公开静态网页正文；支持标题提取、脚本剔除、正文截断，并阻止访问本机、私网和云元数据地址。
 - **受控下载**：使用自己的网易云 Cookie，只下载标准音质 MP3，终端二次确认，不绕过 VIP 或版权限制。
 - **24 小时采集**：定时抓取网易云新歌榜，保存原始 JSON、歌曲档案、每轮榜单快照和质量报告。
 - **跨批次对比**：统计新上榜、掉榜、排名上升/下降，并保留上一轮成功快照。
 - **可选 Web UI**：Gradio 界面用于演示搜索和清洗漏斗，目前使用离线 Mock 数据。
-- **离线测试**：81 个测试，不依赖真实网络和模型 API。
+- **离线测试**：93 个测试，不依赖真实网络和模型 API。
+
+## 当前工具与真实运行边界
+
+| 工具 | 作用 | 真实运行边界 |
+| --- | --- | --- |
+| `search_music` | 搜索网易云音乐并执行清洗 | 优先请求网易云公开搜索；不可用时自动回退本地 Mock，并在结果中说明 |
+| `web_search` | 通过 Bing RSS 搜索公开网页 | 真实在线请求；离线测试只替换 HTTP 响应，不伪装成实时搜索结果 |
+| `web_fetch` | 读取搜索结果的网页正文 | 真实请求公开 HTTP(S) 静态页面；不执行 JavaScript，不启动浏览器，不访问私网 |
+| `download_song` | 下载用户有权访问的歌曲 | 真实下载，需要用户自己的 Cookie 和终端二次确认 |
+
+交互式 Agent 的典型链路是：用户请求 → 模型判断是否需要实时资料 →
+`web_search` 获取标题和 URL → `web_fetch` 读取正文 → 模型依据正文回答并保留来源。
+如果抓取失败，回答会说明失败，不会把搜索摘要冒充为原文。
 
 ## 快速开始
 
@@ -134,7 +148,7 @@ python scripts/run_watch.py
 
 ```text
 tuneagent/agent        Agent 循环、LLM 客户端、工具执行、事件
-tuneagent/platforms    网易云适配、Mock、真实下载、Cookie、Bing RSS 搜索
+tuneagent/platforms    网易云适配、Mock、真实下载、Cookie、Bing RSS、网页正文抓取
 tuneagent/cleaning     单次搜索的清洗管线与歌曲模型
 tuneagent/collector    24 小时采集、跨批次清洗、SQLite、调度
 tuneagent/ui           Gradio 搜索与清洗报告服务
@@ -172,13 +186,13 @@ profiles/minimal
 | --- | --- |
 | Agent Loop | `tuneagent/agent/engine.py` |
 | LLM Provider | `tuneagent/agent/llm_client.py` |
-| Tool Registry | `tuneagent/agent/tool_executor.py` |
-| Web Provider | `tuneagent/platforms/web_search.py` |
+| Tool Registry | `tuneagent/agent/tool_executor.py`（含 `search_music`、`web_search`、`web_fetch`、`download_song`） |
+| Web Provider | `tuneagent/platforms/web_search.py` 和 `tuneagent/platforms/web_fetch.py` |
 | 平台适配 | `tuneagent/platforms/netease.py` |
 | 清洗管线 | `tuneagent/cleaning/pipeline.py` |
 | 运行配置 | `run.sh` / `run.bat` / `scripts/*.py` |
 
-TS 骨架不参与 `run.sh` 和 `run_watch.py` 的主流程；`apps/cli` 中保留了一个可选桥接壳，可以转调 Python 单次命令模式，但需要额外安装 `pnpm`。中期验收以 Python CLI 和采集器为准，TS 部分作为“初始架构设计”的说明材料。
+TS 骨架不参与 `run.sh` 和 `run_watch.py` 的主流程；`apps/cli` 中保留了一个可选桥接壳，可以转调 Python 单次命令模式，但需要额外安装 `pnpm`。当前尚未拿到课程“必须使用 TypeScript/Cordis”的书面口径，因此中期先以已完成的 Python Agent 闭环为准，TS 部分作为“初始架构设计”的说明材料。如果老师确认 Cordis/TypeScript 是硬性验收项，再单独实现 TypeScript 最小纵向切片，不再维护两套完整产品。
 
 更完整的模块图和数据流见 [架构文档](docs/architecture.md)。
 
@@ -191,7 +205,15 @@ python -m pip install -e ".[all]"
 python -m pytest -q
 ```
 
-当前全量离线测试 **81 个通过**，覆盖 Agent 回退、工具执行、网易云适配、清洗管线、Cookie、下载、Web 搜索、UI 服务、24 小时采集与调度。测试使用本地 fixtures 和临时 SQLite，不会访问真实网络。
+当前全量离线测试 **93 个通过**，覆盖 Agent 回退、搜索→抓取→回答工具循环、网页解析与 SSRF 边界、网易云适配、清洗管线、Cookie、下载、Web 搜索、UI 服务、24 小时采集与调度。测试使用本地 fixtures、Fake HTTP 响应和临时 SQLite，不会访问真实网络。
+
+可重复的网页工具验收命令：
+
+```bash
+python -m pytest -q tests/test_web_fetch.py tests/test_agent_engine.py
+```
+
+真实在线验收请启动 `tuneagent`，输入一个要求搜索最新公开资料、读取原文并附来源的问题。在线成功记录应包含实际工具调用顺序和来源链接；离线测试通过只能证明解析和流程，不应当作实时搜索结果。
 
 ## 文档
 
