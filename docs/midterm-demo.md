@@ -28,7 +28,7 @@ systemctl is-enabled tuneagent-watch
 
 预期：
 
-- 测试输出 `110 passed`
+- 测试输出 `112 passed`
 - 采集状态显示总轮次大于 0、失败 0
 - 服务输出 `active` 和 `enabled`
 
@@ -199,7 +199,7 @@ systemctl is-enabled tuneagent-watch
 
 说明：
 
-- 110 个测试全部离线，不依赖真实网络；
+- 112 个测试全部离线，不依赖真实网络；
 - 覆盖 Agent 回退、搜索→抓取→回答、多搜索后端融合、收费标签与账号权限、多首下载、网页正文解析与私网防护、网易云适配、清洗、UI、采集和调度；
 - 采集测试使用临时 SQLite 和 fake 数据源，不会污染演示数据。
 

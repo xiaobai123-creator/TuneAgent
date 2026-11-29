@@ -6,12 +6,14 @@ import unittest
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
+from unittest.mock import patch
 
 from tuneagent.agent.engine import AgentEngine
 from tuneagent.agent.events import EventKind
 from tuneagent.agent.llm_client import LLMCompletion, ToolCall
 from tuneagent.agent.tool_executor import MusicToolExecutor
-from tuneagent.cleaning.models import fee_category, fee_label
+from tuneagent.cleaning.models import Song, fee_category, fee_label
+from tuneagent.platforms.base import AdapterError
 from tuneagent.platforms.real_download import (
     CookieExpiredError,
     MissingCredentialsError,
@@ -53,6 +55,32 @@ class FakeAccessDownloader:
             )
             for song_id in song_ids
         )
+
+
+class FakeNeteaseAdapter:
+    def __init__(self, song_count: int = 15) -> None:
+        self.song_count = song_count
+
+    def search(
+        self,
+        keyword: str,
+        sort_by: str,
+        limit: int,
+    ) -> list[Song]:
+        del keyword, sort_by
+        count = min(limit, self.song_count)
+        return [
+            Song(
+                platform="netease",
+                id=index,
+                title=f"歌曲 {index}",
+                artists=("测试歌手",),
+                album="测试专辑",
+                duration_ms=180_000,
+                fee=0,
+            )
+            for index in range(1, count + 1)
+        ]
 
 
 class MultiDownloadLLM:
@@ -216,30 +244,25 @@ class MusicPermissionTests(unittest.TestCase):
         self.assertTrue(all(song.fee == 0 for song in result.songs))
 
     def test_playable_filters_by_current_account_access(self) -> None:
-        first_search = MusicToolExecutor(
-            PROJECT_ROOT,
-            adapter_mode="mock",
-        ).search_music(
-            "国风",
-            "hot",
-            3,
-            prefer_mock=True,
-        )
-        allowed_ids = {first_search.songs[1].id}
+        allowed_ids = {2}
         access_downloader = FakeAccessDownloader(allowed_ids)
         tools = MusicToolExecutor(
             PROJECT_ROOT,
-            adapter_mode="mock",
+            adapter_mode="netease",
             downloader_factory=lambda: access_downloader,
         )
 
-        result = tools.search_music(
-            "国风",
-            "hot",
-            3,
-            availability="playable",
-            prefer_mock=True,
-        )
+        with patch.object(
+            tools,
+            "_search_adapter",
+            return_value=(FakeNeteaseAdapter(), "netease", ""),
+        ):
+            result = tools.search_music(
+                "国风",
+                "hot",
+                3,
+                availability="playable",
+            )
 
         self.assertTrue(result.ok)
         self.assertEqual(result.permission_status, "checked")
@@ -255,22 +278,77 @@ class MusicPermissionTests(unittest.TestCase):
 
         tools = MusicToolExecutor(
             PROJECT_ROOT,
-            adapter_mode="mock",
+            adapter_mode="netease",
             downloader_factory=missing_cookie,
         )
-        result = tools.search_music(
-            "国风",
-            "hot",
-            3,
-            availability="playable",
-            prefer_mock=True,
-        )
+        with patch.object(
+            tools,
+            "_search_adapter",
+            return_value=(FakeNeteaseAdapter(), "netease", ""),
+        ):
+            result = tools.search_music(
+                "国风",
+                "hot",
+                3,
+                availability="playable",
+            )
 
         self.assertFalse(result.ok)
         self.assertEqual(result.songs, ())
         self.assertEqual(result.permission_status, "not_logged_in")
         self.assertIn("无法检测当前账号权限", result.error)
         self.assertGreater(result.report.permission_unknown_count, 0)
+
+    def test_mock_fallback_never_calls_real_permission_check(self) -> None:
+        def unexpected_downloader() -> FakeAccessDownloader:
+            raise AssertionError("Mock fallback must not check real account")
+
+        tools = MusicToolExecutor(
+            PROJECT_ROOT,
+            adapter_mode="auto",
+            downloader_factory=unexpected_downloader,
+        )
+        with patch(
+            "tuneagent.agent.tool_executor.NeteaseAdapter.search",
+            side_effect=AdapterError("real search unavailable"),
+        ):
+            result = tools.search_music(
+                "国风",
+                "hot",
+                5,
+                availability="playable",
+            )
+
+        self.assertFalse(result.ok)
+        self.assertEqual(result.source, "netease-mock")
+        self.assertEqual(result.permission_status, "not_supported")
+        self.assertEqual(result.error, "Mock 数据不支持账号权限检测")
+        self.assertIn("真实搜索失败", result.fallback_reason)
+        self.assertEqual(result.songs, ())
+
+    def test_playable_checks_at_most_first_ten_candidates(self) -> None:
+        access_downloader = FakeAccessDownloader()
+        tools = MusicToolExecutor(
+            PROJECT_ROOT,
+            adapter_mode="netease",
+            downloader_factory=lambda: access_downloader,
+        )
+        with patch.object(
+            tools,
+            "_search_adapter",
+            return_value=(FakeNeteaseAdapter(), "netease", ""),
+        ):
+            result = tools.search_music(
+                "国风",
+                "hot",
+                5,
+                availability="playable",
+            )
+
+        self.assertTrue(result.ok)
+        self.assertEqual(len(access_downloader.checked_ids), 10)
+        self.assertEqual(access_downloader.checked_ids, list(range(1, 11)))
+        self.assertEqual(result.report.permission_checked_count, 10)
 
     def test_playable_with_expired_cookie_is_not_treated_as_filtered(self) -> None:
         class ExpiredAccessDownloader(FakeAccessDownloader):
@@ -283,16 +361,20 @@ class MusicPermissionTests(unittest.TestCase):
 
         tools = MusicToolExecutor(
             PROJECT_ROOT,
-            adapter_mode="mock",
+            adapter_mode="netease",
             downloader_factory=lambda: ExpiredAccessDownloader(),
         )
-        result = tools.search_music(
-            "国风",
-            "hot",
-            3,
-            availability="playable",
-            prefer_mock=True,
-        )
+        with patch.object(
+            tools,
+            "_search_adapter",
+            return_value=(FakeNeteaseAdapter(), "netease", ""),
+        ):
+            result = tools.search_music(
+                "国风",
+                "hot",
+                3,
+                availability="playable",
+            )
 
         self.assertFalse(result.ok)
         self.assertEqual(result.songs, ())

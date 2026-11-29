@@ -84,7 +84,8 @@ TuneAgent 要解决两件事：
 5. 搜索结果进入 `CleaningPipeline`：
    - 按歌曲 ID 或“标准化标题 + 标准化歌手”去重；
    - 默认 `availability=all` 保留全部歌曲，分别统计免费、VIP、付费和费用未知；
-   - `free` 只保留 `fee=0`；`playable` 调用账号权限检测后只保留当前账号标准音质可访问的歌曲；
+   - `free` 只保留 `fee=0`；`playable` 对真实搜索排序后的前 10 个候选调用账号权限检测，只保留当前账号标准音质可访问的歌曲；
+   - 真实搜索降级到 Mock 后，`playable` 直接提示“Mock 数据不支持账号权限检测”，不使用 Mock ID 请求真实账号接口；
    - 按请求的排序字段排序；平台没有真实播放/点赞/收藏指标时，使用歌曲 ID 降序作为确定性回退，并在报告中如实说明；
    - 截取目标数量，生成 `CleaningReport`。
    - 未执行账号检测时，歌曲权限状态明确标为“未检测”，不能从 `fee` 推断可下载。
@@ -185,7 +186,7 @@ TS 骨架中的 `apps/cli` 保留了一个可选桥接壳，可以转调 Python 
 python -m pytest -q
 ```
 
-当前 110 个测试通过，全部使用本地 fixtures、Fake HTTP 响应、Mock 适配器、Fake 数据源和临时 SQLite。
+当前 112 个测试通过，全部使用本地 fixtures、Fake HTTP 响应、Mock 适配器、Fake 数据源和临时 SQLite。
 
 ## 10. 设计取舍与限制
 

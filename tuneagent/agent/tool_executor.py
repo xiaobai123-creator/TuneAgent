@@ -33,6 +33,8 @@ from tuneagent.platforms.web_fetch import (
 )
 from tuneagent.platforms.web_search import search_web_safe
 
+MAX_ACCESS_CHECK_SONG_IDS = 10
+
 SEARCH_TOOL = {
     "type": "function",
     "function": {
@@ -182,7 +184,7 @@ CHECK_SONG_ACCESS_TOOL = {
                     "type": "array",
                     "items": {"type": "integer", "minimum": 1},
                     "minItems": 1,
-                    "maxItems": 10,
+                    "maxItems": MAX_ACCESS_CHECK_SONG_IDS,
                     "uniqueItems": True,
                     "description": "要逐首检查权限的网易云歌曲 ID。",
                 }
@@ -211,6 +213,7 @@ def _permission_label(status: str) -> str:
         "restricted": "当前账号不可下载",
         "not_logged_in": "未登录/未检测",
         "error": "检测失败",
+        "not_supported": "Mock 不支持检测",
     }
     return labels.get(status, "未检测")
 
@@ -383,13 +386,32 @@ class MusicToolExecutor:
         permission_status = "not_checked"
         error = ""
         if availability == "playable":
+            if source == "netease-mock":
+                cleaned = pipeline.run(
+                    candidates,
+                    sort_by=sort_by,
+                    limit=limit,
+                    availability="playable",
+                )
+                return SearchToolResult(
+                    songs=cleaned.songs,
+                    report=cleaned.report,
+                    source=source,
+                    fallback_reason=fallback_reason,
+                    availability=availability,
+                    permission_status="not_supported",
+                    error="Mock 数据不支持账号权限检测",
+                )
             overview = pipeline.run(
                 candidates,
                 sort_by=sort_by,
                 limit=candidate_limit,
                 availability="all",
             )
-            requested_ids = [song.id for song in overview.songs]
+            requested_ids = [
+                song.id
+                for song in overview.songs[:MAX_ACCESS_CHECK_SONG_IDS]
+            ]
             checked_ids: set[int] = set()
             permitted_ids: set[int] = set()
             try:
@@ -491,9 +513,12 @@ class MusicToolExecutor:
     def check_song_access(self, song_ids: list[int]) -> dict[str, Any]:
         if (
             not isinstance(song_ids, list)
-            or not 1 <= len(song_ids) <= 10
+            or not 1 <= len(song_ids) <= MAX_ACCESS_CHECK_SONG_IDS
         ):
-            raise ValueError("song_ids 必须包含 1 到 10 个歌曲 ID")
+            raise ValueError(
+                "song_ids 必须包含 1 到 "
+                f"{MAX_ACCESS_CHECK_SONG_IDS} 个歌曲 ID"
+            )
         normalized_ids: list[int] = []
         for song_id in song_ids:
             if (
