@@ -511,6 +511,9 @@ class AgentEngine:
         arguments: Mapping[str, Any],
         research: WebResearchState,
     ) -> tuple[str, str]:
+        # Web research state must never block music or download tools.
+        if name not in _WEB_TOOL_NAMES:
+            return "", ""
         if research.time_exceeded():
             research.set_stop_reason("time_limit")
             return (

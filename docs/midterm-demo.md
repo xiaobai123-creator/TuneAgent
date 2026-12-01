@@ -317,7 +317,7 @@ systemctl is-enabled tuneagent-watch
 
 说明：
 
-- 150 个测试全部离线，不依赖真实网络；
+- 153 个测试全部离线，不依赖真实网络；
 - 覆盖 Agent 回退、自适应检索预算（超过旧 2 次限制继续、连续无新增停止、硬上限有限回答、并行调用去重）、Tavily/DeepSeek/Bing 融合与 Provider 状态、DuckDuckGo 开关、搜索→抓取→回答、收费标签与账号权限、多首下载、网页正文解析与私网防护、网易云适配、清洗、UI、采集和调度；
 - 采集测试使用临时 SQLite 和 fake 数据源，不会污染演示数据。
 

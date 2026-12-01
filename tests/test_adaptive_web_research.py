@@ -103,6 +103,33 @@ def _fetch_response(
     }
 
 
+class FakeDownloader:
+    def __init__(self) -> None:
+        self.download_calls = 0
+        self.downloaded_song_id: int | None = None
+
+    def download(
+        self,
+        song_id: int,
+        dest_dir,
+        *,
+        overwrite: bool = False,
+        progress_callback=None,
+    ):
+        del dest_dir, overwrite
+        self.download_calls += 1
+        self.downloaded_song_id = song_id
+        if progress_callback:
+            progress_callback(100, 100)
+        return SimpleNamespace(
+            song_id=song_id,
+            path=Path("/tmp/fake-download.mp3"),
+            size_bytes=1,
+            sha256="fake-sha256",
+            quality="standard",
+        )
+
+
 class FakeLLM:
     def __init__(self, handler) -> None:
         self.handler = handler
@@ -143,8 +170,14 @@ class AdaptiveResearchTests(unittest.TestCase):
         fetch_side_effect=None,
         limits: AgentLimits | None = None,
         user_text: str = "搜索最新公开资料并读取正文",
+        downloader_factory=None,
+        confirm_download=None,
     ):
-        tools = MusicToolExecutor(PROJECT_ROOT, adapter_mode="mock")
+        tools = MusicToolExecutor(
+            PROJECT_ROOT,
+            adapter_mode="mock",
+            downloader_factory=downloader_factory,
+        )
         llm = FakeLLM(handler)
         engine = AgentEngine(llm, tools, limits=limits)
         events = []
@@ -161,7 +194,11 @@ class AdaptiveResearchTests(unittest.TestCase):
                 side_effect=fetch_side_effect,
             ) as fetch_mock,
         ):
-            result = engine.run_turn(user_text, event_sink=events.append)
+            result = engine.run_turn(
+                user_text,
+                event_sink=events.append,
+                confirm_download=confirm_download,
+            )
         return result, llm, events, search_mock, fetch_mock
 
     def test_more_than_two_searches_can_continue_to_fetch(self) -> None:
@@ -610,6 +647,195 @@ class AdaptiveResearchTests(unittest.TestCase):
         ]
         self.assertEqual(fetch_steps[0]["content_chars"], len(body.strip()))
         self.assertTrue(fetch_steps[0]["valid_content"])
+
+    def test_web_stop_does_not_block_music_search_in_same_completion(self) -> None:
+        def handler(call_number, messages, tools):
+            del call_number, messages
+            if not tools:
+                return _completion(content="最终回答。")
+            return _completion(
+                _tool_call(
+                    "search-a",
+                    "web_search",
+                    {"query": "q1"},
+                ),
+                _tool_call(
+                    "search-b",
+                    "web_search",
+                    {"query": "q2"},
+                ),
+                _tool_call(
+                    "fetch-c",
+                    "web_fetch",
+                    {"url": "https://example.com/q1"},
+                ),
+                _tool_call(
+                    "music-d",
+                    "search_music",
+                    {
+                        "keyword": "国风",
+                        "sort_by": "hot",
+                        "limit": 3,
+                    },
+                ),
+            )
+
+        result, llm, events, search_mock, fetch_mock = self._run(
+            handler,
+            search_side_effect=lambda query, max_results: _search_response(
+                ["https://example.com/q1"]
+            ),
+            limits=AgentLimits(max_web_searches=1),
+        )
+
+        self.assertEqual(search_mock.call_count, 1)
+        self.assertEqual(fetch_mock.call_count, 0)
+        self.assertTrue(
+            any(event.kind == EventKind.SEARCH_RESULT for event in events)
+        )
+
+        tool_messages = {
+            message["tool_call_id"]: message["content"]
+            for message in llm.snapshots[1]
+            if message["role"] == "tool"
+        }
+        self.assertIn('"blocked": "max_searches"', tool_messages["search-b"])
+        self.assertIn('"blocked": "max_searches"', tool_messages["fetch-c"])
+        self.assertIn('"ok": true', tool_messages["music-d"])
+
+        blocked_steps = [
+            step
+            for step in result.research_trace
+            if step.get("blocked") == "max_searches"
+        ]
+        self.assertEqual(len(blocked_steps), 2)
+        self.assertEqual(
+            result.research_trace[-1]["stop_reason"],
+            "max_searches",
+        )
+
+    def test_web_stop_does_not_bypass_cancelled_download_confirmation(self) -> None:
+        downloader = FakeDownloader()
+        confirm_calls: list[int] = []
+
+        def handler(call_number, messages, tools):
+            del call_number, messages
+            if not tools:
+                return _completion(content="最终回答。")
+            return _completion(
+                _tool_call(
+                    "search-a",
+                    "web_search",
+                    {"query": "q1"},
+                ),
+                _tool_call(
+                    "search-b",
+                    "web_search",
+                    {"query": "q2"},
+                ),
+                _tool_call(
+                    "download-d",
+                    "download_song",
+                    {"song_id": 12345},
+                ),
+            )
+
+        def confirm_download(song_id: int) -> bool:
+            confirm_calls.append(song_id)
+            return False
+
+        result, llm, events, search_mock, _fetch_mock = self._run(
+            handler,
+            search_side_effect=lambda query, max_results: _search_response(
+                ["https://example.com/q1"]
+            ),
+            limits=AgentLimits(max_web_searches=1),
+            downloader_factory=lambda: downloader,
+            confirm_download=confirm_download,
+        )
+
+        self.assertEqual(search_mock.call_count, 1)
+        self.assertEqual(confirm_calls, [12345])
+        self.assertEqual(downloader.download_calls, 0)
+        self.assertTrue(
+            any(
+                event.kind == EventKind.STATUS
+                and "已取消下载" in event.message
+                for event in events
+            )
+        )
+        tool_messages = {
+            message["tool_call_id"]: message["content"]
+            for message in llm.snapshots[1]
+            if message["role"] == "tool"
+        }
+        self.assertIn('"cancelled": true', tool_messages["download-d"])
+        self.assertEqual(
+            result.research_trace[-1]["stop_reason"],
+            "max_searches",
+        )
+
+    def test_web_stop_still_runs_confirmed_download(self) -> None:
+        downloader = FakeDownloader()
+        confirm_calls: list[int] = []
+
+        def handler(call_number, messages, tools):
+            del call_number, messages
+            if not tools:
+                return _completion(content="最终回答。")
+            return _completion(
+                _tool_call(
+                    "search-a",
+                    "web_search",
+                    {"query": "q1"},
+                ),
+                _tool_call(
+                    "search-b",
+                    "web_search",
+                    {"query": "q2"},
+                ),
+                _tool_call(
+                    "download-d",
+                    "download_song",
+                    {"song_id": 67890},
+                ),
+            )
+
+        def confirm_download(song_id: int) -> bool:
+            confirm_calls.append(song_id)
+            return True
+
+        result, llm, events, search_mock, _fetch_mock = self._run(
+            handler,
+            search_side_effect=lambda query, max_results: _search_response(
+                ["https://example.com/q1"]
+            ),
+            limits=AgentLimits(max_web_searches=1),
+            downloader_factory=lambda: downloader,
+            confirm_download=confirm_download,
+        )
+
+        self.assertEqual(search_mock.call_count, 1)
+        self.assertEqual(confirm_calls, [67890])
+        self.assertEqual(downloader.download_calls, 1)
+        self.assertEqual(downloader.downloaded_song_id, 67890)
+        self.assertTrue(
+            any(
+                event.kind == EventKind.DOWNLOAD_RESULT
+                for event in events
+            )
+        )
+        tool_messages = {
+            message["tool_call_id"]: message["content"]
+            for message in llm.snapshots[1]
+            if message["role"] == "tool"
+        }
+        self.assertIn('"ok": true', tool_messages["download-d"])
+        self.assertIn("fake-download.mp3", tool_messages["download-d"])
+        self.assertEqual(
+            result.research_trace[-1]["stop_reason"],
+            "max_searches",
+        )
 
 
 if __name__ == "__main__":
