@@ -94,7 +94,7 @@ WEB_SEARCH_TOOL = {
     "function": {
         "name": "web_search",
         "description": (
-            "搜索公开网页，返回标题、链接和摘要；"
+            "搜索公开网页，融合 Tavily、DeepSeek 与 Bing，返回标题、链接和摘要；"
             "用于查询实时信息和非音乐领域知识"
         ),
         "parameters": {

@@ -1,0 +1,65 @@
+{
+  "version": 1,
+  "description": "真实联网评测问题清单。只记录问题和证据要求；全量测试不联网，在线验收另行执行并记录实际 Provider 状态。",
+  "cases": [
+    {
+      "id": "python-latest-stable",
+      "category": "official_fact",
+      "question": "搜索 Python 最新稳定版的官方发布说明，读取原文，概括三项变化并附来源链接。",
+      "required_evidence": [
+        "python.org 官方下载、发布或版本列表页面",
+        "发布页正文中的版本号与发布日期"
+      ],
+      "notes": "旧版 What's New 页面不能单独证明它是当前最新稳定版。"
+    },
+    {
+      "id": "meme-dajieguo-origin",
+      "category": "meme_origin",
+      "question": "大学生常说的大结果这个说法的溯源",
+      "required_evidence": [
+        "至少一个可核验的最早出处或明确说明没有可靠来源"
+      ],
+      "notes": "如果没有可靠来源，必须如实说明证据不足，不得编造最早出处。"
+    },
+    {
+      "id": "latest-ai-release",
+      "category": "latest_event",
+      "question": "查一下 DeepSeek 最近一次公开发布的模型或 API 更新，读取官方页面并给出日期与来源。",
+      "required_evidence": [
+        "DeepSeek 官方发布页、API 文档或公告",
+        "发布日期和可点击来源"
+      ],
+      "notes": "不能把搜索结果摘要中的日期直接当成官方发布日期。"
+    },
+    {
+      "id": "specific-official-page",
+      "category": "specific_page",
+      "question": "读取 https://www.python.org/downloads/ 页面，说明页面当前展示的稳定版版本号和下载入口。",
+      "required_evidence": [
+        "直接读取该 URL 的正文",
+        "页面标题或最终 URL"
+      ],
+      "notes": "这是具体页面查询，应优先 web_fetch，而不是只返回搜索摘要。"
+    },
+    {
+      "id": "song-background",
+      "category": "specific_page",
+      "question": "搜索薛之谦《演员》的创作背景和作词信息，读取一个可信来源页面并附链接。",
+      "required_evidence": [
+        "可信百科、媒体或官方页面正文",
+        "作词、作曲等具体字段"
+      ],
+      "notes": "若只能获得搜索摘要，必须说明未读取正文。"
+    },
+    {
+      "id": "policy-effective-date",
+      "category": "official_fact",
+      "question": "查一个近期公开发布的国家标准或政策文件，确认发布机构和生效日期，附官方来源。",
+      "required_evidence": [
+        "发布机构官网或政府公开页面",
+        "发布日期、生效日期与文号（如页面提供）"
+      ],
+      "notes": "不得用二手新闻替代官方文件，除非明确说明证据边界。"
+    }
+  ]
+}

@@ -30,3 +30,4 @@ class AgentEvent:
 class AgentTurnResult:
     final_text: str
     events: tuple[AgentEvent, ...]
+    research_trace: tuple[Mapping[str, Any], ...] = ()

@@ -110,8 +110,14 @@ def _run_search(
     query: str = "Tavily fusion",
     max_results: int = 5,
 ):
+    merged_env = {
+        "DUCKDUCKGO_ENABLED": "true",
+        "DEEPSEEK_SEARCH_ENABLED": "false",
+        "DEEPSEEK_API_KEY": "",
+    }
+    merged_env.update(env)
     with (
-        patch.dict(os.environ, env, clear=False),
+        patch.dict(os.environ, merged_env, clear=False),
         patch(
             "tuneagent.platforms.web_search.urllib.request.urlopen",
             side_effect=mock.urlopen,
@@ -303,7 +309,7 @@ class TavilySearchTests(unittest.TestCase):
         self.assertIn("duckduckgo", error)
         self.assertEqual(
             set(results.provider_status),
-            {"tavily", "bing", "duckduckgo"},
+            {"tavily", "deepseek", "bing", "duckduckgo"},
         )
 
     def test_429_and_timeout_use_bounded_retry(self) -> None:

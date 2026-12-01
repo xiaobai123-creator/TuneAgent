@@ -1,0 +1,616 @@
+from __future__ import annotations
+
+import json
+import unittest
+from pathlib import Path
+from types import SimpleNamespace
+from typing import Any
+from unittest.mock import patch
+
+from tuneagent.agent.engine import AgentEngine
+from tuneagent.agent.events import EventKind
+from tuneagent.agent.llm_client import (
+    LLMClientError,
+    LLMCompletion,
+    ToolCall,
+)
+from tuneagent.agent.research import AgentLimits
+from tuneagent.agent.tool_executor import MusicToolExecutor
+from tuneagent.platforms.web_search import SearchResults
+
+PROJECT_ROOT = Path(__file__).resolve().parents[1]
+VALID_BODY = (
+    "这是一段足够长的网页正文，用于验证有效正文计数、证据边界和最终回答。"
+    "正文内容只作为测试数据，不包含任何真实凭据或私人信息。"
+    "再补充一段文字，确保长度明显超过默认的八十字符阈值。"
+)
+
+
+def _tool_call(
+    call_id: str,
+    name: str,
+    arguments: dict[str, Any],
+) -> ToolCall:
+    return ToolCall(
+        id=call_id,
+        name=name,
+        arguments_json=json.dumps(arguments, ensure_ascii=False),
+    )
+
+
+def _completion(
+    *calls: ToolCall,
+    content: str = "",
+) -> LLMCompletion:
+    return LLMCompletion(
+        content=content,
+        tool_calls=tuple(calls),
+        model_name="fake",
+    )
+
+
+def _search_response(
+    urls: list[str],
+    *,
+    source: str = "tavily",
+    sources_by_url: dict[str, list[str]] | None = None,
+) -> tuple[SearchResults, str]:
+    items = [
+        {
+            "title": f"来源 {index}",
+            "url": url,
+            "snippet": f"摘要 {index}",
+            "published": "",
+            "source": source,
+            "sources": (
+                sources_by_url.get(url, [source])
+                if sources_by_url
+                else [source]
+            ),
+        }
+        for index, url in enumerate(urls, start=1)
+    ]
+    statuses = {
+        source: {
+            "label": source.title(),
+            "status": "success" if items else "empty",
+            "count": len(items),
+            "error": "",
+            "error_type": "",
+        }
+    }
+    return SearchResults(items, statuses), ""
+
+
+def _fetch_response(
+    url: str,
+    *,
+    content: str = VALID_BODY,
+    title: str = "示例正文",
+    ok: bool = True,
+    error: str = "",
+) -> dict[str, Any]:
+    if not ok:
+        return {"ok": False, "url": url, "error": error}
+    return {
+        "ok": True,
+        "url": url,
+        "final_url": url,
+        "title": title,
+        "content": content,
+        "truncated": False,
+        "content_type": "text/html",
+    }
+
+
+class FakeLLM:
+    def __init__(self, handler) -> None:
+        self.handler = handler
+        self.calls = 0
+        self.tools_seen: list[list[dict[str, Any]]] = []
+        self.snapshots: list[list[dict[str, Any]]] = []
+
+    @property
+    def current_model(self) -> SimpleNamespace:
+        return SimpleNamespace(name="fake")
+
+    def has_any_api_key(self) -> bool:
+        return True
+
+    def complete(self, messages, tools, *, on_switch=None):
+        del on_switch
+        self.calls += 1
+        self.tools_seen.append(list(tools))
+        self.snapshots.append(
+            [
+                {
+                    "role": message.get("role"),
+                    "tool_call_id": message.get("tool_call_id"),
+                    "content": str(message.get("content") or ""),
+                }
+                for message in messages
+            ]
+        )
+        return self.handler(self.calls, messages, tools)
+
+
+class AdaptiveResearchTests(unittest.TestCase):
+    def _run(
+        self,
+        handler,
+        *,
+        search_side_effect,
+        fetch_side_effect=None,
+        limits: AgentLimits | None = None,
+        user_text: str = "搜索最新公开资料并读取正文",
+    ):
+        tools = MusicToolExecutor(PROJECT_ROOT, adapter_mode="mock")
+        llm = FakeLLM(handler)
+        engine = AgentEngine(llm, tools, limits=limits)
+        events = []
+        fetch_side_effect = fetch_side_effect or (
+            lambda url, max_chars: (_fetch_response(url), "")
+        )
+        with (
+            patch(
+                "tuneagent.agent.tool_executor.search_web_safe",
+                side_effect=search_side_effect,
+            ) as search_mock,
+            patch(
+                "tuneagent.agent.tool_executor.fetch_web_safe",
+                side_effect=fetch_side_effect,
+            ) as fetch_mock,
+        ):
+            result = engine.run_turn(user_text, event_sink=events.append)
+        return result, llm, events, search_mock, fetch_mock
+
+    def test_more_than_two_searches_can_continue_to_fetch(self) -> None:
+        def search(query, max_results):
+            del max_results
+            return _search_response([f"https://example.com/{query.replace(' ', '-')}"])
+
+        def fetch(url, max_chars):
+            del max_chars
+            return _fetch_response(url), ""
+
+        def handler(call_number, messages, tools):
+            del messages, tools
+            if call_number <= 3:
+                return _completion(
+                    _tool_call(
+                        f"search-{call_number}",
+                        "web_search",
+                        {"query": f"query {call_number}"},
+                    )
+                )
+            if call_number == 4:
+                return _completion(
+                    _tool_call(
+                        "fetch-4",
+                        "web_fetch",
+                        {"url": "https://example.com/query-3"},
+                    )
+                )
+            return _completion(content="已读取正文并给出回答。")
+
+        result, llm, _events, search_mock, fetch_mock = self._run(
+            handler,
+            search_side_effect=search,
+            fetch_side_effect=fetch,
+        )
+
+        self.assertEqual(search_mock.call_count, 3)
+        self.assertEqual(fetch_mock.call_count, 1)
+        self.assertEqual(llm.calls, 5)
+        self.assertIn("已读取正文", result.final_text)
+        steps = list(result.research_trace)
+        self.assertEqual(
+            [step["type"] for step in steps],
+            ["web_search", "web_search", "web_search", "web_fetch", "stop"],
+        )
+        self.assertEqual(steps[-1]["stop_reason"], "model_finished")
+        self.assertEqual(steps[-1]["valid_content_count"], 1)
+
+    def test_model_can_stop_without_forced_extra_search(self) -> None:
+        def handler(call_number, messages, tools):
+            del messages, tools
+            if call_number == 1:
+                return _completion(
+                    _tool_call(
+                        "search-1",
+                        "web_search",
+                        {"query": "one query"},
+                    )
+                )
+            return _completion(content="现有证据已足够，直接回答。")
+
+        result, llm, _events, search_mock, _fetch_mock = self._run(
+            handler,
+            search_side_effect=lambda query, max_results: _search_response(
+                ["https://example.com/only"]
+            ),
+        )
+
+        self.assertEqual(search_mock.call_count, 1)
+        self.assertEqual(llm.calls, 2)
+        self.assertEqual(result.final_text, "现有证据已足够，直接回答。")
+        self.assertEqual(
+            result.research_trace[-1]["stop_reason"],
+            "model_finished",
+        )
+
+    def test_parallel_calls_deduplicate_and_write_every_tool_message(self) -> None:
+        def handler(call_number, messages, tools):
+            del messages, tools
+            if call_number == 1:
+                return _completion(
+                    _tool_call(
+                        "search-a",
+                        "web_search",
+                        {"query": "same query"},
+                    ),
+                    _tool_call(
+                        "search-b",
+                        "web_search",
+                        {"query": "same query"},
+                    ),
+                    _tool_call(
+                        "fetch-a",
+                        "web_fetch",
+                        {"url": "https://example.com/only"},
+                    ),
+                    _tool_call(
+                        "fetch-b",
+                        "web_fetch",
+                        {
+                            "url": (
+                                "https://example.com/only/"
+                                "?utm_source=duplicate-test"
+                            )
+                        },
+                    ),
+                )
+            return _completion(content="已停止重复调用。")
+
+        result, llm, _events, search_mock, fetch_mock = self._run(
+            handler,
+            search_side_effect=lambda query, max_results: _search_response(
+                ["https://example.com/only"]
+            ),
+        )
+
+        self.assertEqual(search_mock.call_count, 1)
+        self.assertEqual(fetch_mock.call_count, 1)
+        tool_messages = {
+            message["tool_call_id"]: message["content"]
+            for message in llm.snapshots[1]
+            if message["role"] == "tool"
+        }
+        self.assertEqual(
+            set(tool_messages),
+            {"search-a", "search-b", "fetch-a", "fetch-b"},
+        )
+        self.assertIn('"blocked": "duplicate_query"', tool_messages["search-b"])
+        self.assertIn('"blocked": "duplicate_url"', tool_messages["fetch-b"])
+        self.assertIn("已停止重复调用", result.final_text)
+        blocked_codes = {
+            step.get("blocked")
+            for step in result.research_trace
+            if step.get("blocked")
+        }
+        self.assertEqual(
+            blocked_codes,
+            {"duplicate_query", "duplicate_url"},
+        )
+
+    def test_same_results_twice_stop_after_no_new_evidence(self) -> None:
+        def search(query, max_results):
+            del query, max_results
+            return _search_response(["https://example.com/same"])
+
+        def handler(call_number, messages, tools):
+            del messages
+            if not tools:
+                return _completion(content="没有新增证据，基于已有摘要回答。")
+            return _completion(
+                _tool_call(
+                    f"search-{call_number}",
+                    "web_search",
+                    {"query": f"query {call_number}"},
+                )
+            )
+
+        result, llm, _events, search_mock, _fetch_mock = self._run(
+            handler,
+            search_side_effect=search,
+        )
+
+        self.assertEqual(search_mock.call_count, 3)
+        self.assertEqual(llm.calls, 4)
+        self.assertEqual(llm.tools_seen[-1], [])
+        stop_step = result.research_trace[-1]
+        self.assertEqual(stop_step["stop_reason"], "no_new_evidence")
+        self.assertEqual(stop_step["no_new_evidence_streak"], 2)
+        self.assertIn("证据边界", result.final_text)
+        self.assertIn("https://example.com/same", result.final_text)
+
+    def test_two_empty_searches_stop_without_music_fallback(self) -> None:
+        def handler(call_number, messages, tools):
+            del messages
+            if not tools:
+                return _completion(content="没有获得可靠网页结果。")
+            return _completion(
+                _tool_call(
+                    f"search-{call_number}",
+                    "web_search",
+                    {"query": f"empty {call_number}"},
+                )
+            )
+
+        result, llm, events, search_mock, _fetch_mock = self._run(
+            handler,
+            search_side_effect=lambda query, max_results: _search_response([]),
+        )
+
+        self.assertEqual(search_mock.call_count, 2)
+        self.assertEqual(llm.calls, 3)
+        self.assertEqual(
+            result.research_trace[-1]["stop_reason"],
+            "no_new_evidence",
+        )
+        self.assertFalse(
+            any(event.kind == EventKind.SEARCH_RESULT for event in events)
+        )
+        self.assertIn("没有获得可靠网页结果", result.final_text)
+
+    def test_empty_fetch_body_does_not_count_as_valid_content(self) -> None:
+        def handler(call_number, messages, tools):
+            del messages
+            if call_number == 1:
+                return _completion(
+                    _tool_call(
+                        "search-1",
+                        "web_search",
+                        {"query": "source"},
+                    )
+                )
+            if call_number == 2:
+                return _completion(
+                    _tool_call(
+                        "fetch-1",
+                        "web_fetch",
+                        {"url": "https://example.com/empty"},
+                    )
+                )
+            return _completion(content="页面正文为空，不能作为已核验正文。")
+
+        result, _llm, _events, _search_mock, fetch_mock = self._run(
+            handler,
+            search_side_effect=lambda query, max_results: _search_response(
+                ["https://example.com/empty"]
+            ),
+            fetch_side_effect=lambda url, max_chars: (
+                _fetch_response(url, content=""),
+                "",
+            ),
+        )
+
+        self.assertEqual(fetch_mock.call_count, 1)
+        fetch_steps = [
+            step
+            for step in result.research_trace
+            if step["type"] == "web_fetch"
+        ]
+        self.assertEqual(len(fetch_steps), 1)
+        self.assertFalse(fetch_steps[0]["valid_content"])
+        self.assertEqual(fetch_steps[0]["content_chars"], 0)
+        self.assertEqual(fetch_steps[0]["outcome"], "empty")
+        self.assertEqual(
+            result.research_trace[-1]["valid_content_count"],
+            0,
+        )
+
+    def test_search_hard_limit_calls_model_once_then_answers(self) -> None:
+        def handler(call_number, messages, tools):
+            del messages
+            if not tools:
+                return _completion(content="达到上限后的有限回答。")
+            return _completion(
+                _tool_call(
+                    f"search-{call_number}",
+                    "web_search",
+                    {"query": f"unique {call_number}"},
+                )
+            )
+
+        result, llm, _events, search_mock, _fetch_mock = self._run(
+            handler,
+            search_side_effect=lambda query, max_results: _search_response(
+                [f"https://example.com/{query.replace(' ', '-')}"]
+            ),
+            limits=AgentLimits(max_web_searches=2),
+        )
+
+        self.assertEqual(search_mock.call_count, 2)
+        self.assertEqual(llm.calls, 4)
+        self.assertEqual(llm.tools_seen[-1], [])
+        stop_step = result.research_trace[-1]
+        self.assertEqual(stop_step["stop_reason"], "max_searches")
+        self.assertIn("达到上限后的有限回答", result.final_text)
+        self.assertIn("证据边界", result.final_text)
+        self.assertIn("https://example.com/unique-2", result.final_text)
+
+    def test_fetch_hard_limit_is_enforced(self) -> None:
+        def handler(call_number, messages, tools):
+            del messages
+            if not tools:
+                return _completion(content="抓取达到上限。")
+            if call_number == 1:
+                return _completion(
+                    _tool_call(
+                        "search-1",
+                        "web_search",
+                        {"query": "source"},
+                    )
+                )
+            return _completion(
+                _tool_call(
+                    f"fetch-{call_number}",
+                    "web_fetch",
+                    {"url": f"https://example.com/fetch-{call_number}"},
+                )
+            )
+
+        result, llm, _events, _search_mock, fetch_mock = self._run(
+            handler,
+            search_side_effect=lambda query, max_results: _search_response(
+                ["https://example.com/fetch-2"]
+            ),
+            limits=AgentLimits(max_web_fetches=1),
+        )
+
+        self.assertEqual(fetch_mock.call_count, 1)
+        self.assertEqual(llm.tools_seen[-1], [])
+        self.assertEqual(
+            result.research_trace[-1]["stop_reason"],
+            "max_fetches",
+        )
+
+    def test_time_limit_finalizes_once_without_tools(self) -> None:
+        def handler(call_number, messages, tools):
+            del call_number, messages, tools
+            return _completion(content="时间上限后的有限回答。")
+
+        result, llm, _events, search_mock, _fetch_mock = self._run(
+            handler,
+            search_side_effect=lambda query, max_results: _search_response([]),
+            limits=AgentLimits(max_turn_seconds=0),
+        )
+
+        self.assertEqual(search_mock.call_count, 0)
+        self.assertEqual(llm.calls, 1)
+        self.assertEqual(llm.tools_seen[0], [])
+        self.assertEqual(
+            result.research_trace[-1]["stop_reason"],
+            "time_limit",
+        )
+        self.assertIn("时间上限后的有限回答", result.final_text)
+
+    def test_finalization_tool_calls_are_not_executed(self) -> None:
+        def handler(call_number, messages, tools):
+            del messages
+            if not tools:
+                return _completion(
+                    _tool_call(
+                        "late-search",
+                        "web_search",
+                        {"query": "must not run"},
+                    )
+                )
+            return _completion(
+                _tool_call(
+                    f"search-{call_number}",
+                    "web_search",
+                    {"query": f"query {call_number}"},
+                )
+            )
+
+        result, llm, _events, search_mock, _fetch_mock = self._run(
+            handler,
+            search_side_effect=lambda query, max_results: _search_response(
+                [f"https://example.com/{query.replace(' ', '-')}"]
+            ),
+            limits=AgentLimits(max_web_searches=1),
+        )
+
+        self.assertEqual(search_mock.call_count, 1)
+        self.assertEqual(llm.calls, 3)
+        self.assertEqual(llm.tools_seen[-1], [])
+        self.assertIn("有限回答", result.final_text)
+        self.assertIn("https://example.com/query-1", result.final_text)
+
+    def test_model_failure_after_research_uses_structured_fallback(self) -> None:
+        def handler(call_number, messages, tools):
+            del messages, tools
+            if call_number == 1:
+                return _completion(
+                    _tool_call(
+                        "search-1",
+                        "web_search",
+                        {"query": "source"},
+                    )
+                )
+            raise LLMClientError("model down")
+
+        result, llm, events, search_mock, _fetch_mock = self._run(
+            handler,
+            search_side_effect=lambda query, max_results: _search_response(
+                ["https://example.com/source"]
+            ),
+        )
+
+        self.assertEqual(search_mock.call_count, 1)
+        self.assertEqual(llm.calls, 2)
+        self.assertIn("以下仅为搜索摘要", result.final_text)
+        self.assertIn("https://example.com/source", result.final_text)
+        self.assertFalse(
+            any(event.kind == EventKind.SEARCH_RESULT for event in events)
+        )
+        self.assertEqual(
+            result.research_trace[-1]["stop_reason"],
+            "model_unavailable",
+        )
+
+    def test_trace_omits_body_secrets_and_hidden_content(self) -> None:
+        secret = "sk-test-must-not-appear"
+        body = VALID_BODY + secret
+
+        def handler(call_number, messages, tools):
+            del messages
+            if call_number == 1:
+                return _completion(
+                    _tool_call(
+                        "search-1",
+                        "web_search",
+                        {"query": "trace"},
+                    )
+                )
+            if call_number == 2:
+                return _completion(
+                    _tool_call(
+                        "fetch-1",
+                        "web_fetch",
+                        {"url": "https://example.com/trace"},
+                    )
+                )
+            return _completion(content="回答。")
+
+        result, _llm, _events, _search_mock, _fetch_mock = self._run(
+            handler,
+            search_side_effect=lambda query, max_results: _search_response(
+                ["https://example.com/trace"]
+            ),
+            fetch_side_effect=lambda url, max_chars: (
+                _fetch_response(url, content=body),
+                "",
+            ),
+        )
+
+        serialized = json.dumps(
+            result.research_trace,
+            ensure_ascii=False,
+        )
+        self.assertNotIn(secret, serialized)
+        self.assertNotIn(VALID_BODY, serialized)
+        self.assertNotIn("Authorization", serialized)
+        fetch_steps = [
+            step
+            for step in result.research_trace
+            if step["type"] == "web_fetch"
+        ]
+        self.assertEqual(fetch_steps[0]["content_chars"], len(body.strip()))
+        self.assertTrue(fetch_steps[0]["valid_content"])
+
+
+if __name__ == "__main__":
+    unittest.main()

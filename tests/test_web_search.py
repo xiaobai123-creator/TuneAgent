@@ -2,7 +2,9 @@ from __future__ import annotations
 
 import html
 import io
+import os
 import unittest
+from contextlib import contextmanager
 from pathlib import Path
 from unittest.mock import patch
 from urllib.error import URLError
@@ -34,17 +36,32 @@ def _rss_feed(
 """.encode()
 
 
+@contextmanager
 def _bing_only_urlopen(payload: bytes):
     def fake_urlopen(request, timeout):
         del timeout
         if "bing.com" in request.full_url:
             return io.BytesIO(payload)
-        raise URLError("duckduckgo unavailable in legacy Bing test")
+        raise URLError("other providers disabled in legacy Bing test")
 
-    return patch(
-        "tuneagent.platforms.web_search.urllib.request.urlopen",
-        side_effect=fake_urlopen,
-    )
+    with (
+        patch.dict(
+            os.environ,
+            {
+                "TAVILY_ENABLED": "false",
+                "TAVILY_API_KEY": "",
+                "DEEPSEEK_SEARCH_ENABLED": "false",
+                "DEEPSEEK_API_KEY": "",
+                "DUCKDUCKGO_ENABLED": "false",
+            },
+            clear=False,
+        ),
+        patch(
+            "tuneagent.platforms.web_search.urllib.request.urlopen",
+            side_effect=fake_urlopen,
+        ),
+    ):
+        yield
 
 
 class WebSearchTests(unittest.TestCase):
@@ -100,6 +117,17 @@ class WebSearchTests(unittest.TestCase):
     def test_network_errors_are_returned_without_raising(self) -> None:
         error = URLError("network unavailable")
         with (
+            patch.dict(
+                os.environ,
+                {
+                    "TAVILY_ENABLED": "false",
+                    "TAVILY_API_KEY": "",
+                    "DEEPSEEK_SEARCH_ENABLED": "false",
+                    "DEEPSEEK_API_KEY": "",
+                    "DUCKDUCKGO_ENABLED": "false",
+                },
+                clear=False,
+            ),
             patch(
                 "tuneagent.platforms.web_search.urllib.request.urlopen",
                 side_effect=error,
@@ -112,7 +140,7 @@ class WebSearchTests(unittest.TestCase):
         self.assertEqual(results, [])
         self.assertEqual(safe_results, [])
         self.assertIn("network unavailable", safe_error)
-        self.assertEqual(urlopen.call_count, 8)
+        self.assertEqual(urlopen.call_count, 4)
 
     def test_empty_feed_is_not_reported_as_an_error(self) -> None:
         empty_feed = b'<rss version="2.0"><channel></channel></rss>'

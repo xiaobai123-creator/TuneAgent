@@ -9,7 +9,7 @@ from typing import Any
 from unittest.mock import patch
 
 from tuneagent.agent.engine import AgentEngine
-from tuneagent.agent.events import EventKind
+from tuneagent.agent.events import AgentTurnResult, EventKind
 from tuneagent.agent.llm_client import LLMCompletion, ToolCall
 from tuneagent.agent.tool_executor import MusicToolExecutor
 from tuneagent.platforms.real_download import RealDownloadResult
@@ -273,12 +273,18 @@ class ProviderStatusLLM:
 
 
 class AgentEngineTests(unittest.TestCase):
-    def test_default_tool_round_limit_is_six(self) -> None:
+    def test_turn_result_research_trace_is_backward_compatible(self) -> None:
+        result = AgentTurnResult(final_text="ok", events=())
+        self.assertEqual(result.research_trace, ())
+
+    def test_default_tool_round_limit_is_twelve(self) -> None:
         engine = AgentEngine(
             None,
             MusicToolExecutor(PROJECT_ROOT, adapter_mode="mock"),
         )
-        self.assertEqual(engine.max_tool_rounds, 6)
+        self.assertEqual(engine.max_tool_rounds, 12)
+        self.assertEqual(engine.limits.max_web_searches, 6)
+        self.assertEqual(engine.limits.max_web_fetches, 6)
 
     def test_offline_search_emits_structured_results(self) -> None:
         tools = MusicToolExecutor(PROJECT_ROOT, adapter_mode="mock")
@@ -349,7 +355,13 @@ class AgentEngineTests(unittest.TestCase):
             "url": "https://example.com/current",
             "final_url": "https://example.com/current",
             "title": "当前资料正文",
-            "content": "这是抓取得到的正文。",
+            "content": (
+                "这是抓取得到的正文。"
+                "该段正文用于验证搜索摘要之外的真实页面内容能够回传模型，"
+                "并且长度超过有效正文阈值。为了让有效正文判定稳定，"
+                "这里再补充一段足够长的说明文字，确保测试不依赖截断边界，"
+                "同时也检查正文会被完整地作为工具结果交给模型。"
+            ),
             "truncated": False,
             "content_type": "text/html",
         }
@@ -409,36 +421,44 @@ class AgentEngineTests(unittest.TestCase):
             tools,
             max_tool_rounds=3,
         )
-        search_results = SearchResults(
-            [
-                {
-                    "title": "Partial source",
-                    "url": "https://example.com/partial",
-                    "snippet": "Useful partial snippet",
-                    "published": "",
-                    "source": "tavily",
-                    "sources": ["tavily"],
-                }
-            ],
-            {
-                "tavily": {
-                    "label": "Tavily",
-                    "status": "success",
-                    "count": 1,
-                    "error": "",
-                }
-            },
-        )
+
+        def fake_search(query: str, max_results: int):
+            del max_results
+            slug = query.replace(" ", "-")
+            return (
+                SearchResults(
+                    [
+                        {
+                            "title": f"Partial source {slug}",
+                            "url": f"https://example.com/{slug}",
+                            "snippet": "Useful partial snippet",
+                            "published": "",
+                            "source": "tavily",
+                            "sources": ["tavily"],
+                        }
+                    ],
+                    {
+                        "tavily": {
+                            "label": "Tavily",
+                            "status": "success",
+                            "count": 1,
+                            "error": "",
+                        }
+                    },
+                ),
+                "",
+            )
+
         with patch(
             "tuneagent.agent.tool_executor.search_web_safe",
-            return_value=(search_results, ""),
+            side_effect=fake_search,
         ) as search_mock:
             result = engine.run_turn("一直搜索")
 
-        self.assertEqual(search_mock.call_count, 2)
+        self.assertEqual(search_mock.call_count, 3)
         self.assertIn("已达到本轮工具调用上限", result.final_text)
         self.assertIn("未读取正文", result.final_text)
-        self.assertIn("https://example.com/partial", result.final_text)
+        self.assertIn("https://example.com/query-3", result.final_text)
         self.assertNotEqual(
             result.final_text,
             "工具调用超过 2 轮，已停止以避免循环",

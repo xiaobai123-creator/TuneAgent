@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import html
 import io
+import os
 import unittest
 import urllib.parse
 from unittest.mock import patch
@@ -89,6 +90,18 @@ def _mock_sources(
     )
 
 
+def _search_env(**overrides: str):
+    values = {
+        "TAVILY_ENABLED": "false",
+        "TAVILY_API_KEY": "",
+        "DEEPSEEK_SEARCH_ENABLED": "false",
+        "DEEPSEEK_API_KEY": "",
+        "DUCKDUCKGO_ENABLED": "true",
+    }
+    values.update(overrides)
+    return patch.dict(os.environ, values, clear=False)
+
+
 class WebSearchFusionTests(unittest.TestCase):
     def test_fuses_backends_deduplicates_urls_and_marks_sources(self) -> None:
         bing = _rss_feed(
@@ -121,7 +134,7 @@ class WebSearchFusionTests(unittest.TestCase):
         )
         source_patch, calls = _mock_sources(bing, duckduckgo)
 
-        with source_patch:
+        with _search_env(), source_patch:
             results, error = search_web_safe("融合搜索", max_results=10)
 
         self.assertEqual(error, "")
@@ -159,7 +172,7 @@ class WebSearchFusionTests(unittest.TestCase):
             duckduckgo,
         )
 
-        with source_patch, patch(
+        with _search_env(), source_patch, patch(
             "tuneagent.platforms.web_search.time.sleep"
         ):
             results, error = search_web_safe("降级搜索", max_results=5)
@@ -175,7 +188,7 @@ class WebSearchFusionTests(unittest.TestCase):
             URLError("duckduckgo unavailable"),
         )
 
-        with source_patch, patch(
+        with _search_env(), source_patch, patch(
             "tuneagent.platforms.web_search.time.sleep"
         ):
             results, error = search_web_safe("全部失败", max_results=5)
@@ -192,7 +205,7 @@ class WebSearchFusionTests(unittest.TestCase):
             b"<html><body></body></html>",
         )
 
-        with source_patch, patch(
+        with _search_env(), source_patch, patch(
             "tuneagent.platforms.web_search.time.sleep"
         ):
             results, error = search_web_safe("正常空结果", max_results=5)
@@ -206,6 +219,71 @@ class WebSearchFusionTests(unittest.TestCase):
         self.assertEqual(
             results.provider_status["bing"]["status"],
             "error",
+        )
+
+    def test_duckduckgo_is_disabled_when_switch_is_false(self) -> None:
+        bing = _rss_feed(
+            [
+                (
+                    "Bing only",
+                    "https://example.com/bing-only",
+                    "Bing only snippet",
+                )
+            ]
+        )
+        duckduckgo = _duckduckgo_page(
+            [
+                (
+                    "DDG should not run",
+                    "https://example.com/ddg-only",
+                    "DDG only snippet",
+                )
+            ]
+        )
+        source_patch, calls = _mock_sources(bing, duckduckgo)
+
+        with _search_env(DUCKDUCKGO_ENABLED="false"), source_patch:
+            results, error = search_web_safe("禁用 DDG", max_results=5)
+
+        self.assertEqual(error, "")
+        self.assertEqual([result["source"] for result in results], ["bing"])
+        self.assertNotIn("duckduckgo", calls)
+        self.assertEqual(
+            results.provider_status["duckduckgo"]["status"],
+            "disabled",
+        )
+        self.assertEqual(
+            results.provider_status["duckduckgo"]["error_type"],
+            "disabled_by_default",
+        )
+
+    def test_duckduckgo_true_reenables_the_backend(self) -> None:
+        duckduckgo = _duckduckgo_page(
+            [
+                (
+                    "DDG enabled",
+                    "https://example.com/ddg-enabled",
+                    "DDG enabled snippet",
+                )
+            ]
+        )
+        source_patch, calls = _mock_sources(
+            b"<rss><channel></channel></rss>",
+            duckduckgo,
+        )
+
+        with _search_env(DUCKDUCKGO_ENABLED="true"), source_patch:
+            results, error = search_web_safe("启用 DDG", max_results=5)
+
+        self.assertEqual(error, "")
+        self.assertIn("duckduckgo", calls)
+        self.assertEqual(
+            results.provider_status["duckduckgo"]["status"],
+            "success",
+        )
+        self.assertEqual(
+            [result["source"] for result in results],
+            ["duckduckgo"],
         )
 
 

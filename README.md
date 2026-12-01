@@ -8,14 +8,15 @@ TuneAgent 是一个面向“数据爬虫与清洗”课程的本地 Agent。它�
 
 - **自然语言搜索**：输入“国风 按热度 前15”，Agent 调用搜索工具，默认返回完整结果，并分别展示收费属性和账号权限。
 - **数据清洗**：按歌曲 ID 和“标准化标题 + 歌手”去重、排序并统计免费/VIP/付费；不再把收费歌曲默认丢弃。
-- **联网搜索**：配置 Tavily 后并发融合 Tavily、Bing RSS 与 DuckDuckGo HTML；未配置时自动保持 Bing + DuckDuckGo。结果会规范化 URL、去除常见跟踪参数并标注真实来源。
+- **联网搜索**：有可用 Key 时并行融合 Tavily、DeepSeek Search 与 Bing RSS；DuckDuckGo 因部分服务器网络不可达而默认禁用，可用 `DUCKDUCKGO_ENABLED=true` 恢复。结果会规范化 URL、去除常见跟踪参数并标注真实来源。
+- **自适应检索预算**：模型根据工具结果自行判断证据是否足够；前 2 次搜索/抓取只是提示，不硬性拦截。系统只保留搜索 6 次、抓取 6 次、12 轮、约 90 秒的安全上限，并在达到上限或连续无新增证据时要求模型基于已有结果作有限回答。
 - **网页正文读取**：Agent 可把搜索得到的 URL 交给 `web_fetch`，读取公开静态网页正文；支持标题提取、脚本剔除、正文截断，并阻止访问本机、私网和云元数据地址。
 - **账号权限检测**：复用标准音质歌曲地址接口逐首检查当前账号权限，只返回状态，不下载音频、不暴露临时 URL。
 - **受控下载**：使用自己的网易云 Cookie，只下载标准音质 MP3；多首歌逐首确认、逐首汇报，不绕过 VIP 或版权限制。
 - **24 小时采集**：定时抓取网易云新歌榜，保存原始 JSON、歌曲档案、每轮榜单快照和质量报告。
 - **跨批次对比**：统计新上榜、掉榜、排名上升/下降，并保留上一轮成功快照。
 - **可选 Web UI**：Gradio 界面用于演示搜索和清洗漏斗，目前使用离线 Mock 数据。
-- **离线测试**：124 个测试，不依赖真实网络和模型 API。
+- **离线测试**：150 个测试，不依赖真实网络和模型 API。
 
 ## 当前工具与真实运行边界
 
@@ -23,13 +24,19 @@ TuneAgent 是一个面向“数据爬虫与清洗”课程的本地 Agent。它�
 | --- | --- | --- |
 | `search_music` | 搜索网易云音乐并执行清洗 | `all` 展示全部，`free` 仅 fee=0，`playable` 检测排序后的前 10 个真实搜索候选；Mock 不执行账号权限检测 |
 | `check_song_access` | 检查最多 10 首歌的标准音质权限 | 只检查权限，不下载音频，不返回临时音频 URL 或 Cookie |
-| `web_search` | 融合 Tavily、Bing RSS 与 DuckDuckGo HTML | 有 `TAVILY_API_KEY` 时查询三个后端，否则查询 Bing + DuckDuckGo；各源独立超时与错误隔离 |
+| `web_search` | 融合 Tavily、DeepSeek Search 与 Bing RSS | 有 Key 的 Provider 并行请求；DuckDuckGo 默认禁用，`DUCKDUCKGO_ENABLED=true` 可恢复；各源独立超时、错误类型和状态隔离 |
 | `web_fetch` | 读取搜索结果的网页正文 | 真实请求公开 HTTP(S) 静态页面；不执行 JavaScript，不启动浏览器，不访问私网 |
 | `download_song` | 下载用户有权访问的歌曲 | 真实下载，需要用户自己的 Cookie；多首请求逐项调用并逐首确认 |
 
 交互式 Agent 的典型链路是：用户请求 → 模型判断是否需要实时资料 →
 `web_search` 获取标题和 URL → `web_fetch` 读取正文 → 模型依据正文回答并保留来源。
 如果抓取失败，回答会说明失败，不会把搜索摘要冒充为原文。
+
+CLI 默认以 concise 模式显示“检索过程”时间线：步骤序号、搜索词、各 Provider
+真实状态和返回数、去重后候选数、抓取页面标题、成功/失败/超时、正文长度和耗时。
+输入 `/verbose` 可展开 Provider 错误类型、请求 URL 和候选列表；不会打印完整正文、
+Cookie 或 API Key。停止时会显示“证据足够”“连续无新增有效信息”“达到安全上限”
+等来自工具状态或模型可见说明的原因。
 
 ## 快速开始
 
@@ -99,8 +106,11 @@ cp .env.example .env
 DEEPSEEK_API_KEY=your-deepseek-api-key
 # 可选备用模型
 OPENAI_API_KEY=your-openai-api-key
-# 可选网页搜索增强；留空则只使用 Bing + DuckDuckGo
+# 可选网页搜索；缺少 Key 时自动跳过对应 Provider
 TAVILY_API_KEY=your-tavily-api-key
+TAVILY_ENABLED=true
+DEEPSEEK_SEARCH_ENABLED=true
+DUCKDUCKGO_ENABLED=false
 ```
 
 模型列表在 `config/llm_models.toml`，API Key 只通过环境变量读取，不写进配置文件。
@@ -110,6 +120,17 @@ Tavily 使用官方 Search REST API 的请求和响应格式，但项目直接�
 `TAVILY_ENABLED=false` 可临时禁用 Tavily；认证失败、额度不足或参数错误
 不会重试，只有网络超时和 HTTP 429 会做有限重试。免费账户通常每月有
 1,000 credits，basic search 每次消耗 1 credit，实际额度以 Tavily 账户为准。
+
+DeepSeek Search 使用官方独立接口
+`POST https://api.deepseek.com/v1/tools/search`，复用 `DEEPSEEK_API_KEY`，
+不使用模型服务端联网工具。请求显式设置 `need_content=false`，正文仍由
+`web_fetch` 读取；`DEEPSEEK_SEARCH_ENABLED=false` 可禁用，无 Key 时自动跳过。
+独立 Search API 的成功且有结果的请求可能计费（官方文档按每 1,000 次成功请求
+计价），本项目不宣称其免费。
+
+DuckDuckGo HTML 后端默认禁用，因为当前服务器长期出现
+`Network is unreachable`。代码和测试保留，设置 `DUCKDUCKGO_ENABLED=true`
+即可重新启用。两个布尔开关接受 `true/false`、`1/0`、`yes/no`、`on/off`。
 
 不填 Key 也能运行：CLI 会进入离线规则模式，使用本地 Mock 数据和规则解析；在线模型全部失败时，当前请求也会自动回退到离线模式。
 
@@ -157,7 +178,7 @@ python scripts/run_watch.py
 ## 项目结构
 
 ```text
-tuneagent/agent        Agent 循环、LLM 客户端、工具执行、事件
+tuneagent/agent        Agent 循环、LLM 客户端、工具执行、事件、自适应检索状态
 tuneagent/platforms    网易云适配、Mock、真实下载、Cookie、多源网页搜索、网页正文抓取
 tuneagent/cleaning     单次搜索的清洗管线与歌曲模型
 tuneagent/collector    24 小时采集、跨批次清洗、SQLite、调度
@@ -215,12 +236,16 @@ python -m pip install -e ".[all]"
 python -m pytest -q
 ```
 
-当前全量离线测试 **124 个通过**，覆盖 Agent 回退、Tavily/Bing/DuckDuckGo 融合、成功空结果与失败区分、Web 工具循环边界、搜索→抓取→回答、收费标签与权限筛选、多首下载、网页解析与 SSRF 边界、网易云适配、清洗管线、Cookie、下载、UI 服务、24 小时采集与调度。测试使用本地 fixtures、Fake HTTP 响应和临时 SQLite，不会访问真实网络。
+当前全量离线测试 **150 个通过**，覆盖 Agent 回退、自适应检索预算（超过旧 2 次限制继续、连续无新增停止、硬上限有限回答、并行调用去重）、Tavily/DeepSeek/Bing 融合与 Provider 状态、DuckDuckGo 开关、成功空结果与失败区分、搜索→抓取→回答、收费标签与权限筛选、多首下载、网页解析与 SSRF 边界、网易云适配、清洗管线、Cookie、下载、UI 服务、24 小时采集与调度。测试使用本地 fixtures、Fake HTTP 响应和临时 SQLite，不会访问真实网络。
+
+评测问题清单在 `tests/fixtures/web_eval_cases.json`，用于在线验收时逐条记录实际
+Provider 状态、调用次数、停止原因和引用；该清单不会被全量离线测试联网执行。
 
 可重复的网页工具验收命令：
 
 ```bash
-python -m pytest -q tests/test_web_fetch.py tests/test_agent_engine.py
+python -m pytest -q tests/test_web_fetch.py tests/test_agent_engine.py \
+  tests/test_adaptive_web_research.py tests/test_deepseek_search.py
 ```
 
 真实在线验收请启动 `tuneagent`，输入一个要求搜索最新公开资料、读取原文并附来源的问题。在线成功记录应包含实际工具调用顺序和来源链接；离线测试通过只能证明解析和流程，不应当作实时搜索结果。

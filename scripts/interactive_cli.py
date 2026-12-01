@@ -46,7 +46,7 @@ from tuneagent.platforms.real_download import RealDownloadError
 
 APP_VERSION = "0.1.0"
 DEFAULT_PROMPT = "国风 按热度 前15"
-COMMANDS = ("/help", "/model", "/login", "/exit", "/quit")
+COMMANDS = ("/help", "/model", "/login", "/verbose", "/exit", "/quit")
 _BANNER_LINES = (
     " _____ _   _ _   _ _____    _    ____ _____ _   _ _____",
     "|_   _| | | | \\ | | ____|  / \\  / ___| ____| \\ | |_   _|",
@@ -93,7 +93,7 @@ def render_banner(console: Console, engine: AgentEngine) -> None:
         "Mode",
         "Netease live search" if engine.online else "Offline Mock fallback",
     )
-    status.add_row("Commands", "/model  /login  /help  /exit")
+    status.add_row("Commands", "/model  /login  /verbose  /help  /exit")
     console.print(
         Panel(
             status,
@@ -213,7 +213,218 @@ def render_search_result(
         console.print(f"[yellow]数据源降级：{fallback_reason}[/yellow]")
 
 
-def render_event(console: Console, event: AgentEvent) -> None:
+def _short(value: Any, limit: int) -> str:
+    text = " ".join(str(value or "").split())
+    if len(text) <= limit:
+        return text
+    return text[: max(0, limit - 1)] + "…"
+
+
+def _format_elapsed(elapsed_ms: Any) -> str:
+    if not isinstance(elapsed_ms, (int, float)) or elapsed_ms < 0:
+        return "--"
+    return f"{elapsed_ms / 1000:.1f}s"
+
+
+def _provider_compact(step: Mapping[str, Any]) -> str:
+    statuses = step.get("provider_status")
+    if not isinstance(statuses, Mapping):
+        return ""
+    labels = {
+        "tavily": "Tavily",
+        "deepseek": "DeepSeek",
+        "bing": "Bing",
+        "duckduckgo": "DuckDuckGo",
+    }
+    parts: list[str] = []
+    for name in ("tavily", "deepseek", "bing", "duckduckgo"):
+        status = statuses.get(name)
+        if not isinstance(status, Mapping):
+            continue
+        label = str(status.get("label") or labels.get(name, name))
+        state = str(status.get("status") or "")
+        count = status.get("count", 0)
+        if state == "success":
+            parts.append(f"{label} {count}")
+        elif state == "empty":
+            parts.append(f"{label} 空结果")
+        elif state == "disabled":
+            parts.append(f"{label} 已禁用")
+        elif state == "error":
+            parts.append(f"{label} 失败")
+        else:
+            parts.append(f"{label} {count}")
+    return " / ".join(parts)
+
+
+def _render_research_step_verbose(
+    console: Console,
+    step: Mapping[str, Any],
+) -> None:
+    step_type = step.get("type")
+    if step_type == "web_search":
+        statuses = step.get("provider_status")
+        if isinstance(statuses, Mapping):
+            for name, status in statuses.items():
+                if not isinstance(status, Mapping):
+                    continue
+                label = str(status.get("label") or name)
+                state = str(status.get("status") or "-")
+                count = status.get("count", 0)
+                error = str(status.get("error") or "")
+                error_type = str(status.get("error_type") or "")
+                detail = f"    provider {label}: {state}, count={count}"
+                if error_type:
+                    detail += f", error_type={error_type}"
+                if error:
+                    detail += f", error={_short(error, 160)}"
+                console.print(Text(detail, style="dim"))
+        diagnostics = step.get("diagnostics")
+        candidates = (
+            diagnostics.get("candidates")
+            if isinstance(diagnostics, Mapping)
+            else None
+        )
+        if isinstance(candidates, list):
+            for index, item in enumerate(candidates[:5], start=1):
+                if not isinstance(item, Mapping):
+                    continue
+                title = _short(item.get("title"), 70)
+                url = _short(item.get("url"), 120)
+                sources = item.get("sources")
+                source_text = (
+                    "/".join(str(source) for source in sources)
+                    if isinstance(sources, list) and sources
+                    else str(item.get("source") or "")
+                )
+                console.print(
+                    Text(
+                        f"    候选{index}: {title} — {url}"
+                        + (f" [{source_text}]" if source_text else ""),
+                        style="dim",
+                    )
+                )
+    elif step_type == "web_fetch":
+        diagnostics = step.get("diagnostics")
+        if isinstance(diagnostics, Mapping):
+            requested = _short(diagnostics.get("requested_url"), 140)
+            final_url = _short(diagnostics.get("final_url"), 140)
+            if requested:
+                console.print(
+                    Text(f"    请求 URL: {requested}", style="dim")
+                )
+            if final_url and final_url != requested:
+                console.print(
+                    Text(f"    最终 URL: {final_url}", style="dim")
+                )
+            error = str(diagnostics.get("error") or "")
+            if error:
+                console.print(
+                    Text(f"    错误: {_short(error, 200)}", style="red")
+                )
+
+
+def render_research_step(
+    console: Console,
+    step: Mapping[str, Any],
+    *,
+    verbose: bool = False,
+) -> None:
+    step_type = step.get("type")
+    number = step.get("step", "?")
+    reason = _short(step.get("reason"), 90)
+    elapsed = _format_elapsed(step.get("elapsed_ms"))
+
+    if step_type == "web_search":
+        query = _short(step.get("query"), 80)
+        if step.get("blocked"):
+            line = (
+                f"[{number}] 搜索 “{query}” · 已跳过"
+                f"（{_short(step.get('blocked'), 40)}）"
+            )
+            blocked_message = _short(step.get("message"), 100)
+            if blocked_message:
+                line += f" · {blocked_message}"
+        else:
+            providers = _provider_compact(step)
+            line = f"[{number}] 搜索 “{query}”"
+            if providers:
+                line += f" · {providers}"
+            line += (
+                f" · 去重 {step.get('deduped_count', 0)} 条"
+                f" · {elapsed}"
+            )
+        if reason:
+            line += f" · 理由：{reason}"
+        console.print(Text(line, style="cyan"))
+        if verbose:
+            _render_research_step_verbose(console, step)
+        return
+
+    if step_type == "web_fetch":
+        title = _short(step.get("title"), 60)
+        url = _short(step.get("url"), 80)
+        label = title or url or "未命名页面"
+        outcome = str(step.get("outcome") or "")
+        outcome_labels = {
+            "success": "成功",
+            "empty": "空正文",
+            "insufficient_body": "正文不足",
+            "error": "失败",
+            "timeout": "超时",
+        }
+        if step.get("blocked"):
+            line = (
+                f"[{number}] 读取 《{label}》 · 已跳过"
+                f"（{_short(step.get('blocked'), 40)}）"
+            )
+            blocked_message = _short(step.get("message"), 100)
+            if blocked_message:
+                line += f" · {blocked_message}"
+        else:
+            line = (
+                f"[{number}] 读取 《{label}》 · "
+                f"{outcome_labels.get(outcome, outcome or '未知')}"
+            )
+            if outcome == "success":
+                line += f" · 正文 {step.get('content_chars', 0)} 字"
+                if step.get("truncated"):
+                    line += "（已截断）"
+            line += f" · {elapsed}"
+        if reason:
+            line += f" · 理由：{reason}"
+        console.print(Text(line, style="cyan"))
+        if verbose:
+            _render_research_step_verbose(console, step)
+        return
+
+    if step_type == "stop":
+        line = (
+            f"■ 检索停止：{_short(step.get('message'), 100)}"
+            f" · 搜索 {step.get('search_calls', 0)} 次"
+            f" / 抓取 {step.get('fetch_calls', 0)} 次"
+            f" / 有效正文 {step.get('valid_content_count', 0)} 篇"
+            f" · {elapsed}"
+        )
+        console.print(Text(line, style="bold yellow"))
+
+
+def render_event(
+    console: Console,
+    event: AgentEvent,
+    *,
+    verbose: bool = False,
+) -> None:
+    if event.kind == EventKind.STATUS and isinstance(
+        event.data.get("web_research"),
+        Mapping,
+    ):
+        render_research_step(
+            console,
+            event.data["web_research"],
+            verbose=verbose,
+        )
+        return
     if event.kind == EventKind.ASSISTANT_MESSAGE:
         console.print(Panel(Markdown(event.message), border_style="bright_blue"))
     elif event.kind == EventKind.SEARCH_RESULT:
@@ -315,6 +526,7 @@ def main() -> int:
     engine = AgentEngine(llm_client, tools)
     auth_service = NeteaseAuthService(PROJECT_ROOT)
     render_banner(console, engine)
+    verbose_mode = False
 
     history_path = PROJECT_ROOT / ".tuneagent_history"
     session: PromptSession[str] = PromptSession(
@@ -365,13 +577,35 @@ def main() -> int:
                         "读取原文并总结，附来源链接`\n"
                         "- `下载第4条和第8条`（每首单独确认）\n"
                         "- `下载 3334714206`（离线模式）\n\n"
+                        "**联网检索过程**\n\n"
+                        "- 默认 concise：显示步骤、Provider 计数、去重数和耗时\n"
+                        "- `/verbose` 切换详细模式，额外显示 Provider 错误、"
+                        "请求 URL 和候选列表\n\n"
                         "**命令**\n\n"
                         "- `/model` 查看模型，`/model 2` 切换\n"
                         "- `/login` 录入并验证网易云 Cookie\n"
+                        "- `/verbose` 开关检索诊断信息\n"
                         "- `/exit` 退出"
                     ),
                     border_style="bright_blue",
                 )
+            )
+            continue
+        if lowered == "/verbose" or lowered.startswith("/verbose "):
+            argument = (
+                lowered.split(maxsplit=1)[1]
+                if " " in lowered
+                else ""
+            )
+            if argument in {"on", "true", "1", "开启"}:
+                verbose_mode = True
+            elif argument in {"off", "false", "0", "关闭"}:
+                verbose_mode = False
+            else:
+                verbose_mode = not verbose_mode
+            state = "开启" if verbose_mode else "关闭"
+            console.print(
+                f"[cyan]Verbose 检索诊断：{state}[/cyan]"
             )
             continue
         if lowered == "/model":
@@ -394,9 +628,19 @@ def main() -> int:
             continue
 
         last_progress_bucket = -1
+        research_started = False
 
         def handle_event(event: AgentEvent) -> None:
-            nonlocal last_progress_bucket
+            nonlocal last_progress_bucket, research_started
+            if (
+                event.kind == EventKind.STATUS
+                and isinstance(event.data.get("web_research"), Mapping)
+                and not research_started
+            ):
+                console.print(
+                    "[bold magenta]检索过程[/bold magenta]"
+                )
+                research_started = True
             if event.kind == EventKind.DOWNLOAD_PROGRESS:
                 downloaded = int(event.data.get("downloaded", 0))
                 total_value = event.data.get("total")
@@ -412,7 +656,7 @@ def main() -> int:
                         f"[cyan]已下载：{downloaded / 1024:.1f} KiB[/cyan]"
                     )
                 return
-            render_event(console, event)
+            render_event(console, event, verbose=verbose_mode)
 
         try:
             engine.run_turn(

@@ -28,7 +28,7 @@ systemctl is-enabled tuneagent-watch
 
 预期：
 
-- 测试输出 `124 passed`
+- 测试输出 `149 passed`
 - 采集状态显示总轮次大于 0、失败 0
 - 服务输出 `active` 和 `enabled`
 
@@ -50,15 +50,18 @@ systemctl is-enabled tuneagent-watch
 
 ```bash
 .venv/bin/python -m pytest -q tests/test_tavily_search.py \
+  tests/test_deepseek_search.py tests/test_adaptive_web_research.py \
   tests/test_web_fetch.py tests/test_agent_engine.py
 ```
 
 讲解要点：
 
 - `test_web_fetch.py` 使用固定 HTML 与 Fake HTTP 响应，验证标题/正文提取、脚本剔除、截断、HTTP/JSON 错误、非法协议和私网拦截；
-- `test_tavily_search.py` 使用 Mock 响应验证 Tavily 鉴权、额度、429、超时、三源融合和 URL 去重；
+- `test_tavily_search.py` 使用 Mock 响应验证 Tavily 鉴权、额度、429、超时、多源融合和 URL 去重；
+- `test_deepseek_search.py` 验证 DeepSeek 独立 Search API 的 `need_content=false`、字段映射、空结果、401/402/403/429/超时/网络、无 Key 与禁用；
+- `test_adaptive_web_research.py` 验证超过旧 2 次限制仍可继续、并行调用去重、连续无新增停止、硬上限只额外调用一次模型、最终摘要兜底；
 - Agent 测试使用 Scripted LLM，按“搜索 → 抓取 → 最终回答”执行三轮，断言 URL 被传入抓取工具、正文被作为 `tool` 消息回传模型；
-- 这里没有请求真实 Bing 或真实网页，因此只说明工具逻辑可重复，不把它称为在线搜索结果。
+- 这里没有请求真实 Bing、DeepSeek 或真实网页，因此只说明工具逻辑可重复，不把它称为在线搜索结果。
 
 ### 1:20–3:00 主验收：在线搜索 → 阅读原文 → 来源回答
 
@@ -77,14 +80,17 @@ systemctl is-enabled tuneagent-watch
 预期调用顺序：
 
 1. 模型聊天并判断需要最新公开资料；
-2. `TOOL_STARTED web_search`；配置 Tavily 时内部并发请求 Tavily、Bing RSS 与 DuckDuckGo HTML，按 URL 融合并给每条结果标注 `source`；
-3. CLI 来源计数只统计真实返回结果的 Provider，例如“Tavily 3，Bing 2；DuckDuckGo 不可用”；
+2. `TOOL_STARTED web_search`；有可用 Key 时内部并行请求 Tavily、DeepSeek Search 与 Bing RSS（DuckDuckGo 默认禁用），按 URL 融合并给每条结果标注 `source`；
+3. CLI 来源计数只显示真实 Provider 状态，例如“Tavily 3；DeepSeek 2；Bing 1；DuckDuckGo 已禁用”；
 4. 模型从结果中选择 URL，触发 `TOOL_STARTED web_fetch`；
-5. 界面显示“已读取网页正文”；
+5. 界面显示“已读取网页正文”及正文长度；`/verbose` 可展开 Provider 错误类型、请求 URL 和候选列表；
 6. 最终回答依据正文概括，并保留可点击来源。
 
-Web 助手一般最多执行 2 次搜索和 2 次抓取。403/404 后不会重复抓同一 URL，
-最多换一个更相关结果；正文仍不可用时应基于摘要回答并明确“未读取正文”。
+检索预算由模型根据证据判断，前 2 次搜索/抓取只是提示。系统只保留安全上限：
+12 轮、6 次搜索、6 次抓取、约 90 秒；相同查询/URL 不重复，连续两次没有
+新增唯一来源或有效正文时停止。达到上限或连续无新增后只额外调用一次模型整理
+有限回答；若该次仍返回工具调用，直接使用已有结果摘要。最终回答必须区分
+“已读正文”和“仅搜索摘要”，不能把失败或空正文说成成功。
 
 现场记录以下事实，不预先填写成功结果：
 
@@ -145,8 +151,8 @@ CLI 实际工具调用序列：
 针对在线模型不可用的边界，代码会明确提示 `web_search/web_fetch` 无法执行且没有产生
 在线来源，不再展示误导性的空音乐结果。
 
-当前版本已将 Web 工具轮次默认值调整为最多 6 轮，且每次请求最多 2 次搜索和
-2 次抓取；上表是引入该限制前的历史链路记录，新验收应按当前预算重新执行。
+当前版本使用自适应预算：工具轮次最多 12、搜索最多 6 次、抓取最多 6 次、
+单轮约 90 秒；上表是引入自适应预算前的历史链路记录，新验收应按当前预算重新执行。
 
 #### 2026-11-30 Tavily 三后端在线验收
 
@@ -188,6 +194,69 @@ Tavily 返回的前列结果与歌曲主题相关，Bing 补入的“薛”字�
 最终来源：<https://bkso.baidu.com/item/演员/17704276>。本次真实请求没有遇到
 403/404，遇到的是超时，并且没有重复请求失败 URL；403 停止策略由 Fake HTTP
 回归测试覆盖。
+
+#### 2026-12-01 自适应预算与三 Provider 在线验收
+
+环境：`.env` 中 `DEEPSEEK_API_KEY`、`TAVILY_API_KEY` 非空，
+`DEEPSEEK_SEARCH_ENABLED=true`，`TAVILY_ENABLED=true`，
+`DUCKDUCKGO_ENABLED=false`。以下记录只说明 Key 存在，未打印、未写入日志或 Git。
+本机网络下 Tavily、DeepSeek Search、Bing 均返回 `success`；DuckDuckGo 为
+`disabled`（`disabled_by_default`）。本轮没有观察到 401/402/429 或超时。
+
+| # | 实际查询 | Provider 状态 | 搜索/抓取 | 有效正文 | 耗时 | 停止原因 |
+| --- | --- | --- | ---: | ---: | ---: | --- |
+| 1 | 请搜索 Python 最新稳定版的官方发布说明，读取原文，概括三项变化并附来源链接。 | Tavily 6；DeepSeek 6；Bing 6；DDG disabled | 2 / 2 | 2 | 21.8s | 模型判断证据足够 |
+| 2 | 大学生常说的大结果这个说法的溯源 | Tavily 8/8/6；DeepSeek 8/8/6；Bing 8/8/6；DDG disabled | 3 / 2 | 2 | 18.0s | 模型判断证据足够 |
+| 3 | 找一篇最早报道“大结果”这个说法的原始文章或一手采访，读取原文，不要只用百科或二手摘要。 | 每轮 Tavily 10；DeepSeek 10；Bing 10；DDG disabled | 4 / 3 | 3 | 22.8s | 模型判断证据足够 |
+| 4 | 查找 2026 年 11 月教育部本科专业备案和审批结果通知；如果没有，请给出最近一份官方通知并读取原文。 | 首轮 Tavily 8/DeepSeek 7/Bing 8，次轮 8/8/8；DDG disabled | 2 / 3 | 3 | 13.8s | 模型判断证据足够 |
+
+**第 1 组：Python 最新稳定版**
+
+首次搜索候选混入了第三方版本汇总（`teczpert.com`）和历史发布页；模型没有把它们
+当作依据，而是读取以下官方页面正文：
+
+- <https://www.python.org/downloads/>：版本号、发布日期和下载入口；
+- <https://docs.python.org/3/whatsnew/3.15.html>：3.15 的 What's New 原文。
+
+最终回答明确写出 Python 3.15.2 为当前稳定版，三项变化均标注来自已读官方正文，
+并说明第三方版本列表未被采用。旧版 2 次搜索/2 次抓取预算下，本次链路刚好能完成；
+下面两组才会触发旧的硬拦截。
+
+**第 2、3 组：“大结果”溯源与首次失败/修正**
+
+第 2 组是常规溯源查询。模型用了 **3 次搜索**，在旧策略下第 3 次搜索会被直接拒绝。
+它读取了虎嗅《人人想拿大结果》和红网《别被“大结果”绑架了生活》正文，得出
+“夜场行话 → 情感博主 → 全网玩梗”的解释，并明确标注新浪财经和百度百科只看到
+搜索摘要、未读正文，且“最早出处没有可核验的一手记录”。
+
+第 3 组进一步要求“最早的一手来源”。模型用了 **4 次搜索、3 次抓取**，读取：
+
+- <https://finance.sina.com.cn/wm/2026-08-14/doc-ininfvzv2931408.shtml>
+- <https://timeline.sohu.com/news/pLqOYTn8ax>
+- <https://zqb.cyol.com/pc/content/202608/24/content_429813.html>
+
+最终结论是“没有找到最早报道或一手采访”：三篇正文均是二手评论/转述，且互相引用
+“夜场行话”说法；模型没有编造最早出处，而是说明证据边界和可继续追查的方向。
+这组实际触发了旧版 2 次搜索上限和 2 次抓取上限之外的调用。若沿用旧策略，
+第 3 次搜索和第 3 次抓取会被拦截，第三篇正文无法读取；本轮自适应预算允许模型
+在存在明确证据缺口时继续，而不是被固定数字提前截断。
+
+**第 4 组：错误前提修正**
+
+用户询问“2026 年 11 月教育部本科专业备案和审批结果通知”。模型检索后读取教育部
+官方栏目页和两份通知正文，纠正了前提：2026 年没有 11 月的该通知；栏目中 2026 年
+只有 4 月 28 日发布的《普通高等学校本科专业目录（2026年）》通知。最近一份“备案
+和审批结果”通知是 2025 年 4 月 22 日发布的 2024 年度通知（教高函〔2025〕3号）。
+本组用了 **3 次抓取**，旧版 2 次抓取上限会阻止读取第三份正文。
+
+**记录边界**
+
+- 以上是真实 CLI 运行记录，不是 fixture、Fake HTTP 或 Mock 搜索结果。
+- 所有引用链接均来自实际工具结果；未读取正文的材料已明确标为“仅搜索摘要”。
+- “大结果”是网络热词，本轮只能证明现有公开材料如何描述它，不能证明其绝对最早
+  出处；第 3 组如实记录了“没有找到一手来源”。
+- 如果后续 Provider 网络失败或 Key 失效，应记录为 `error`/`disabled`，不能用
+  离线 Mock 搜索替代，也不能把失败写成成功。
 
 ### 3:00–4:00 单次命令模式：音乐搜索 + 清洗
 
@@ -248,8 +317,8 @@ systemctl is-enabled tuneagent-watch
 
 说明：
 
-- 124 个测试全部离线，不依赖真实网络；
-- 覆盖 Agent 回退、搜索→抓取→回答、多搜索后端融合、收费标签与账号权限、多首下载、网页正文解析与私网防护、网易云适配、清洗、UI、采集和调度；
+- 150 个测试全部离线，不依赖真实网络；
+- 覆盖 Agent 回退、自适应检索预算（超过旧 2 次限制继续、连续无新增停止、硬上限有限回答、并行调用去重）、Tavily/DeepSeek/Bing 融合与 Provider 状态、DuckDuckGo 开关、搜索→抓取→回答、收费标签与账号权限、多首下载、网页正文解析与私网防护、网易云适配、清洗、UI、采集和调度；
 - 采集测试使用临时 SQLite 和 fake 数据源，不会污染演示数据。
 
 然后打开 [README](../README.md) 的“项目结构”和“与 DeepSeek Harness 骨架的关系”两节，说明实际 Python 分层和早期 TS 骨架的边界。

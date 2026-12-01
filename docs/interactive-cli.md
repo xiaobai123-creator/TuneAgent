@@ -103,6 +103,7 @@ mode.
 - `/model` lists configured models.
 - `/model <number-or-name>` switches the current model.
 - `/login` validates the configured Netease cookie without downloading audio.
+- `/verbose` toggles detailed search diagnostics.
 - `/help` shows usage examples.
 - `/exit` or `/quit` exits.
 
@@ -110,8 +111,26 @@ mode.
 
 When a question needs current public information, the model can use two tools:
 
-1. `web_search` returns result titles, URLs and snippets through Bing RSS.
+1. `web_search` fuses Tavily, DeepSeek Search and Bing RSS. DuckDuckGo is
+   disabled by default; set `DUCKDUCKGO_ENABLED=true` to re-enable it.
 2. `web_fetch` reads one selected URL and returns the page title and visible body.
+
+Search providers run in parallel when their keys are configured. DeepSeek uses
+the independent `POST https://api.deepseek.com/v1/tools/search` endpoint with
+`need_content=false`; full page content is still read by `web_fetch`. Successful
+DeepSeek Search requests with results may be billed.
+
+The model decides whether existing evidence is sufficient. The first two
+searches/fetches are advisory soft-budget hints, not hard blocks. The system
+only enforces safety limits (12 tool rounds, 6 searches, 6 fetches, about 90
+seconds), blocks duplicate queries/URLs, and stops after two consecutive calls
+with no new unique source or valid body. When a limit is reached, the model gets
+one final call to organize a limited answer; if that call still returns tool
+calls, the engine uses the structured fallback instead of executing them.
+
+The CLI shows a concise research timeline by default. `/verbose` adds provider
+error types, request URLs and candidate lists. Neither mode prints full page
+bodies, cookies or API keys.
 
 The final answer should cite the original or final URL. If fetching fails, the
 model must report that no body was obtained instead of presenting a search
