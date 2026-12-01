@@ -30,7 +30,7 @@ TuneAgent 要解决两件事：
         v
   MusicToolExecutor
         ├─> NeteaseAdapter / MockNeteaseAdapter
-        ├─> platforms/web_search.py（Tavily + DeepSeek + Bing，DDG 可选）
+        ├─> platforms/web_search.py（Tavily + DeepSeek + Bing）
         ├─> platforms/web_fetch.py（HTTP(S) 正文读取与安全校验）
         └─> RealNeteaseDownloader（可选，Cookie + 用户确认）
         │
@@ -54,6 +54,7 @@ TuneAgent 要解决两件事：
 | --- | --- |
 | `tuneagent/agent/engine.py` | Agent 多轮循环：组织消息、调用模型、执行工具、发出事件；按证据状态自适应继续/停止检索，在线失败时回退离线规则 |
 | `tuneagent/agent/research.py` | 单次请求隔离的 `WebResearchState`、集中安全限额、软预算提示、去重和结构化检索轨迹 |
+| `tuneagent/agent/session_view.py` | 与 Rich/Gradio 无关的 trace 摘要、中文步骤、Markdown 渲染、回答预览和 CLI 会话历史 |
 | `tuneagent/agent/llm_client.py` | OpenAI 兼容客户端，模型列表、主备切换、工具调用解析 |
 | `tuneagent/agent/tool_executor.py` | 工具定义、参数校验、音乐搜索/网页搜索/正文抓取/下载执行 |
 | `tuneagent/agent/events.py` | 与展示层无关的事件对象（文本、工具开始/结束、错误等） |
@@ -61,7 +62,7 @@ TuneAgent 要解决两件事：
 | `tuneagent/platforms/netease.py` | 网易云公开搜索接口适配 |
 | `tuneagent/platforms/mock.py` | 本地 fixture 适配器，供离线演示和测试 |
 | `tuneagent/platforms/real_download.py` | 账号标准音质权限检测、受控下载、原子写入、SHA-256 清单 |
-| `tuneagent/platforms/web_search.py` | 并发融合 Tavily、DeepSeek Search 与 Bing，可选 DuckDuckGo；规范化 URL、去重并标注来源和 Provider 状态 |
+| `tuneagent/platforms/web_search.py` | 并发融合 Tavily、DeepSeek Search 与 Bing；规范化 URL、去重并标注来源和 Provider 状态 |
 | `tuneagent/platforms/web_fetch.py` | 抓取公开静态网页，校验 URL/DNS/重定向，提取标题和可见正文 |
 | `tuneagent/cleaning/models.py` | 平台无关的 `Song` 模型 |
 | `tuneagent/cleaning/pipeline.py` | 去重、免费/VIP/付费统计、all/free/playable 筛选和清洗报告 |
@@ -70,7 +71,7 @@ TuneAgent 要解决两件事：
 | `tuneagent/collector/store.py` | SQLite schema、运行记录、原始数据、歌曲、快照、状态 |
 | `tuneagent/collector/runner.py` | 单轮采集：抓取 → 保存原始 → 解析 → 清洗 → 对比 → 入库 |
 | `tuneagent/collector/scheduler.py` | 固定间隔运行、失败指数退避、优雅停止 |
-| `tuneagent/ui/service.py` | Gradio 搜索服务，目前使用离线 Mock 平台 |
+| `tuneagent/ui/service.py` | 独立的搜索服务；音乐 Mock 搜索 + 真实 Web Agent 查询（每次请求创建独立 AgentEngine） |
 | `scripts/*.py` | 各运行入口和开发工具 |
 | `tests/*` | 离线测试与 fixtures |
 
@@ -95,16 +96,15 @@ TuneAgent 要解决两件事：
 
 **离线模式**：没有配置模型 Key，或所有模型都失败时，`AgentEngine` 使用 `parse_intent` 解析请求，并用 Mock 适配器完成搜索。这样即使验收现场没有网络或 API Key，CLI 仍能演示完整的清洗流程。
 
-**Web UI**：`scripts/run_ui.py` 复用 `tuneagent/ui/service.py`，目前只提供 Mock 平台，用于展示搜索、去重和清洗漏斗，不承担真实下载。
+**Web UI**：`scripts/run_ui.py` 复用 `tuneagent/ui/service.py`。音乐页继续使用 Mock 平台展示搜索、去重和清洗漏斗；联网问答页通过真实 `AgentEngine` 调用 Tavily/DeepSeek/Bing 和 `web_fetch`，用默认折叠的 Accordion 展示 `research_trace`。UI 不提供 Cookie、下载权限或密钥输入，联网问答每次请求创建独立 AgentEngine。
 
 ## 5. 网页搜索与正文抓取
 
 需要实时公开资料时，Agent 使用标准 OpenAI 工具调用完成两段式链路：
 
 1. 有可用 Key 时，`web_search(query, max_results)` 并行查询 Tavily Search、
-   DeepSeek 独立 Search API 和 Bing RSS；DuckDuckGo 默认禁用，设置
-   `DUCKDUCKGO_ENABLED=true` 后才加入并行请求。缺少某个 Key 或配置为
-   `false` 时跳过该 Provider，并在 `provider_status` 中标记 `disabled`。
+   DeepSeek 独立 Search API 和 Bing RSS。缺少某个 Key 或配置为 `false`
+   时跳过该 Provider，并在 `provider_status` 中标记 `disabled`。
 2. DeepSeek Search 使用 `POST https://api.deepseek.com/v1/tools/search`，
    复用 `DEEPSEEK_API_KEY`，请求显式设置 `need_content=false`；映射
    `title/url/snippet/summary/date`，并保留 `rerank_score/authority` 作为
@@ -117,7 +117,7 @@ TuneAgent 要解决两件事：
    再按 URL 去重；Tavily 按其自身 score 排序，DeepSeek 按其自身
    `rerank_score` 排序，Bing 保持原有顺序。不同 Provider 的分数不互相比较。
 5. 每条结果保留真实 `source`，同一 URL 的其他来源记录在 `sources`；融合
-   优先级为 Tavily → DeepSeek → Bing → 可选 DuckDuckGo。
+   优先级为 Tavily → DeepSeek → Bing。
 6. 模型获得标题、URL、摘要、发布时间和来源，需要正文依据时选 URL 调用
    `web_fetch(url, max_chars)`。
 7. 抓取工具校验地址和 DNS 后发出 HTTP(S) 请求，提取页面标题和可见正文。
@@ -159,8 +159,10 @@ TuneAgent 要解决两件事：
 `data["web_research"]` 中携带步骤序号、Provider 状态、去重数、抓取结果、
 有效正文、耗时、继续/停止原因等元数据。事件和 `AgentTurnResult.research_trace`
 不包含完整正文、Cookie、Authorization、临时音频 URL 或模型隐藏推理。
-CLI 默认 concise 展示，`/verbose` 展开 Provider 错误、请求 URL 和候选列表；
-同一事件流可直接供未来的 Web UI 使用。
+CLI 默认只显示检索开始提示和完成摘要，`/trace` 展开最近一次 Web 轨迹，
+`/history` 显示当前进程内最近 10 组问答。CLI 与 Gradio 共用
+`session_view.py` 的 trace 摘要和 Markdown 渲染，不各自复制检索策略；
+Gradio 的联网问答每次请求创建独立 AgentEngine，不共享会话消息。
 
 ## 6. 24 小时采集的数据流
 
@@ -219,7 +221,7 @@ TS 骨架中的 `apps/cli` 保留了一个可选桥接壳，可以转调 Python 
 - `tests/test_agent_engine.py`：工具循环、搜索→抓取→回答、模型失败、离线回退、事件；
 - `tests/test_adaptive_web_research.py`：自适应继续/停止、并行调用去重、连续无新增、搜索/抓取/时间上限、最终整理只调用一次、摘要兜底；
 - `tests/test_deepseek_search.py`：DeepSeek Search 字段映射、`need_content=false`、空结果、401/402/403/429/超时/网络、无 Key 与禁用、Provider 优先级；
-- `tests/test_web_search_fusion.py`：多后端并发、URL 去重、来源标注、DuckDuckGo 开关、单源降级和全部失败；
+- `tests/test_web_search_fusion.py`：三 Provider 并发、URL 去重、来源标注、单源降级和全部失败；
 - `tests/test_cleaning_pipeline.py`：去重、收费分类、免费筛选、排序回退；
 - `tests/test_music_permissions.py`：收费标签、playable 权限场景、权限工具和多首下载；
 - `tests/test_collector.py`：榜单解析、清洗指标、SQLite、增量对比、重试、调度；
@@ -227,7 +229,10 @@ TS 骨架中的 `apps/cli` 保留了一个可选桥接壳，可以转调 Python 
 - `tests/test_real_download.py`：Cookie、下载边界、原子写入；
 - `tests/test_web_search.py`：Bing RSS 解析和链接校验；
 - `tests/test_web_fetch.py`：标题/正文提取、脚本剔除、截断、HTTP/JSON 错误、协议和私网防护；
-- `tests/test_ui_service.py`：Gradio 服务的清洗报告。
+- `tests/test_session_view.py`：trace 摘要、中文步骤、Markdown 转义/链接校验、回答预览、历史顺序与截断；
+- `tests/test_fuzzy_research.py`：模糊查询提示字段和“不写死具体梗答案”；
+- `tests/test_ui_service.py`：音乐搜索、Web Agent 服务、Gradio Accordion 默认折叠；
+- `tests/test_interactive_cli.py`：命令、帮助、Cookie 隐藏输入和本地命令清理。
 
 运行：
 
@@ -235,13 +240,13 @@ TS 骨架中的 `apps/cli` 保留了一个可选桥接壳，可以转调 Python 
 python -m pytest -q
 ```
 
-当前 153 个测试通过，全部使用本地 fixtures、Fake HTTP 响应、Mock 适配器、Fake 数据源和临时 SQLite。
+当前 178 个测试通过，全部使用本地 fixtures、Fake HTTP 响应、Mock 适配器、Fake 数据源和临时 SQLite。
 
 ## 10. 设计取舍与限制
 
 - **只接入网易云一个平台**：课程项目优先做深一条链路，而不是铺很多平台。
 - **检索不是长期学习**：`WebResearchState` 只服务当前用户请求，模型看到的是本轮工具状态和软预算提示；系统不声称模型拥有跨会话经验。
-- **DuckDuckGo 默认禁用**：当前服务器长期 `Network is unreachable`，代码和测试保留，需显式设置 `DUCKDUCKGO_ENABLED=true`。DeepSeek Search 独立 API 成功且有结果时可能计费，不宣称免费。
+- **Provider 固定为三种**：当前为 Tavily、DeepSeek Search、Bing RSS。DuckDuckGo 已作为历史 Provider 移除；DeepSeek Search 独立 API 成功且有结果时可能计费，不宣称免费。
 - **公开接口可能变化**：采集器有超时、重试和退避，但不能保证接口永远可用；失败会保留上一轮成功快照。
 - **UI 只演示 Mock 数据**：真实搜索和下载以交互式 CLI 为主，避免在浏览器里暴露 Cookie 或下载权限。
 - **抓取不执行 JavaScript**：只面向公开静态页面，复杂客户端渲染页面可能只能得到空正文或有限正文；工具会如实返回空正文。

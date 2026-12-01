@@ -1,4 +1,4 @@
-"""Search public web pages through fused RSS and HTML backends."""
+"""Search public web pages through fused search APIs and RSS backend."""
 
 from __future__ import annotations
 
@@ -16,11 +16,9 @@ from collections.abc import Callable
 from html.parser import HTMLParser
 
 BING_RSS_ENDPOINT = "https://cn.bing.com/search"
-DUCKDUCKGO_HTML_ENDPOINT = "https://html.duckduckgo.com/html/"
 TAVILY_SEARCH_ENDPOINT = "https://api.tavily.com/search"
 DEEPSEEK_SEARCH_ENDPOINT = "https://api.deepseek.com/v1/tools/search"
 BING_REQUEST_TIMEOUT_SECONDS = 8
-DUCKDUCKGO_REQUEST_TIMEOUT_SECONDS = 8
 TAVILY_REQUEST_TIMEOUT_SECONDS = 10
 DEEPSEEK_REQUEST_TIMEOUT_SECONDS = 10
 REQUEST_TIMEOUT_SECONDS = BING_REQUEST_TIMEOUT_SECONDS
@@ -91,115 +89,6 @@ class _DescriptionTextExtractor(HTMLParser):
 
     def handle_data(self, data: str) -> None:
         self.parts.append(data)
-
-
-class _DuckDuckGoHTMLParser(HTMLParser):
-    _VOID_TAGS = {
-        "area",
-        "base",
-        "br",
-        "col",
-        "embed",
-        "hr",
-        "img",
-        "input",
-        "link",
-        "meta",
-        "param",
-        "source",
-        "track",
-        "wbr",
-    }
-
-    def __init__(self) -> None:
-        super().__init__(convert_charrefs=True)
-        self.results: list[dict[str, str]] = []
-        self._current: dict[str, str] | None = None
-        self._capture_kind = ""
-        self._capture_parts: list[str] = []
-        self._capture_depth = 0
-
-    def _finish_capture(self) -> None:
-        if self._current is not None and self._capture_kind:
-            value = _normalize_text("".join(self._capture_parts))
-            if self._capture_kind == "snippet":
-                value = value[:SNIPPET_LIMIT]
-            self._current[self._capture_kind] = value
-        self._capture_kind = ""
-        self._capture_parts = []
-        self._capture_depth = 0
-
-    def _start_capture(self, kind: str) -> None:
-        self._capture_kind = kind
-        self._capture_parts = []
-        self._capture_depth = 1
-
-    def handle_starttag(
-        self,
-        tag: str,
-        attrs: list[tuple[str, str | None]],
-    ) -> None:
-        attributes = dict(attrs)
-        classes = set((attributes.get("class") or "").split())
-
-        if tag == "a" and "result__a" in classes:
-            self._finish_capture()
-            url = _normalize_duckduckgo_url(attributes.get("href") or "")
-            if not url:
-                self._current = None
-                return
-            self._current = {
-                "title": "",
-                "url": url,
-                "snippet": "",
-                "published": "",
-                "source": "duckduckgo",
-            }
-            self.results.append(self._current)
-            self._start_capture("title")
-            return
-
-        if (
-            self._current is not None
-            and "result__snippet" in classes
-            and tag in {"a", "div", "span"}
-        ):
-            self._finish_capture()
-            self._start_capture("snippet")
-            return
-
-        if self._capture_kind and tag not in self._VOID_TAGS:
-            self._capture_depth += 1
-
-    def handle_endtag(self, tag: str) -> None:
-        if not self._capture_kind or tag in self._VOID_TAGS:
-            return
-        self._capture_depth -= 1
-        if self._capture_depth <= 0:
-            self._finish_capture()
-
-    def handle_data(self, data: str) -> None:
-        if self._capture_kind:
-            self._capture_parts.append(data)
-
-    def readable_results(self) -> list[dict[str, str]]:
-        self._finish_capture()
-        results: list[dict[str, str]] = []
-        for item in self.results:
-            title = _normalize_text(item.get("title", ""))
-            url = item.get("url", "")
-            if not title or not url:
-                continue
-            results.append(
-                {
-                    "title": title,
-                    "url": url,
-                    "snippet": item.get("snippet", ""),
-                    "published": "",
-                    "source": "duckduckgo",
-                }
-            )
-        return results
 
 
 SearchFetcher = Callable[[str, int], list[dict]]
@@ -304,54 +193,6 @@ def _search_bing_once(query: str, max_results: int) -> list[dict]:
     return results
 
 
-def _normalize_duckduckgo_url(value: str) -> str:
-    candidate = html.unescape(value.strip())
-    if not candidate:
-        return ""
-    if candidate.startswith("//"):
-        candidate = f"https:{candidate}"
-    candidate = urllib.parse.urljoin(DUCKDUCKGO_HTML_ENDPOINT, candidate)
-
-    parsed = urllib.parse.urlsplit(candidate)
-    hostname = (parsed.hostname or "").lower()
-    if hostname in {
-        "duckduckgo.com",
-        "www.duckduckgo.com",
-        "html.duckduckgo.com",
-    }:
-        if not parsed.path.startswith("/l/"):
-            return ""
-        target = urllib.parse.parse_qs(parsed.query).get("uddg", [""])[0]
-        candidate = target
-
-    return _normalize_result_url(candidate)
-
-
-def _search_duckduckgo_once(query: str, max_results: int) -> list[dict]:
-    url = (
-        f"{DUCKDUCKGO_HTML_ENDPOINT}?q="
-        f"{urllib.parse.quote_plus(query)}"
-    )
-    request = urllib.request.Request(
-        url,
-        headers={
-            "User-Agent": USER_AGENT,
-            "Accept": "text/html,application/xhtml+xml",
-            "Accept-Language": "zh-CN,zh;q=0.9,en;q=0.7",
-        },
-    )
-    with urllib.request.urlopen(
-        request,
-        timeout=DUCKDUCKGO_REQUEST_TIMEOUT_SECONDS,
-    ) as response:
-        raw = response.read()
-
-    parser = _DuckDuckGoHTMLParser()
-    parser.feed(raw.decode("utf-8", errors="replace"))
-    parser.close()
-    return parser.readable_results()[:max_results]
-
-
 def _tavily_enabled() -> tuple[bool, str]:
     if not _env_enabled("TAVILY_ENABLED", default=True):
         return False, "disabled_by_config"
@@ -365,12 +206,6 @@ def _deepseek_enabled() -> tuple[bool, str]:
         return False, "disabled_by_config"
     if not os.getenv("DEEPSEEK_API_KEY", "").strip():
         return False, "missing_api_key"
-    return True, ""
-
-
-def _duckduckgo_enabled() -> tuple[bool, str]:
-    if not _env_enabled("DUCKDUCKGO_ENABLED", default=False):
-        return False, "disabled_by_default"
     return True, ""
 
 
@@ -682,7 +517,6 @@ def _search_web_fused(
         "tavily": "Tavily",
         "deepseek": "DeepSeek",
         "bing": "Bing",
-        "duckduckgo": "DuckDuckGo",
     }
 
     def mark_disabled(name: str, reason: str) -> None:
@@ -707,12 +541,6 @@ def _search_web_fused(
         mark_disabled("deepseek", deepseek_reason)
 
     backends.append(("bing", _search_bing_once))
-
-    duckduckgo_enabled, duckduckgo_reason = _duckduckgo_enabled()
-    if duckduckgo_enabled:
-        backends.append(("duckduckgo", _search_duckduckgo_once))
-    else:
-        mark_disabled("duckduckgo", duckduckgo_reason)
 
     outcomes: dict[str, tuple[list[dict], str, str]] = {}
     with concurrent.futures.ThreadPoolExecutor(

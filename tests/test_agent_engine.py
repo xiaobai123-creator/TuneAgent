@@ -277,6 +277,24 @@ class AgentEngineTests(unittest.TestCase):
         result = AgentTurnResult(final_text="ok", events=())
         self.assertEqual(result.research_trace, ())
 
+    def test_empty_input_returns_user_facing_message(self) -> None:
+        engine = AgentEngine(
+            None,
+            MusicToolExecutor(PROJECT_ROOT, adapter_mode="mock"),
+        )
+        events = []
+
+        result = engine.run_turn("   ", event_sink=events.append)
+
+        self.assertEqual(result.final_text, "请输入搜索或下载请求")
+        self.assertTrue(
+            any(
+                event.kind == EventKind.ASSISTANT_MESSAGE
+                and event.message == "请输入搜索或下载请求"
+                for event in events
+            )
+        )
+
     def test_default_tool_round_limit_is_twelve(self) -> None:
         engine = AgentEngine(
             None,
@@ -483,6 +501,13 @@ class AgentEngineTests(unittest.TestCase):
                     "published": "",
                     "source": "bing",
                 },
+                {
+                    "title": "DeepSeek result",
+                    "url": "https://deepseek.example/result",
+                    "snippet": "",
+                    "published": "",
+                    "source": "deepseek",
+                },
             ],
             {
                 "tavily": {
@@ -497,11 +522,11 @@ class AgentEngineTests(unittest.TestCase):
                     "count": 1,
                     "error": "",
                 },
-                "duckduckgo": {
-                    "label": "DuckDuckGo",
-                    "status": "error",
-                    "count": 0,
-                    "error": "unavailable",
+                "deepseek": {
+                    "label": "DeepSeek",
+                    "status": "success",
+                    "count": 1,
+                    "error": "",
                 },
             },
         )
@@ -520,8 +545,8 @@ class AgentEngineTests(unittest.TestCase):
         self.assertTrue(
             any(
                 "Tavily 1" in message
+                and "DeepSeek 1" in message
                 and "Bing 1" in message
-                and "DuckDuckGo 不可用" in message
                 for message in status_messages
             )
         )

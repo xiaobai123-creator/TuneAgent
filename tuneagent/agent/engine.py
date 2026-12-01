@@ -65,10 +65,9 @@ def _web_search_status_message(content: Mapping[str, Any]) -> str:
         "tavily": "Tavily",
         "deepseek": "DeepSeek",
         "bing": "Bing",
-        "duckduckgo": "DuckDuckGo",
     }
     details: list[str] = []
-    for name in ("tavily", "deepseek", "bing", "duckduckgo"):
+    for name in ("tavily", "deepseek", "bing"):
         status = provider_status.get(name)
         if not isinstance(status, dict):
             continue
@@ -129,6 +128,20 @@ SYSTEM_PROMPT = """你是 TuneAgent，一个中文音乐搜索、下载与公开
    Cookie 只表示登录状态，不表示 VIP；未检测时明确写“未检测”。
 10. 查询“最新稳定版”时，优先使用官方下载、发布或版本列表页面核验版本号
     和发布日期；旧版 What's New 页面不能单独证明它是当前最新稳定版。
+11. 对网络热梗、谐音、错别字、人物绰号、口语化或缺少上下文的查询，先判断
+    检索方向。可在首次工具调用前的 assistant 可见内容中用一两句话说明：
+    task_type、1-3 个候选理解、2-3 个拟搜索词、wanted_artifact 和
+    answer_condition；不要输出隐藏推理。候选理解只用于构造搜索，不能直接
+    当成事实回答。根据第一轮结果决定是否继续，不机械执行全部 query。
+    - 梗/出处类：可组合精确短语、人物 + 梗、出处/原视频/最早/梗解释、
+      可能的同音字、别名或正确实体名称；
+    - “网页版链接”类：必须验证页面内容与用户目标一致，返回实际候选 URL；
+      找不到可核验入口时明确说明，不用无关搜索页冒充目标链接；
+    - 人物 + 饮料/绰号等关系：搜索人物与对象的组合、梗解释、原视频或社区
+      讨论；有多个说法时列出“常见说法”和真实来源，不指定没有证据的对应关系。
+    最终可以使用“常见说法是……”“可能指……”“目前能核实的信息是……”
+    “尚未找到可核验的一手出处……”等措辞，但这些措辞不能替代来源，也不能
+    把不确定内容写成确定事实。
 """
 
 
@@ -200,8 +213,13 @@ class AgentEngine:
 
         normalized_text = user_text.strip()
         if not normalized_text:
-            emit(EventKind.ERROR, "请输入搜索或下载请求")
-            return AgentTurnResult(final_text="", events=tuple(events))
+            message = "请输入搜索或下载请求"
+            emit(EventKind.ERROR, message)
+            emit(EventKind.ASSISTANT_MESSAGE, message)
+            return AgentTurnResult(
+                final_text=message,
+                events=tuple(events),
+            )
 
         if not self.online:
             emit(

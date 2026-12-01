@@ -5,11 +5,20 @@ from __future__ import annotations
 from dataclasses import dataclass
 from pathlib import Path
 
+from tuneagent.agent.engine import AgentEngine
 from tuneagent.agent.intent_parser import IntentParseError, SearchIntent, parse_intent
+from tuneagent.agent.llm_client import (
+    LLMClient,
+    LLMNoModelsError,
+    LLMClientError,
+)
+from tuneagent.agent.session_view import trace_markdown, trace_summary
+from tuneagent.agent.tool_executor import MusicToolExecutor
 from tuneagent.cleaning.pipeline import CleaningPipeline, CleaningReport
 from tuneagent.platforms.base import AdapterError, PlatformAdapter
 from tuneagent.platforms.mock import MockNeteaseAdapter
 
+PROJECT_ROOT = Path(__file__).resolve().parents[2]
 DEFAULT_PLATFORM_LABEL = "网易云 Mock"
 RESULT_HEADERS = (
     "序号",
@@ -31,6 +40,61 @@ class UIResult:
     report_markdown: str
     intent: SearchIntent | None = None
     report: CleaningReport | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class UIWebResult:
+    final_answer: str
+    summary: str
+    trace_markdown: str
+
+
+def create_web_agent_engine(
+    project_root: str | Path | None = None,
+) -> AgentEngine:
+    """Create a fresh AgentEngine for one UI request/session."""
+
+    root = Path(project_root or PROJECT_ROOT).resolve()
+    try:
+        llm_client: LLMClient | None = LLMClient.from_default_config()
+    except (FileNotFoundError, LLMNoModelsError, ValueError):
+        llm_client = None
+    tools = MusicToolExecutor(root, adapter_mode="auto")
+    return AgentEngine(llm_client, tools)
+
+
+def run_web_query(
+    request_text: str,
+    *,
+    engine: AgentEngine | None = None,
+    project_root: str | Path | None = None,
+) -> UIWebResult:
+    """Run one real Agent turn for the Web UI without exposing events."""
+
+    if not request_text or not request_text.strip():
+        return UIWebResult(
+            final_answer="请输入一个联网问题。",
+            summary="",
+            trace_markdown="暂无检索过程",
+        )
+    active_engine = engine or create_web_agent_engine(project_root)
+    try:
+        result = active_engine.run_turn(request_text.strip())
+    except (LLMClientError, OSError, RuntimeError, ValueError) as error:
+        return UIWebResult(
+            final_answer=(
+                "### 无法完成检索\n\n"
+                f"Agent 运行失败：{type(error).__name__}"
+            ),
+            summary="",
+            trace_markdown="暂无检索过程",
+        )
+    trace = result.research_trace
+    return UIWebResult(
+        final_answer=result.final_text or "请求已处理完成。",
+        summary=trace_summary(trace, hint=""),
+        trace_markdown=trace_markdown(trace),
+    )
 
 
 def available_platforms() -> tuple[str, ...]:

@@ -103,22 +103,32 @@ mode.
 - `/model` lists configured models.
 - `/model <number-or-name>` switches the current model.
 - `/login` validates the configured Netease cookie without downloading audio.
-- `/verbose` toggles detailed search diagnostics.
+- `/trace` shows the most recent Web research trace.
+- `/history` shows the last 10 user questions and final-answer previews.
 - `/help` shows usage examples.
 - `/exit` or `/quit` exits.
+
+`/trace` and `/history` are local commands; they are not recorded as Agent Q&A.
+`/verbose` has been removed.
 
 ## Web question answering
 
 When a question needs current public information, the model can use two tools:
 
-1. `web_search` fuses Tavily, DeepSeek Search and Bing RSS. DuckDuckGo is
-   disabled by default; set `DUCKDUCKGO_ENABLED=true` to re-enable it.
+1. `web_search` fuses Tavily, DeepSeek Search and Bing RSS in parallel.
 2. `web_fetch` reads one selected URL and returns the page title and visible body.
 
 Search providers run in parallel when their keys are configured. DeepSeek uses
 the independent `POST https://api.deepseek.com/v1/tools/search` endpoint with
 `need_content=false`; full page content is still read by `web_fetch`. Successful
 DeepSeek Search requests with results may be billed.
+
+For ambiguous memes, homophones, typos, nicknames and link requests, the model
+may briefly state a visible search direction before calling tools: `task_type`,
+1–3 candidate interpretations, 2–3 proposed queries, `wanted_artifact` and
+`answer_condition`. These interpretations only guide search; they are never
+treated as facts. The CLI does not show this plan by default, and `/trace` only
+shows the queries actually executed.
 
 The model decides whether existing evidence is sufficient. The first two
 searches/fetches are advisory soft-budget hints, not hard blocks. The system
@@ -128,9 +138,12 @@ with no new unique source or valid body. When a limit is reached, the model gets
 one final call to organize a limited answer; if that call still returns tool
 calls, the engine uses the structured fallback instead of executing them.
 
-The CLI shows a concise research timeline by default. `/verbose` adds provider
-error types, request URLs and candidate lists. Neither mode prints full page
-bodies, cookies or API keys.
+By default the CLI only prints “正在搜索并阅读来源…” and a completion summary
+such as “检索完成：阅读 2 篇正文 · 用时 18 秒”. Use `/trace` for step numbers,
+actual queries, `来源：Tavily / DeepSeek / Bing`, fetched titles and links,
+success/empty/insufficient/failed/timeout states, stop reason and total time.
+Neither mode prints full page bodies, cookies or API keys. The final answer is
+rendered in a separate panel.
 
 The final answer should cite the original or final URL. If fetching fails, the
 model must report that no body was obtained instead of presenting a search

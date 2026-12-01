@@ -8,15 +8,16 @@ TuneAgent 是一个面向“数据爬虫与清洗”课程的本地 Agent。它�
 
 - **自然语言搜索**：输入“国风 按热度 前15”，Agent 调用搜索工具，默认返回完整结果，并分别展示收费属性和账号权限。
 - **数据清洗**：按歌曲 ID 和“标准化标题 + 歌手”去重、排序并统计免费/VIP/付费；不再把收费歌曲默认丢弃。
-- **联网搜索**：有可用 Key 时并行融合 Tavily、DeepSeek Search 与 Bing RSS；DuckDuckGo 因部分服务器网络不可达而默认禁用，可用 `DUCKDUCKGO_ENABLED=true` 恢复。结果会规范化 URL、去除常见跟踪参数并标注真实来源。
+- **联网搜索**：有可用 Key 时并行融合 Tavily、DeepSeek Search 与 Bing RSS。结果会规范化 URL、去除常见跟踪参数并标注真实来源。
 - **自适应检索预算**：模型根据工具结果自行判断证据是否足够；前 2 次搜索/抓取只是提示，不硬性拦截。系统只保留搜索 6 次、抓取 6 次、12 轮、约 90 秒的安全上限，并在达到上限或连续无新增证据时要求模型基于已有结果作有限回答。
+- **模糊查询规划**：对热梗、谐音、错别字、人物绰号和“网页版链接/最早出处”类问题，模型先用简短可见方向规划互补搜索；候选理解只用于搜索，不作为事实回答。
 - **网页正文读取**：Agent 可把搜索得到的 URL 交给 `web_fetch`，读取公开静态网页正文；支持标题提取、脚本剔除、正文截断，并阻止访问本机、私网和云元数据地址。
 - **账号权限检测**：复用标准音质歌曲地址接口逐首检查当前账号权限，只返回状态，不下载音频、不暴露临时 URL。
 - **受控下载**：使用自己的网易云 Cookie，只下载标准音质 MP3；多首歌逐首确认、逐首汇报，不绕过 VIP 或版权限制。
 - **24 小时采集**：定时抓取网易云新歌榜，保存原始 JSON、歌曲档案、每轮榜单快照和质量报告。
 - **跨批次对比**：统计新上榜、掉榜、排名上升/下降，并保留上一轮成功快照。
-- **可选 Web UI**：Gradio 界面用于演示搜索和清洗漏斗，目前使用离线 Mock 数据。
-- **离线测试**：153 个测试，不依赖真实网络和模型 API。
+- **可选 Web UI**：Gradio 界面包含音乐 Mock 搜索和真实联网问答；联网问答使用可折叠面板展示检索过程。
+- **离线测试**：178 个测试，不依赖真实网络和模型 API。
 
 ## 当前工具与真实运行边界
 
@@ -24,7 +25,7 @@ TuneAgent 是一个面向“数据爬虫与清洗”课程的本地 Agent。它�
 | --- | --- | --- |
 | `search_music` | 搜索网易云音乐并执行清洗 | `all` 展示全部，`free` 仅 fee=0，`playable` 检测排序后的前 10 个真实搜索候选；Mock 不执行账号权限检测 |
 | `check_song_access` | 检查最多 10 首歌的标准音质权限 | 只检查权限，不下载音频，不返回临时音频 URL 或 Cookie |
-| `web_search` | 融合 Tavily、DeepSeek Search 与 Bing RSS | 有 Key 的 Provider 并行请求；DuckDuckGo 默认禁用，`DUCKDUCKGO_ENABLED=true` 可恢复；各源独立超时、错误类型和状态隔离 |
+| `web_search` | 融合 Tavily、DeepSeek Search 与 Bing RSS | 有 Key 的 Provider 并行请求；各源独立超时、错误类型和状态隔离 |
 | `web_fetch` | 读取搜索结果的网页正文 | 真实请求公开 HTTP(S) 静态页面；不执行 JavaScript，不启动浏览器，不访问私网 |
 | `download_song` | 下载用户有权访问的歌曲 | 真实下载，需要用户自己的 Cookie；多首请求逐项调用并逐首确认 |
 
@@ -32,11 +33,11 @@ TuneAgent 是一个面向“数据爬虫与清洗”课程的本地 Agent。它�
 `web_search` 获取标题和 URL → `web_fetch` 读取正文 → 模型依据正文回答并保留来源。
 如果抓取失败，回答会说明失败，不会把搜索摘要冒充为原文。
 
-CLI 默认以 concise 模式显示“检索过程”时间线：步骤序号、搜索词、各 Provider
-真实状态和返回数、去重后候选数、抓取页面标题、成功/失败/超时、正文长度和耗时。
-输入 `/verbose` 可展开 Provider 错误类型、请求 URL 和候选列表；不会打印完整正文、
-Cookie 或 API Key。停止时会显示“证据足够”“连续无新增有效信息”“达到安全上限”
-等来自工具状态或模型可见说明的原因。
+CLI 默认只显示“正在搜索并阅读来源…”和一条检索完成摘要，例如
+“检索完成：阅读 2 篇正文 · 用时 18 秒”。输入 `/trace` 查看最近一次 Web
+检索的实际搜索词、来源品牌、读取页面标题和链接、成功/失败/超时及停止原因；
+输入 `/history` 查看当前进程内最近 10 组用户问题与最终回答预览。
+`/verbose` 已移除。检索过程不会打印完整正文、Cookie 或 API Key。
 
 ## 快速开始
 
@@ -110,7 +111,6 @@ OPENAI_API_KEY=your-openai-api-key
 TAVILY_API_KEY=your-tavily-api-key
 TAVILY_ENABLED=true
 DEEPSEEK_SEARCH_ENABLED=true
-DUCKDUCKGO_ENABLED=false
 ```
 
 模型列表在 `config/llm_models.toml`，API Key 只通过环境变量读取，不写进配置文件。
@@ -128,9 +128,9 @@ DeepSeek Search 使用官方独立接口
 独立 Search API 的成功且有结果的请求可能计费（官方文档按每 1,000 次成功请求
 计价），本项目不宣称其免费。
 
-DuckDuckGo HTML 后端默认禁用，因为当前服务器长期出现
-`Network is unreachable`。代码和测试保留，设置 `DUCKDUCKGO_ENABLED=true`
-即可重新启用。两个布尔开关接受 `true/false`、`1/0`、`yes/no`、`on/off`。
+当前有效搜索 Provider 为 Tavily、DeepSeek Search 和 Bing RSS。两个布尔开关
+`TAVILY_ENABLED`、`DEEPSEEK_SEARCH_ENABLED` 接受 `true/false`、`1/0`、
+`yes/no`、`on/off`；无 Key 时自动跳过对应 Provider。
 
 不填 Key 也能运行：CLI 会进入离线规则模式，使用本地 Mock 数据和规则解析；在线模型全部失败时，当前请求也会自动回退到离线模式。
 
@@ -142,7 +142,7 @@ DuckDuckGo HTML 后端默认禁用，因为当前服务器长期出现
 | 交互式 CLI | `python scripts/interactive_cli.py` | 主入口，支持模型对话、工具调用、下载确认 |
 | 单次命令模式 | `python scripts/run_cli.py '国风 按热度 前15'` | 适合调试和自动化；默认 Mock，加 `--real` 使用网易云公开搜索 |
 | 24 小时采集 | `python scripts/run_watch.py --status` | 查看采集状态；`--once` 只抓一轮 |
-| Gradio UI | `python scripts/run_ui.py` | 可选，离线 Mock 数据演示，默认 `127.0.0.1:7860` |
+| Gradio UI | `python scripts/run_ui.py` | 可选，音乐 Mock 搜索 + 真实联网问答（折叠检索过程），默认 `127.0.0.1:7860` |
 
 `run_cli.py` 还可以把清洗结果导出成 JSON，适合验收时展示清洗报告：
 
@@ -178,11 +178,11 @@ python scripts/run_watch.py
 ## 项目结构
 
 ```text
-tuneagent/agent        Agent 循环、LLM 客户端、工具执行、事件、自适应检索状态
+tuneagent/agent        Agent 循环、LLM 客户端、工具执行、事件、自适应检索状态、trace/历史展示辅助
 tuneagent/platforms    网易云适配、Mock、真实下载、Cookie、多源网页搜索、网页正文抓取
 tuneagent/cleaning     单次搜索的清洗管线与歌曲模型
 tuneagent/collector    24 小时采集、跨批次清洗、SQLite、调度
-tuneagent/ui           Gradio 搜索与清洗报告服务
+tuneagent/ui           Gradio 音乐搜索与真实联网问答服务
 scripts/               启动脚本和命令行工具
 tests/                 离线测试与 fixtures
 config/                模型列表、采集器配置
@@ -236,7 +236,7 @@ python -m pip install -e ".[all]"
 python -m pytest -q
 ```
 
-当前全量离线测试 **153 个通过**，覆盖 Agent 回退、自适应检索预算（超过旧 2 次限制继续、连续无新增停止、硬上限有限回答、并行调用去重）、Tavily/DeepSeek/Bing 融合与 Provider 状态、DuckDuckGo 开关、成功空结果与失败区分、搜索→抓取→回答、收费标签与权限筛选、多首下载、网页解析与 SSRF 边界、网易云适配、清洗管线、Cookie、下载、UI 服务、24 小时采集与调度。测试使用本地 fixtures、Fake HTTP 响应和临时 SQLite，不会访问真实网络。
+当前全量离线测试 **178 个通过**，覆盖 Agent 回退、自适应检索预算（超过旧 2 次限制继续、连续无新增停止、硬上限有限回答、并行调用去重）、Tavily/DeepSeek/Bing 融合与 Provider 状态、模糊查询规划、成功空结果与失败区分、搜索→抓取→回答、`/trace` 与 `/history` 展示、Gradio 折叠过程、收费标签与权限筛选、多首下载、网页解析与 SSRF 边界、网易云适配、清洗管线、Cookie、下载、UI 服务、24 小时采集与调度。测试使用本地 fixtures、Fake HTTP 响应和临时 SQLite，不会访问真实网络。
 
 评测问题清单在 `tests/fixtures/web_eval_cases.json`，用于在线验收时逐条记录实际
 Provider 状态、调用次数、停止原因和引用；该清单不会被全量离线测试联网执行。
@@ -245,7 +245,8 @@ Provider 状态、调用次数、停止原因和引用；该清单不会被全�
 
 ```bash
 python -m pytest -q tests/test_web_fetch.py tests/test_agent_engine.py \
-  tests/test_adaptive_web_research.py tests/test_deepseek_search.py
+  tests/test_adaptive_web_research.py tests/test_deepseek_search.py \
+  tests/test_session_view.py tests/test_ui_service.py
 ```
 
 真实在线验收请启动 `tuneagent`，输入一个要求搜索最新公开资料、读取原文并附来源的问题。在线成功记录应包含实际工具调用顺序和来源链接；离线测试通过只能证明解析和流程，不应当作实时搜索结果。

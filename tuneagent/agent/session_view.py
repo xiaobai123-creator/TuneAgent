@@ -1,0 +1,337 @@
+"""Presentation-neutral research trace and session history helpers."""
+
+from __future__ import annotations
+
+import html
+import re
+import urllib.parse
+from dataclasses import dataclass, field
+from typing import Any, Iterable, Mapping
+
+PROVIDER_LABELS = {
+    "tavily": "Tavily",
+    "deepseek": "DeepSeek",
+    "bing": "Bing",
+}
+_OUTCOME_LABELS = {
+    "success": "成功",
+    "empty": "空正文",
+    "insufficient_body": "正文不足",
+    "error": "失败",
+    "timeout": "超时",
+}
+_BLOCKED_LABELS = {
+    "duplicate_query": "重复查询",
+    "duplicate_url": "重复链接",
+    "max_searches": "搜索次数上限",
+    "max_fetches": "抓取次数上限",
+    "max_rounds": "工具轮次上限",
+    "time_limit": "时间上限",
+    "no_new_evidence": "连续无新增有效信息",
+}
+_MARKDOWN_LINK = re.compile(r"\[([^\]]+)\]\((?:https?://)?[^)]+\)")
+_MARKDOWN_HEADING = re.compile(r"(?<!\w)#{1,6}\s+")
+_MARKDOWN_EMPHASIS = re.compile(r"[*_`~]+")
+_URL_PATTERN = re.compile(r"https?://\S+")
+_WHITESPACE = re.compile(r"\s+")
+_CONTROL_CHARS = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]")
+_MARKDOWN_ESCAPE_CHARS = ("\\", "`", "*", "_", "[", "]", "(", ")", "#", "|", "~", "!")
+
+
+def _plain(value: Any) -> str:
+    text = _CONTROL_CHARS.sub("", str(value or ""))
+    return _WHITESPACE.sub(" ", text).strip()
+
+
+def _short(value: Any, limit: int) -> str:
+    text = _plain(value)
+    if len(text) <= limit:
+        return text
+    return text[: max(0, limit - 1)].rstrip() + "…"
+
+
+def _steps(trace: Iterable[Mapping[str, Any]] | None) -> list[Mapping[str, Any]]:
+    if not trace:
+        return []
+    return [step for step in trace if isinstance(step, Mapping)]
+
+
+def has_web_research(trace: Iterable[Mapping[str, Any]] | None) -> bool:
+    return any(
+        step.get("type") in {"web_search", "web_fetch"}
+        for step in _steps(trace)
+    )
+
+
+def _stop_step(trace: list[Mapping[str, Any]]) -> Mapping[str, Any] | None:
+    for step in reversed(trace):
+        if step.get("type") == "stop":
+            return step
+    return None
+
+
+def _valid_content_count(trace: list[Mapping[str, Any]]) -> int:
+    stop = _stop_step(trace)
+    if stop is not None and isinstance(stop.get("valid_content_count"), int):
+        return int(stop["valid_content_count"])
+    return sum(
+        1
+        for step in trace
+        if step.get("type") == "web_fetch"
+        and step.get("valid_content") is True
+    )
+
+
+def _elapsed_ms(trace: list[Mapping[str, Any]]) -> int:
+    stop = _stop_step(trace)
+    if stop is not None and isinstance(stop.get("elapsed_ms"), (int, float)):
+        return max(0, int(stop["elapsed_ms"]))
+    values = [
+        int(step.get("elapsed_ms", 0))
+        for step in trace
+        if isinstance(step.get("elapsed_ms"), (int, float))
+    ]
+    return max(values, default=0)
+
+
+def _elapsed_text(trace: list[Mapping[str, Any]]) -> str:
+    seconds = _elapsed_ms(trace) / 1000
+    if seconds >= 10:
+        return f"{seconds:.1f}".rstrip("0").rstrip(".") + " 秒"
+    return f"{seconds:.1f}".rstrip("0").rstrip(".") + " 秒"
+
+
+def _provider_names(step: Mapping[str, Any]) -> list[str]:
+    statuses = step.get("provider_status")
+    if not isinstance(statuses, Mapping):
+        return []
+    names: list[str] = []
+    for key, label in PROVIDER_LABELS.items():
+        status = statuses.get(key)
+        if not isinstance(status, Mapping):
+            continue
+        if status.get("status") != "success":
+            continue
+        count = status.get("count", 0)
+        if isinstance(count, int) and count <= 0:
+            continue
+        names.append(label)
+    return names
+
+
+def _blocked_label(step: Mapping[str, Any]) -> str:
+    code = str(step.get("blocked") or "")
+    return _BLOCKED_LABELS.get(code, "已跳过")
+
+
+def trace_summary(
+    trace: Iterable[Mapping[str, Any]] | None,
+    *,
+    hint: str = "输入 /trace 查看检索过程。",
+) -> str:
+    steps = _steps(trace)
+    if not has_web_research(steps):
+        return ""
+    valid = _valid_content_count(steps)
+    elapsed = _elapsed_text(steps)
+    if valid:
+        summary = f"检索完成：阅读 {valid} 篇正文 · 用时 {elapsed}。"
+    else:
+        summary = f"检索完成：未获得有效正文 · 用时 {elapsed}。"
+    if hint:
+        summary += f" {hint}"
+    return summary
+
+
+def trace_lines(trace: Iterable[Mapping[str, Any]] | None) -> list[str]:
+    steps = _steps(trace)
+    if not has_web_research(steps):
+        return []
+    lines: list[str] = []
+    for step in steps:
+        step_type = step.get("type")
+        number = step.get("step", "?")
+        if step_type == "web_search":
+            query = _short(step.get("query"), 100)
+            if step.get("blocked"):
+                lines.append(
+                    f"[{number}] 搜索 “{query}” · "
+                    f"{_blocked_label(step)}"
+                )
+                continue
+            providers = " / ".join(_provider_names(step)) or "无"
+            lines.append(
+                f"[{number}] 搜索 “{query}” · 来源：{providers}"
+            )
+        elif step_type == "web_fetch":
+            title = _short(step.get("title"), 70)
+            url = _short(step.get("final_url") or step.get("url"), 120)
+            label = title or url or "未命名页面"
+            outcome = _OUTCOME_LABELS.get(
+                str(step.get("outcome") or ""),
+                "未知",
+            )
+            if step.get("blocked"):
+                lines.append(
+                    f"[{number}] 读取《{label}》 · "
+                    f"{_blocked_label(step)}"
+                )
+                continue
+            detail = f"[{number}] 读取《{label}》 · {outcome}"
+            if step.get("outcome") == "success":
+                detail += f" · 正文 {step.get('content_chars', 0)} 字"
+                if step.get("truncated"):
+                    detail += "（已截断）"
+            lines.append(detail)
+            if url:
+                lines.append(f"    链接：{url}")
+        elif step_type == "stop":
+            lines.append(
+                f"停止：{_short(step.get('message'), 120)}"
+                f" · 总耗时 {_elapsed_text([step])}"
+            )
+    return lines
+
+
+def _markdown_text(value: Any) -> str:
+    text = html.escape(_plain(value), quote=False)
+    for character in _MARKDOWN_ESCAPE_CHARS:
+        text = text.replace(character, "\\" + character)
+    return text
+
+
+def _safe_url(value: Any) -> str:
+    raw = str(value or "").strip()
+    try:
+        parsed = urllib.parse.urlsplit(raw)
+    except ValueError:
+        return ""
+    if (
+        parsed.scheme.lower() not in {"http", "https"}
+        or not parsed.netloc
+        or parsed.username is not None
+        or parsed.password is not None
+    ):
+        return ""
+    return urllib.parse.quote(
+        raw,
+        safe=":/?#[]@!$&'*+,;=%",
+    )
+
+
+def trace_markdown(trace: Iterable[Mapping[str, Any]] | None) -> str:
+    steps = _steps(trace)
+    if not has_web_research(steps):
+        return "暂无检索过程"
+    lines: list[str] = ["### 检索过程", ""]
+    for step in steps:
+        step_type = step.get("type")
+        number = step.get("step", "?")
+        if step_type == "web_search":
+            query = _markdown_text(step.get("query"))
+            if step.get("blocked"):
+                lines.append(
+                    f"{number}. **搜索** “{query}” · "
+                    f"{_blocked_label(step)}"
+                )
+                continue
+            providers = " / ".join(_provider_names(step)) or "无"
+            lines.append(
+                f"{number}. **搜索** “{query}” · 来源：{providers}"
+            )
+        elif step_type == "web_fetch":
+            title = _markdown_text(step.get("title")) or "未命名页面"
+            url = _safe_url(step.get("final_url") or step.get("url"))
+            outcome = _OUTCOME_LABELS.get(
+                str(step.get("outcome") or ""),
+                "未知",
+            )
+            if step.get("blocked"):
+                lines.append(
+                    f"{number}. **读取** {title} · "
+                    f"{_blocked_label(step)}"
+                )
+                continue
+            if url:
+                page = f"[{title}]({url})"
+            else:
+                page = title
+            detail = f"{number}. **读取** {page} · {outcome}"
+            if step.get("outcome") == "success":
+                detail += f" · 正文 {step.get('content_chars', 0)} 字"
+                if step.get("truncated"):
+                    detail += "（已截断）"
+            if not url:
+                detail += " · （链接不可用）"
+            lines.append(detail)
+            if url:
+                lines.append(f"   - 链接：{_short(url, 80)}")
+        elif step_type == "stop":
+            message = _markdown_text(step.get("message"))
+            lines.append("")
+            lines.append(
+                f"> 停止：{message} · 总耗时 {_elapsed_text([step])}"
+            )
+    return "\n".join(lines).strip() + "\n"
+
+
+def answer_preview(text: Any, limit: int = 60) -> str:
+    cleaned = _plain(text)
+    if not cleaned:
+        return "（无回答内容）"
+    cleaned = _MARKDOWN_LINK.sub(r"\1", cleaned)
+    cleaned = _URL_PATTERN.sub("", cleaned)
+    cleaned = _MARKDOWN_HEADING.sub("", cleaned)
+    cleaned = _MARKDOWN_EMPHASIS.sub("", cleaned)
+    cleaned = cleaned.replace("|", " ")
+    cleaned = re.sub(r"\s*-{3,}\s*", " ", cleaned)
+    cleaned = _WHITESPACE.sub(" ", cleaned).strip()
+    if not cleaned:
+        return "（无回答内容）"
+    if len(cleaned) <= limit:
+        return cleaned
+    return cleaned[: max(0, limit - 1)].rstrip() + "…"
+
+
+@dataclass
+class SessionState:
+    """In-memory CLI session history and last Web research trace."""
+
+    max_history: int = 10
+    history: list[tuple[str, str]] = field(default_factory=list)
+    last_trace: tuple[Mapping[str, Any], ...] = ()
+
+    def record_turn(
+        self,
+        user_text: str,
+        final_text: str,
+        research_trace: Iterable[Mapping[str, Any]] | None = None,
+    ) -> None:
+        self.history.append((user_text.strip(), final_text))
+        if len(self.history) > self.max_history:
+            self.history = self.history[-self.max_history :]
+        steps = _steps(research_trace)
+        if has_web_research(steps):
+            self.last_trace = tuple(steps)
+
+    def trace_lines(self) -> list[str]:
+        if not self.last_trace:
+            return ["暂无检索过程"]
+        return trace_lines(self.last_trace)
+
+    def trace_markdown(self) -> str:
+        if not self.last_trace:
+            return "暂无检索过程"
+        return trace_markdown(self.last_trace)
+
+    def history_lines(self) -> list[str]:
+        if not self.history:
+            return ["暂无历史对话"]
+        entries = self.history[-self.max_history :]
+        lines = [f"最近 {len(entries)} 组问答（从旧到新）："]
+        for index, (question, answer) in enumerate(entries, start=1):
+            lines.append(
+                f"[{index}] 用户：{_short(question, 80) or '（空输入）'}"
+            )
+            lines.append(f"    Agent：{answer_preview(answer)}")
+        return lines

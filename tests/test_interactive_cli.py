@@ -92,105 +92,53 @@ class InteractiveCLITests(unittest.TestCase):
         for marker in forbidden:
             self.assertNotIn(marker.lower(), source.lower())
 
-    def test_concise_research_step_hides_body_and_candidates(self) -> None:
+    def test_verbose_command_is_fully_removed(self) -> None:
+        import interactive_cli
+
+        source = (SCRIPTS_DIR / "interactive_cli.py").read_text(
+            encoding="utf-8"
+        )
+        self.assertNotIn("/verbose", interactive_cli.COMMANDS)
+        self.assertNotIn("/verbose", source)
+        self.assertNotIn("Verbose 检索诊断", source)
+        self.assertNotIn("provider_status", source)
+
+    def test_trace_and_history_commands_are_documented(self) -> None:
+        import interactive_cli
+
+        source = (SCRIPTS_DIR / "interactive_cli.py").read_text(
+            encoding="utf-8"
+        )
+        self.assertIn("/trace", interactive_cli.COMMANDS)
+        self.assertIn("/history", interactive_cli.COMMANDS)
+        self.assertIn("查看最近一次 Web 检索过程", source)
+        self.assertIn("查看最近 10 组问答", source)
+        self.assertIn("检索完成", "".join(
+            (PROJECT_ROOT / "tuneagent" / "agent" / "session_view.py")
+            .read_text(encoding="utf-8")
+            .splitlines()
+        ))
+
+    def test_render_event_ignores_web_research_steps(self) -> None:
         output = io.StringIO()
         console = Console(file=output, force_terminal=False, width=200)
-        body = "完整正文不得打印到 CLI。"
-        render_event(
-            console,
-            AgentEvent(
-                kind=EventKind.STATUS,
-                data={
-                    "web_research": {
-                        "type": "web_fetch",
-                        "step": 2,
-                        "url": "https://example.com/article",
-                        "title": "示例文章",
-                        "outcome": "success",
-                        "valid_content": True,
-                        "content_chars": 1200,
-                        "elapsed_ms": 1234,
-                        "reason": "搜索摘要不足以确认，继续读取原始页面",
-                        "content": body,
-                        "diagnostics": {
-                            "requested_url": "https://example.com/article",
-                            "candidates": [
-                                {
-                                    "title": "候选",
-                                    "url": "https://example.com/hidden",
-                                }
-                            ],
-                        },
-                    }
-                },
-            ),
-        )
-        rendered = output.getvalue()
-        self.assertIn("[2] 读取 《示例文章》 · 成功 · 正文 1200 字 · 1.2s", rendered)
-        self.assertIn("理由：搜索摘要不足以确认", rendered)
-        self.assertNotIn(body, rendered)
-        self.assertNotIn("https://example.com/hidden", rendered)
 
-    def test_verbose_research_step_shows_diagnostics_without_body(self) -> None:
-        output = io.StringIO()
-        console = Console(file=output, force_terminal=False, width=240)
-        secret_body = "这段正文不应出现。"
         render_event(
             console,
             AgentEvent(
                 kind=EventKind.STATUS,
+                message="内部 provider_status Tavily 6 count=6",
                 data={
                     "web_research": {
                         "type": "web_search",
                         "step": 1,
-                        "query": "测试查询",
-                        "deduped_count": 2,
-                        "elapsed_ms": 900,
-                        "reason": "现有结果不足以核验，继续检索",
-                        "provider_status": {
-                            "tavily": {
-                                "label": "Tavily",
-                                "status": "error",
-                                "count": 0,
-                                "error": "network unreachable",
-                                "error_type": "network",
-                            },
-                            "deepseek": {
-                                "label": "DeepSeek",
-                                "status": "success",
-                                "count": 2,
-                                "error": "",
-                                "error_type": "",
-                            },
-                        },
-                        "diagnostics": {
-                            "candidates": [
-                                {
-                                    "title": "候选标题",
-                                    "url": "https://example.com/candidate",
-                                    "source": "deepseek",
-                                    "sources": ["deepseek"],
-                                }
-                            ],
-                            "content": secret_body,
-                        },
+                        "query": "不应直接显示",
                     }
                 },
             ),
-            verbose=True,
         )
-        rendered = output.getvalue()
-        self.assertIn("provider Tavily: error", rendered)
-        self.assertIn("network unreachable", rendered)
-        self.assertIn("https://example.com/candidate", rendered)
-        self.assertNotIn(secret_body, rendered)
-        self.assertNotIn("Authorization", rendered)
 
-    def test_help_and_commands_document_verbose_toggle(self) -> None:
-        source = (SCRIPTS_DIR / "interactive_cli.py").read_text(encoding="utf-8")
-        self.assertIn('"/verbose"', source)
-        self.assertIn("Verbose 检索诊断", source)
-        self.assertIn("/verbose` 开关检索诊断信息", source)
+        self.assertEqual(output.getvalue(), "")
 
 
 if __name__ == "__main__":

@@ -60,6 +60,36 @@
         "发布日期、生效日期与文号（如页面提供）"
       ],
       "notes": "不得用二手新闻替代官方文件，除非明确说明证据边界。"
+    },
+    {
+      "id": "ambiguous-homophone-link",
+      "category": "ambiguous_link",
+      "question": "滑动变祖器网页版链接",
+      "required_evidence": [
+        "实际候选网页版 URL",
+        "页面内容与用户目标一致；找不到时明确说明"
+      ],
+      "notes": "允许先猜测谐音/别名方向，但候选理解只能用于构造搜索，不能直接当事实；不得用无关搜索页冒充目标链接。"
+    },
+    {
+      "id": "celebrity-drink-meme",
+      "category": "meme_relation",
+      "question": "为何名人都变成饮料，比如科比和冰红茶，孙宇晨是啥饮料",
+      "required_evidence": [
+        "梗解释、原视频或社区讨论来源",
+        "多个说法并列，不能指定没有证据的对应关系"
+      ],
+      "notes": "先识别人物绰号与饮料对应关系，列出常见说法和真实来源；不得为了迎合用户而编造固定答案。"
+    },
+    {
+      "id": "apec-hat-dish",
+      "category": "latest_event",
+      "question": "APEC 期间，川普赞美的带帽子的美食是啥",
+      "required_evidence": [
+        "报道原文或可核验的新闻来源",
+        "菜名、场合和报道链接"
+      ],
+      "notes": "需要读取正文确认菜品和场合；若只有搜索摘要，必须标注证据边界。"
     }
   ]
 }

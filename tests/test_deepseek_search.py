@@ -104,7 +104,6 @@ def _run_search(
         "DEEPSEEK_SEARCH_ENABLED": "true",
         "TAVILY_ENABLED": "false",
         "TAVILY_API_KEY": "",
-        "DUCKDUCKGO_ENABLED": "false",
     }
     if env:
         values.update(env)

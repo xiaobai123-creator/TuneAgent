@@ -80,11 +80,11 @@ systemctl is-enabled tuneagent-watch
 预期调用顺序：
 
 1. 模型聊天并判断需要最新公开资料；
-2. `TOOL_STARTED web_search`；有可用 Key 时内部并行请求 Tavily、DeepSeek Search 与 Bing RSS（DuckDuckGo 默认禁用），按 URL 融合并给每条结果标注 `source`；
-3. CLI 来源计数只显示真实 Provider 状态，例如“Tavily 3；DeepSeek 2；Bing 1；DuckDuckGo 已禁用”；
+2. `TOOL_STARTED web_search`；有可用 Key 时内部并行请求 Tavily、DeepSeek Search 与 Bing RSS，按 URL 融合并给每条结果标注 `source`；
+3. CLI 默认只显示“正在搜索并阅读来源…”，不逐条打印 Provider 计数和候选 URL；
 4. 模型从结果中选择 URL，触发 `TOOL_STARTED web_fetch`；
-5. 界面显示“已读取网页正文”及正文长度；`/verbose` 可展开 Provider 错误类型、请求 URL 和候选列表；
-6. 最终回答依据正文概括，并保留可点击来源。
+5. 本轮结束后先显示摘要，例如“检索完成：阅读 2 篇正文 · 用时 18 秒”；`/trace` 可查看实际搜索词、来源 Tavily / DeepSeek / Bing、读取页面标题和链接、成功/失败/超时及停止原因；
+6. 最终回答在独立 Panel 中显示，并保留可点击来源；`/history` 查看最近 10 组问答。
 
 检索预算由模型根据证据判断，前 2 次搜索/抓取只是提示。系统只保留安全上限：
 12 轮、6 次搜索、6 次抓取、约 90 秒；相同查询/URL 不重复，连续两次没有
@@ -165,6 +165,8 @@ Key 未打印、未写入测试输出或 Git。两次真实查询的 Provider �
 | Bing | `success` | 5 | 1 |
 | DuckDuckGo | `error`（当前出口 Network is unreachable） | 0 | 0 |
 
+> 历史 Provider，已移除：DuckDuckGo 已从当前代码和配置中删除；下表仅保留当时的真实记录。
+
 **Python 最新稳定版查询**
 
 最终修正后的真实抓取记录：
@@ -198,17 +200,16 @@ Tavily 返回的前列结果与歌曲主题相关，Bing 补入的“薛”字�
 #### 2026-12-01 自适应预算与三 Provider 在线验收
 
 环境：`.env` 中 `DEEPSEEK_API_KEY`、`TAVILY_API_KEY` 非空，
-`DEEPSEEK_SEARCH_ENABLED=true`，`TAVILY_ENABLED=true`，
-`DUCKDUCKGO_ENABLED=false`。以下记录只说明 Key 存在，未打印、未写入日志或 Git。
-本机网络下 Tavily、DeepSeek Search、Bing 均返回 `success`；DuckDuckGo 为
-`disabled`（`disabled_by_default`）。本轮没有观察到 401/402/429 或超时。
+`DEEPSEEK_SEARCH_ENABLED=true`，`TAVILY_ENABLED=true`。以下记录只说明 Key
+存在，未打印、未写入日志或 Git。本机网络下 Tavily、DeepSeek Search、Bing
+均返回 `success`；DuckDuckGo 当时为 `disabled`（历史 Provider，已移除）。
 
 | # | 实际查询 | Provider 状态 | 搜索/抓取 | 有效正文 | 耗时 | 停止原因 |
 | --- | --- | --- | ---: | ---: | ---: | --- |
-| 1 | 请搜索 Python 最新稳定版的官方发布说明，读取原文，概括三项变化并附来源链接。 | Tavily 6；DeepSeek 6；Bing 6；DDG disabled | 2 / 2 | 2 | 21.8s | 模型判断证据足够 |
-| 2 | 大学生常说的大结果这个说法的溯源 | Tavily 8/8/6；DeepSeek 8/8/6；Bing 8/8/6；DDG disabled | 3 / 2 | 2 | 18.0s | 模型判断证据足够 |
-| 3 | 找一篇最早报道“大结果”这个说法的原始文章或一手采访，读取原文，不要只用百科或二手摘要。 | 每轮 Tavily 10；DeepSeek 10；Bing 10；DDG disabled | 4 / 3 | 3 | 22.8s | 模型判断证据足够 |
-| 4 | 查找 2026 年 11 月教育部本科专业备案和审批结果通知；如果没有，请给出最近一份官方通知并读取原文。 | 首轮 Tavily 8/DeepSeek 7/Bing 8，次轮 8/8/8；DDG disabled | 2 / 3 | 3 | 13.8s | 模型判断证据足够 |
+| 1 | 请搜索 Python 最新稳定版的官方发布说明，读取原文，概括三项变化并附来源链接。 | Tavily 6；DeepSeek 6；Bing 6；DDG 历史已移除 | 2 / 2 | 2 | 21.8s | 模型判断证据足够 |
+| 2 | 大学生常说的大结果这个说法的溯源 | Tavily 8/8/6；DeepSeek 8/8/6；Bing 8/8/6；DDG 历史已移除 | 3 / 2 | 2 | 18.0s | 模型判断证据足够 |
+| 3 | 找一篇最早报道“大结果”这个说法的原始文章或一手采访，读取原文，不要只用百科或二手摘要。 | 每轮 Tavily 10；DeepSeek 10；Bing 10；DDG 历史已移除 | 4 / 3 | 3 | 22.8s | 模型判断证据足够 |
+| 4 | 查找 2026 年 11 月教育部本科专业备案和审批结果通知；如果没有，请给出最近一份官方通知并读取原文。 | 首轮 Tavily 8/DeepSeek 7/Bing 8，次轮 8/8/8；DDG 历史已移除 | 2 / 3 | 3 | 13.8s | 模型判断证据足够 |
 
 **第 1 组：Python 最新稳定版**
 
@@ -257,6 +258,105 @@ Tavily 返回的前列结果与歌曲主题相关，Bing 补入的“薛”字�
   出处；第 3 组如实记录了“没有找到一手来源”。
 - 如果后续 Provider 网络失败或 Key 失效，应记录为 `error`/`disabled`，不能用
   离线 Mock 搜索替代，也不能把失败写成成功。
+
+#### 2026-12-02 简洁检索、/trace、/history 与 Gradio 折叠过程验收
+
+基线为 `7514dca`。当前搜索 Provider 固定为 Tavily、DeepSeek Search、Bing RSS；
+DuckDuckGo 已作为历史 Provider 删除。CLI 默认只显示：
+
+```text
+正在搜索并阅读来源…
+检索完成：阅读 2 篇正文 · 用时 13.1 秒。输入 /trace 查看检索过程。
+```
+
+最终回答仍使用独立 Panel；`/trace` 按需显示实际搜索词、来源品牌、读取页面
+标题和链接、成功/失败/超时、停止原因和总耗时；`/history` 显示当前进程内
+最近 10 组问答（从旧到新）。`/verbose` 输入后显示“未知命令”，已完全移除。
+
+| # | 实际查询 | Provider | 搜索/抓取 | 有效正文 | 耗时 | 停止原因 |
+| --- | --- | --- | ---: | ---: | ---: | --- |
+| 1 | 滑动变祖器网页版链接 | Tavily / DeepSeek / Bing 均 success | 2 / 2 | 2 | 13.1s | 模型判断证据足够 |
+| 2 | 为何名人都变成饮料，比如科比和冰红茶，孙宇晨是啥饮料 | Tavily / DeepSeek / Bing 均 success | 2 / 3（1 次 403） | 2 | 16.7s | 模型判断证据足够 |
+| 3 | APEC 期间，川普赞美的带帽子的美食是啥 | Tavily / DeepSeek / Bing 均 success | 2 / 2 | 2 | 14.4s | 模型判断证据足够 |
+
+**第 1 组：滑动变祖器网页版链接**
+
+本次 `/trace` 实际记录：
+
+```text
+[1] 搜索 “滑动变祖器” · 来源：Tavily / DeepSeek / Bing
+[2] 搜索 “滑动变祖器 梗 出处” · 来源：Tavily / DeepSeek / Bing
+[3] 读取《GitHub - Lichtspektrum/liang-intensity-calibrator…》 · 成功 · 正文 4404 字
+    链接：https://github.com/Lichtspektrum/liang-intensity-calibrator
+[4] 读取《滑动变祖器_探索_萌导航》 · 成功 · 正文 1071 字
+    链接：https://www.moe48.com/explore/b262726d-a913-4958-8936-d76de62c21e9
+停止：已获得 2 篇有效正文，模型结束检索并整理回答 · 总耗时 13.1 秒
+```
+
+最终回答给出项目 README 中的在线体验地址
+<https://lichtspektrum.github.io/liang-intensity-calibrator/> 和源码仓库，并明确
+说明“没有实际打开这两个站点验证当前可访问性”。关于梗的出处，回答只列出搜索
+摘要中的冲突说法（梁文锋/成龙等），没有把任一未读正文的说法当成定论。
+
+首次组合会话中，一个页面返回 `HTTP 410 Gone`；模型改用其他候选继续读取，最终
+仍有 2 篇有效正文。该失败记录保留在 `/tmp/accept2_combined.log` 的本次验收过程
+中，没有把它隐藏为成功。
+
+**第 2 组：名人与饮料梗**
+
+实际搜索词为“科比 冰红茶 梗 出处”和“孙宇晨 饮料 梗”。抓取结果：
+
+- 萌娘百科“牢o”页面：`HTTP 403 Forbidden`，未读到正文；
+- 新浪科技/快科技《同音品牌遭网友恶搞！景田纯净水…》：
+  <https://finance.sina.cn/tech/2026-08-29/detail-inipyfhx9273088.d.html?fromtech=1>；
+- 新浪新闻《孙宇晨说喝汽油桶，结果用的水壶不到四十块》：
+  <https://www.sina.cn/news/detail/5353314193770510.html>。
+
+最终回答把“科比—冰红茶”的配色/旧照说法明确标为“仅搜索摘要、未核实原文”，
+把孙宇晨部分区分为已读正文和自媒体转述，并列出“景田/大水”两个常见说法，
+没有指定一个没有证据的固定对应关系。
+
+**第 3 组：APEC“帽子菜”**
+
+实际搜索词包括“APEC 特朗普 称赞 带帽子 美食”“特朗普 APEC 峰会 美食 帽子 梗”
+等。读取页面包括：
+
+- <https://www.sina.cn/news/detail/5369160798308236.html>（正文 3441 字）；
+- <https://www.hkcna.hk/cn/content/s6b06438be4b0f1a1d8daf0e2.html>（正文 2773 字）。
+
+最终回答的结论是“没有官方确认”，并区分已读正文、媒体推测和网友猜测；最流行的
+说法是“鹏城迎宾冷盘”及盖在冷盘上的瓷器“帽子”，但没有把推测写成官方事实。
+
+**`/history` 真实验证**
+
+在同一次 CLI 会话中连续执行“滑动变祖器网页版链接”和“APEC 期间，川普赞美的
+带帽子的美食是啥”，`/history` 输出：
+
+```text
+最近 2 组问答（从旧到新）：
+[1] 用户：滑动变祖器网页版链接
+    Agent：已核实到官方在线入口。 ## 滑动变祖器 网页版链接 …
+[2] 用户：APEC 期间，川普赞美的带帽子的美食是啥
+    Agent：结论 目前最可信的说法：是深圳 APEC …
+```
+
+该次记录是在修复 Markdown 预览前保存的；修复后用音乐查询的同会话
+`/history` 复验，预览已移除 `##`、表格竖线和多余空白，普通音乐搜索和下载
+不会覆盖最近一次 Web `/trace`。
+
+**Gradio 真实验收**
+
+实际启动 `scripts/run_ui.py`（`127.0.0.1:7861`），并用 Gradio 客户端调用
+`/handle_web_query` 提交“APEC 期间，川普赞美的带帽子的美食是啥”。服务返回：
+
+- 最终回答 Markdown；
+- 摘要“检索完成：阅读 3 篇正文 · 用时 23.2 秒”；
+- 折叠面板内容：3 次搜索、4 次抓取尝试（其中香港 01 页面失败）、3 篇有效正文，
+  以及可点击的新浪、卫星通讯社等来源链接。
+
+`build_demo()` 组件检查确认 `gr.Accordion("查看检索过程", open=False)` 默认折叠。
+当前环境没有浏览器自动化工具，因此“展开折叠面板”只完成了组件/服务层验证，
+未做真实浏览器点击；不把服务层提交说成浏览器交互验收。
 
 ### 3:00–4:00 单次命令模式：音乐搜索 + 清洗
 
@@ -317,8 +417,8 @@ systemctl is-enabled tuneagent-watch
 
 说明：
 
-- 153 个测试全部离线，不依赖真实网络；
-- 覆盖 Agent 回退、自适应检索预算（超过旧 2 次限制继续、连续无新增停止、硬上限有限回答、并行调用去重）、Tavily/DeepSeek/Bing 融合与 Provider 状态、DuckDuckGo 开关、搜索→抓取→回答、收费标签与账号权限、多首下载、网页正文解析与私网防护、网易云适配、清洗、UI、采集和调度；
+- 178 个测试全部离线，不依赖真实网络；
+- 覆盖 Agent 回退、自适应检索预算（超过旧 2 次限制继续、连续无新增停止、硬上限有限回答、并行调用去重）、Tavily/DeepSeek/Bing 融合与 Provider 状态、模糊查询规划、`/trace` 与 `/history` 展示、Gradio 折叠过程、搜索→抓取→回答、收费标签与账号权限、多首下载、网页正文解析与私网防护、网易云适配、清洗、UI、采集和调度；
 - 采集测试使用临时 SQLite 和 fake 数据源，不会污染演示数据。
 
 然后打开 [README](../README.md) 的“项目结构”和“与 DeepSeek Harness 骨架的关系”两节，说明实际 Python 分层和早期 TS 骨架的边界。

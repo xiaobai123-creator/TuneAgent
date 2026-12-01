@@ -5,10 +5,8 @@ import io
 import json
 import os
 import unittest
-import urllib.parse
 import urllib.request
 from email.message import Message
-from pathlib import Path
 from unittest.mock import patch
 from urllib.error import HTTPError, URLError
 
@@ -30,20 +28,6 @@ def _rss_feed(items: list[tuple[str, str, str]]) -> bytes:
         '<?xml version="1.0" encoding="utf-8"?>'
         f"<rss version=\"2.0\"><channel>{entries}</channel></rss>"
     ).encode()
-
-
-def _duckduckgo_page(items: list[tuple[str, str, str]]) -> bytes:
-    entries = []
-    for title, url, snippet in items:
-        wrapped = "https://duckduckgo.com/l/?uddg=" + urllib.parse.quote(
-            url,
-            safe="",
-        )
-        entries.append(
-            f'<a class="result__a" href="{wrapped}">{title}</a>'
-            f'<a class="result__snippet">{snippet}</a>'
-        )
-    return f"<html><body>{''.join(entries)}</body></html>".encode()
 
 
 def _tavily_payload(items: list[dict]) -> bytes:
@@ -68,11 +52,9 @@ class SourceMock:
         self,
         *,
         bing: bytes | Exception,
-        duckduckgo: bytes | Exception,
         tavily: list[bytes | Exception],
     ) -> None:
         self.bing = bing
-        self.duckduckgo = duckduckgo
         self.tavily = list(tavily)
         self.calls: list[str] = []
         self.tavily_requests: list[urllib.request.Request] = []
@@ -84,10 +66,6 @@ class SourceMock:
             if isinstance(self.bing, Exception):
                 raise self.bing
             return io.BytesIO(self.bing)
-        if "html.duckduckgo.com" in request.full_url:
-            if isinstance(self.duckduckgo, Exception):
-                raise self.duckduckgo
-            return io.BytesIO(self.duckduckgo)
         if "api.tavily.com" in request.full_url:
             self.tavily_requests.append(request)
             if not self.tavily:
@@ -111,7 +89,6 @@ def _run_search(
     max_results: int = 5,
 ):
     merged_env = {
-        "DUCKDUCKGO_ENABLED": "true",
         "DEEPSEEK_SEARCH_ENABLED": "false",
         "DEEPSEEK_API_KEY": "",
     }
@@ -128,13 +105,10 @@ def _run_search(
 
 
 class TavilySearchTests(unittest.TestCase):
-    def test_without_key_preserves_bing_and_duckduckgo_only(self) -> None:
+    def test_without_key_preserves_bing_only(self) -> None:
         mock = SourceMock(
             bing=_rss_feed(
                 [("Bing", "https://bing.example/result", "Bing snippet")]
-            ),
-            duckduckgo=_duckduckgo_page(
-                [("DDG", "https://ddg.example/result", "DDG snippet")]
             ),
             tavily=[],
         )
@@ -148,17 +122,14 @@ class TavilySearchTests(unittest.TestCase):
         )
 
         self.assertEqual(error, "")
-        self.assertEqual(
-            {item["source"] for item in results},
-            {"bing", "duckduckgo"},
-        )
+        self.assertEqual({item["source"] for item in results}, {"bing"})
         self.assertEqual(mock.tavily_requests, [])
         self.assertEqual(
             results.provider_status["tavily"]["status"],
             "disabled",
         )
 
-    def test_three_backends_tavily_priority_dedupe_and_limit(self) -> None:
+    def test_tavily_priority_dedupe_and_limit(self) -> None:
         tavily = _tavily_payload(
             [
                 {
@@ -189,21 +160,7 @@ class TavilySearchTests(unittest.TestCase):
                 ("Bing only", "https://bing.example/only", "Bing only"),
             ]
         )
-        duckduckgo = _duckduckgo_page(
-            [
-                (
-                    "DDG shared",
-                    "https://example.com/shared?id=1&utm_campaign=ddg",
-                    "DDG shared",
-                ),
-                ("DDG only", "https://ddg.example/only", "DDG only"),
-            ]
-        )
-        mock = SourceMock(
-            bing=bing,
-            duckduckgo=duckduckgo,
-            tavily=[tavily],
-        )
+        mock = SourceMock(bing=bing, tavily=[tavily])
 
         results, error = _run_search(
             mock,
@@ -218,15 +175,14 @@ class TavilySearchTests(unittest.TestCase):
                 "https://tavily.example/best",
                 "https://example.com/shared?id=1",
                 "https://bing.example/only",
-                "https://ddg.example/only",
             ],
         )
         self.assertEqual(
             [item["source"] for item in results],
-            ["tavily", "tavily", "bing", "duckduckgo"],
+            ["tavily", "tavily", "bing"],
         )
         self.assertNotIn("utm_source", results[1]["url"])
-        self.assertEqual(results[1]["sources"], ["tavily", "bing", "duckduckgo"])
+        self.assertEqual(results[1]["sources"], ["tavily", "bing"])
         self.assertEqual(results[1]["score"], 0.3)
         self.assertNotIn("score", results[2])
         authorization = mock.tavily_requests[0].get_header("Authorization")
@@ -235,7 +191,6 @@ class TavilySearchTests(unittest.TestCase):
     def test_tavily_invalid_results_are_ignored(self) -> None:
         mock = SourceMock(
             bing=b"<rss><channel></channel></rss>",
-            duckduckgo=b"<html></html>",
             tavily=[
                 _tavily_payload(
                     [
@@ -275,7 +230,6 @@ class TavilySearchTests(unittest.TestCase):
                             )
                         ]
                     ),
-                    duckduckgo=b"<html></html>",
                     tavily=[_http_error(status)],
                 )
 
@@ -292,10 +246,9 @@ class TavilySearchTests(unittest.TestCase):
                     "error",
                 )
 
-    def test_all_three_backend_failures_are_aggregated(self) -> None:
+    def test_all_enabled_backend_failures_are_aggregated(self) -> None:
         mock = SourceMock(
             bing=URLError("bing down"),
-            duckduckgo=URLError("ddg down"),
             tavily=[_http_error(401)],
         )
         results, error = _run_search(
@@ -306,10 +259,9 @@ class TavilySearchTests(unittest.TestCase):
         self.assertEqual(results, [])
         self.assertIn("tavily", error)
         self.assertIn("bing", error)
-        self.assertIn("duckduckgo", error)
         self.assertEqual(
             set(results.provider_status),
-            {"tavily", "deepseek", "bing", "duckduckgo"},
+            {"tavily", "deepseek", "bing"},
         )
 
     def test_429_and_timeout_use_bounded_retry(self) -> None:
@@ -325,7 +277,6 @@ class TavilySearchTests(unittest.TestCase):
         )
         mock = SourceMock(
             bing=b"<rss><channel></channel></rss>",
-            duckduckgo=b"<html></html>",
             tavily=[_http_error(429), success],
         )
         results, error = _run_search(
@@ -346,7 +297,6 @@ class TavilySearchTests(unittest.TestCase):
                     )
                 ]
             ),
-            duckduckgo=b"<html></html>",
             tavily=[URLError("timed out")],
         )
         results, error = _run_search(
@@ -364,7 +314,6 @@ class TavilySearchTests(unittest.TestCase):
     def test_tavily_can_be_disabled_without_calling_api(self) -> None:
         mock = SourceMock(
             bing=_rss_feed([]),
-            duckduckgo=_duckduckgo_page([]),
             tavily=[],
         )
         results, error = _run_search(

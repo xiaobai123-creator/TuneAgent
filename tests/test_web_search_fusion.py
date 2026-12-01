@@ -2,288 +2,333 @@ from __future__ import annotations
 
 import html
 import io
+import json
 import os
 import unittest
-import urllib.parse
+import urllib.request
+from email.message import Message
 from unittest.mock import patch
-from urllib.error import URLError
+from urllib.error import HTTPError, URLError
 
-from tuneagent.platforms.web_search import (
-    BING_REQUEST_TIMEOUT_SECONDS,
-    DUCKDUCKGO_REQUEST_TIMEOUT_SECONDS,
-    search_web_safe,
-)
+from tuneagent.platforms.web_search import search_web_safe
+
+TEST_TAVILY_KEY = "test-only-tavily-key"
+TEST_DEEPSEEK_KEY = "test-only-deepseek-key"
 
 
 def _rss_feed(items: list[tuple[str, str, str]]) -> bytes:
-    encoded_items = []
-    for title, url, description in items:
-        encoded_items.append(
-            "<item>"
-            f"<title>{html.escape(title)}</title>"
-            f"<link>{html.escape(url)}</link>"
-            f"<description>{html.escape(description)}</description>"
-            "<pubDate>Sat, 29 Nov 2026 08:00:00 GMT</pubDate>"
-            "</item>"
-        )
+    entries = "".join(
+        "<item>"
+        f"<title>{html.escape(title)}</title>"
+        f"<link>{html.escape(url)}</link>"
+        f"<description>{html.escape(snippet)}</description>"
+        "</item>"
+        for title, url, snippet in items
+    )
     return (
         '<?xml version="1.0" encoding="utf-8"?>'
-        '<rss version="2.0"><channel>'
-        + "".join(encoded_items)
-        + "</channel></rss>"
+        f"<rss version=\"2.0\"><channel>{entries}</channel></rss>"
     ).encode()
 
 
-def _duckduckgo_result(
-    title: str,
-    url: str,
-    snippet: str,
-) -> str:
-    wrapped = "https://duckduckgo.com/l/?uddg=" + urllib.parse.quote(
-        url,
-        safe="",
-    )
-    return (
-        '<div class="result">'
-        '<h2 class="result__title">'
-        f'<a rel="nofollow" class="result__a" href="{wrapped}">'
-        f"{html.escape(title)}</a>"
-        "</h2>"
-        f'<a class="result__snippet" href="#">{html.escape(snippet)}</a>'
-        "</div>"
+def _tavily_payload(items: list[dict]) -> bytes:
+    return json.dumps({"results": items}, ensure_ascii=False).encode("utf-8")
+
+
+def _deepseek_payload(items: list[dict]) -> bytes:
+    return json.dumps({"results": items}, ensure_ascii=False).encode("utf-8")
+
+
+def _http_error(endpoint: str, status: int) -> HTTPError:
+    return HTTPError(
+        endpoint,
+        status,
+        "error",
+        Message(),
+        io.BytesIO(b"{}"),
     )
 
 
-def _duckduckgo_page(results: list[tuple[str, str, str]]) -> bytes:
-    return (
-        "<!doctype html><html><body>"
-        + "".join(_duckduckgo_result(*result) for result in results)
-        + "</body></html>"
-    ).encode()
+class ProviderMock:
+    def __init__(
+        self,
+        *,
+        bing: bytes | Exception = b"<rss><channel></channel></rss>",
+        deepseek: list[bytes | Exception] | None = None,
+        tavily: list[bytes | Exception] | None = None,
+    ) -> None:
+        self.bing = bing
+        self.deepseek = list(deepseek or [])
+        self.tavily = list(tavily or [])
+        self.requests: list[str] = []
 
-
-def _mock_sources(
-    bing: bytes | Exception,
-    duckduckgo: bytes | Exception,
-):
-    calls: dict[str, float] = {}
-
-    def fake_urlopen(request, timeout):
+    def urlopen(self, request, timeout):
+        del timeout
+        self.requests.append(request.full_url)
+        if "api.tavily.com" in request.full_url:
+            response = (
+                self.tavily.pop(0)
+                if len(self.tavily) > 1
+                else self.tavily[0]
+            )
+            if isinstance(response, Exception):
+                raise response
+            return io.BytesIO(response)
+        if "api.deepseek.com" in request.full_url:
+            response = (
+                self.deepseek.pop(0)
+                if len(self.deepseek) > 1
+                else self.deepseek[0]
+            )
+            if isinstance(response, Exception):
+                raise response
+            return io.BytesIO(response)
         if "cn.bing.com" in request.full_url:
-            calls["bing"] = timeout
-            if isinstance(bing, Exception):
-                raise bing
-            return io.BytesIO(bing)
-        if "html.duckduckgo.com" in request.full_url:
-            calls["duckduckgo"] = timeout
-            if isinstance(duckduckgo, Exception):
-                raise duckduckgo
-            return io.BytesIO(duckduckgo)
+            if isinstance(self.bing, Exception):
+                raise self.bing
+            return io.BytesIO(self.bing)
         raise AssertionError(f"unexpected URL: {request.full_url}")
 
-    return (
+
+def _run_search(
+    mock: ProviderMock,
+    *,
+    env: dict[str, str] | None = None,
+    query: str = "fusion",
+    max_results: int = 5,
+):
+    values = {
+        "TAVILY_ENABLED": "true",
+        "TAVILY_API_KEY": TEST_TAVILY_KEY,
+        "DEEPSEEK_SEARCH_ENABLED": "true",
+        "DEEPSEEK_API_KEY": TEST_DEEPSEEK_KEY,
+    }
+    if env:
+        values.update(env)
+    with (
+        patch.dict(os.environ, values, clear=False),
         patch(
             "tuneagent.platforms.web_search.urllib.request.urlopen",
-            side_effect=fake_urlopen,
+            side_effect=mock.urlopen,
         ),
-        calls,
-    )
-
-
-def _search_env(**overrides: str):
-    values = {
-        "TAVILY_ENABLED": "false",
-        "TAVILY_API_KEY": "",
-        "DEEPSEEK_SEARCH_ENABLED": "false",
-        "DEEPSEEK_API_KEY": "",
-        "DUCKDUCKGO_ENABLED": "true",
-    }
-    values.update(overrides)
-    return patch.dict(os.environ, values, clear=False)
+        patch("tuneagent.platforms.web_search.time.sleep"),
+    ):
+        return search_web_safe(query, max_results)
 
 
 class WebSearchFusionTests(unittest.TestCase):
-    def test_fuses_backends_deduplicates_urls_and_marks_sources(self) -> None:
-        bing = _rss_feed(
-            [
-                (
-                    "Bing shared",
-                    "https://example.com/shared",
-                    "Bing shared snippet",
-                ),
-                (
-                    "Bing only",
-                    "https://example.com/bing-only",
-                    "Bing only snippet",
-                ),
-            ]
+    def test_fuses_three_providers_deduplicates_and_marks_sources(self) -> None:
+        mock = ProviderMock(
+            tavily=[
+                _tavily_payload(
+                    [
+                        {
+                            "title": "Tavily best",
+                            "url": "https://tavily.example/best",
+                            "content": "Best",
+                            "score": 0.9,
+                        },
+                        {
+                            "title": "Shared",
+                            "url": "https://example.com/shared?utm_source=tavily",
+                            "content": "Shared",
+                            "score": 0.5,
+                        },
+                    ]
+                )
+            ],
+            deepseek=[
+                _deepseek_payload(
+                    [
+                        {
+                            "title": "Shared",
+                            "url": "https://example.com/shared",
+                            "snippet": "Shared",
+                            "rerank_score": 2.0,
+                        },
+                        {
+                            "title": "DeepSeek only",
+                            "url": "https://deepseek.example/only",
+                            "snippet": "DeepSeek only",
+                            "rerank_score": 1.5,
+                        },
+                    ]
+                )
+            ],
+            bing=_rss_feed(
+                [
+                    (
+                        "Shared",
+                        "https://example.com/shared?utm_medium=bing",
+                        "Shared",
+                    ),
+                    (
+                        "Bing only",
+                        "https://bing.example/only",
+                        "Bing only",
+                    ),
+                ]
+            ),
         )
-        duckduckgo = _duckduckgo_page(
-            [
-                (
-                    "DDG shared",
-                    "https://example.com/shared",
-                    "DDG shared snippet",
-                ),
-                (
-                    "DDG only",
-                    "https://example.com/ddg-only",
-                    "DDG only snippet",
-                ),
-            ]
-        )
-        source_patch, calls = _mock_sources(bing, duckduckgo)
 
-        with _search_env(), source_patch:
-            results, error = search_web_safe("融合搜索", max_results=10)
+        results, error = _run_search(mock, max_results=5)
 
         self.assertEqual(error, "")
         self.assertEqual(
-            [result["url"] for result in results],
+            [item["url"] for item in results],
             [
+                "https://tavily.example/best",
                 "https://example.com/shared",
-                "https://example.com/bing-only",
-                "https://example.com/ddg-only",
+                "https://deepseek.example/only",
+                "https://bing.example/only",
             ],
         )
+        self.assertEqual(results[1]["source"], "tavily")
         self.assertEqual(
-            [result["source"] for result in results],
-            ["bing", "bing", "duckduckgo"],
-        )
-        self.assertEqual(results[0]["title"], "Bing shared")
-        self.assertEqual(calls["bing"], BING_REQUEST_TIMEOUT_SECONDS)
-        self.assertEqual(
-            calls["duckduckgo"],
-            DUCKDUCKGO_REQUEST_TIMEOUT_SECONDS,
-        )
-
-    def test_single_backend_failure_degrades_without_error(self) -> None:
-        duckduckgo = _duckduckgo_page(
-            [
-                (
-                    "DDG result",
-                    "https://example.com/ddg",
-                    "Available result",
-                )
-            ]
-        )
-        source_patch, _ = _mock_sources(
-            URLError("bing unavailable"),
-            duckduckgo,
-        )
-
-        with _search_env(), source_patch, patch(
-            "tuneagent.platforms.web_search.time.sleep"
-        ):
-            results, error = search_web_safe("降级搜索", max_results=5)
-
-        self.assertEqual(error, "")
-        self.assertEqual(len(results), 1)
-        self.assertEqual(results[0]["source"], "duckduckgo")
-        self.assertEqual(results[0]["url"], "https://example.com/ddg")
-
-    def test_all_backend_failures_are_returned(self) -> None:
-        source_patch, _ = _mock_sources(
-            URLError("bing unavailable"),
-            URLError("duckduckgo unavailable"),
-        )
-
-        with _search_env(), source_patch, patch(
-            "tuneagent.platforms.web_search.time.sleep"
-        ):
-            results, error = search_web_safe("全部失败", max_results=5)
-
-        self.assertEqual(results, [])
-        self.assertIn("bing", error)
-        self.assertIn("duckduckgo", error)
-        self.assertIn("bing unavailable", error)
-        self.assertIn("duckduckgo unavailable", error)
-
-    def test_empty_duckduckgo_page_is_success_not_error(self) -> None:
-        source_patch, _ = _mock_sources(
-            URLError("bing unavailable"),
-            b"<html><body></body></html>",
-        )
-
-        with _search_env(), source_patch, patch(
-            "tuneagent.platforms.web_search.time.sleep"
-        ):
-            results, error = search_web_safe("正常空结果", max_results=5)
-
-        self.assertEqual(results, [])
-        self.assertEqual(error, "")
-        self.assertEqual(
-            results.provider_status["duckduckgo"]["status"],
-            "empty",
+            results[1]["sources"],
+            ["tavily", "deepseek", "bing"],
         )
         self.assertEqual(
-            results.provider_status["bing"]["status"],
-            "error",
-        )
-
-    def test_duckduckgo_is_disabled_when_switch_is_false(self) -> None:
-        bing = _rss_feed(
-            [
-                (
-                    "Bing only",
-                    "https://example.com/bing-only",
-                    "Bing only snippet",
-                )
-            ]
-        )
-        duckduckgo = _duckduckgo_page(
-            [
-                (
-                    "DDG should not run",
-                    "https://example.com/ddg-only",
-                    "DDG only snippet",
-                )
-            ]
-        )
-        source_patch, calls = _mock_sources(bing, duckduckgo)
-
-        with _search_env(DUCKDUCKGO_ENABLED="false"), source_patch:
-            results, error = search_web_safe("禁用 DDG", max_results=5)
-
-        self.assertEqual(error, "")
-        self.assertEqual([result["source"] for result in results], ["bing"])
-        self.assertNotIn("duckduckgo", calls)
-        self.assertEqual(
-            results.provider_status["duckduckgo"]["status"],
-            "disabled",
-        )
-        self.assertEqual(
-            results.provider_status["duckduckgo"]["error_type"],
-            "disabled_by_default",
-        )
-
-    def test_duckduckgo_true_reenables_the_backend(self) -> None:
-        duckduckgo = _duckduckgo_page(
-            [
-                (
-                    "DDG enabled",
-                    "https://example.com/ddg-enabled",
-                    "DDG enabled snippet",
-                )
-            ]
-        )
-        source_patch, calls = _mock_sources(
-            b"<rss><channel></channel></rss>",
-            duckduckgo,
-        )
-
-        with _search_env(DUCKDUCKGO_ENABLED="true"), source_patch:
-            results, error = search_web_safe("启用 DDG", max_results=5)
-
-        self.assertEqual(error, "")
-        self.assertIn("duckduckgo", calls)
-        self.assertEqual(
-            results.provider_status["duckduckgo"]["status"],
+            results.provider_status["tavily"]["status"],
             "success",
         )
         self.assertEqual(
-            [result["source"] for result in results],
-            ["duckduckgo"],
+            results.provider_status["deepseek"]["status"],
+            "success",
+        )
+        self.assertEqual(
+            results.provider_status["bing"]["status"],
+            "success",
+        )
+
+    def test_single_backend_failure_degrades_without_error(self) -> None:
+        mock = ProviderMock(
+            tavily=[
+                _http_error("https://api.tavily.com/search", 500)
+            ],
+            deepseek=[
+                _http_error(
+                    "https://api.deepseek.com/v1/tools/search",
+                    401,
+                )
+            ],
+            bing=_rss_feed(
+                [
+                    (
+                        "Bing result",
+                        "https://bing.example/result",
+                        "Available",
+                    )
+                ]
+            ),
+        )
+
+        results, error = _run_search(mock)
+
+        self.assertEqual(error, "")
+        self.assertEqual(len(results), 1)
+        self.assertEqual(results[0]["source"], "bing")
+        self.assertEqual(
+            results.provider_status["tavily"]["status"],
+            "error",
+        )
+        self.assertEqual(
+            results.provider_status["deepseek"]["error_type"],
+            "auth",
+        )
+        self.assertEqual(
+            results.provider_status["bing"]["status"],
+            "success",
+        )
+
+    def test_all_backend_failures_are_aggregated(self) -> None:
+        mock = ProviderMock(
+            tavily=[URLError("tavily down")],
+            deepseek=[URLError("deepseek down")],
+            bing=URLError("bing down"),
+        )
+
+        results, error = _run_search(mock)
+
+        self.assertEqual(results, [])
+        self.assertIn("tavily", error)
+        self.assertIn("deepseek", error)
+        self.assertIn("bing", error)
+        self.assertEqual(
+            set(results.provider_status),
+            {"tavily", "deepseek", "bing"},
+        )
+
+    def test_empty_results_are_success_not_error(self) -> None:
+        mock = ProviderMock(
+            tavily=[_tavily_payload([])],
+            deepseek=[_deepseek_payload([])],
+            bing=b"<rss><channel></channel></rss>",
+        )
+
+        results, error = _run_search(mock)
+
+        self.assertEqual(results, [])
+        self.assertEqual(error, "")
+        for name in ("tavily", "deepseek", "bing"):
+            self.assertEqual(
+                results.provider_status[name]["status"],
+                "empty",
+            )
+
+    def test_missing_keys_mark_providers_disabled(self) -> None:
+        mock = ProviderMock(bing=b"<rss><channel></channel></rss>")
+
+        results, error = _run_search(
+            mock,
+            env={
+                "TAVILY_API_KEY": "",
+                "DEEPSEEK_API_KEY": "",
+            },
+        )
+
+        self.assertEqual(results, [])
+        self.assertEqual(error, "")
+        self.assertFalse(
+            any(
+                "api.tavily.com" in url
+                or "api.deepseek.com" in url
+                for url in mock.requests
+            )
+        )
+        self.assertEqual(
+            results.provider_status["tavily"]["status"],
+            "disabled",
+        )
+        self.assertEqual(
+            results.provider_status["deepseek"]["status"],
+            "disabled",
+        )
+        self.assertEqual(
+            results.provider_status["bing"]["status"],
+            "empty",
+        )
+
+    def test_provider_switches_accept_false(self) -> None:
+        mock = ProviderMock(bing=b"<rss><channel></channel></rss>")
+
+        results, error = _run_search(
+            mock,
+            env={
+                "TAVILY_ENABLED": "false",
+                "DEEPSEEK_SEARCH_ENABLED": "false",
+            },
+        )
+
+        self.assertEqual(results, [])
+        self.assertEqual(error, "")
+        self.assertEqual(
+            results.provider_status["tavily"]["status"],
+            "disabled",
+        )
+        self.assertEqual(
+            results.provider_status["deepseek"]["status"],
+            "disabled",
         )
 
 

@@ -15,6 +15,7 @@ from tuneagent.agent.llm_client import (
     ToolCall,
 )
 from tuneagent.agent.research import AgentLimits
+from tuneagent.agent.session_view import trace_lines
 from tuneagent.agent.tool_executor import MusicToolExecutor
 from tuneagent.platforms.web_search import SearchResults
 
@@ -597,6 +598,43 @@ class AdaptiveResearchTests(unittest.TestCase):
             result.research_trace[-1]["stop_reason"],
             "model_unavailable",
         )
+
+    def test_ambiguous_query_can_issue_complementary_searches(self) -> None:
+        def handler(call_number, messages, tools):
+            del messages, tools
+            if call_number == 1:
+                return _completion(
+                    _tool_call(
+                        "search-a",
+                        "web_search",
+                        {"query": "滑动变祖器 网页版 链接"},
+                    ),
+                    _tool_call(
+                        "search-b",
+                        "web_search",
+                        {"query": "滑动变祖器 同音字 别名"},
+                    ),
+                    content=(
+                        "task_type=ambiguous_link；候选理解：可能是谐音或别名；"
+                        "wanted_artifact=网页版链接"
+                    ),
+                )
+            return _completion(content="目前能核实的信息有限。")
+
+        result, llm, _events, search_mock, _fetch_mock = self._run(
+            handler,
+            search_side_effect=lambda query, max_results: _search_response(
+                [f"https://example.com/{query.replace(' ', '-')}"]
+            ),
+        )
+
+        self.assertEqual(search_mock.call_count, 2)
+        self.assertEqual(llm.calls, 2)
+        rendered = "\n".join(trace_lines(result.research_trace))
+        self.assertIn("滑动变祖器 网页版 链接", rendered)
+        self.assertIn("滑动变祖器 同音字 别名", rendered)
+        self.assertNotIn("候选理解", rendered)
+        self.assertIn("目前能核实的信息有限", result.final_text)
 
     def test_trace_omits_body_secrets_and_hidden_content(self) -> None:
         secret = "sk-test-must-not-appear"
