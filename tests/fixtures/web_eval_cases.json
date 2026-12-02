@@ -1,7 +1,7 @@
 {
   "version": 2,
-  "status": "draft_for_user_review",
-  "description": "真实联网评测题库草稿。题目和预期答案只存于 fixture，不进入系统提示。用户确认锁定后才运行正式基线。",
+  "status": "locked",
+  "description": "真实联网评测锁定题库。题目和预期答案只存于 fixture，不进入系统提示。",
   "cases": [
     {
       "id": "python-latest-stable",
@@ -109,7 +109,7 @@
       "must_trigger_gate": true,
       "artifact_type": "text",
       "is_control": false,
-      "notes": "开放性最新新闻。"
+      "notes": "固定日期基线快照题；后续回归答案会随公开资料变化，人工评分按当次运行判断。"
     },
     {
       "id": "recent-space-launch",
@@ -228,8 +228,8 @@
       "requires_fetch": true,
       "must_trigger_gate": true,
       "artifact_type": "url",
-      "is_control": true,
-      "notes": "控制组，已有在线验收记录。"
+      "is_control": false,
+      "notes": "保留在模糊链接组；出处存在冲突说法，不作为控制组。"
     },
     {
       "id": "link-photopea-web",
@@ -240,8 +240,8 @@
       "requires_fetch": true,
       "must_trigger_gate": true,
       "artifact_type": "url",
-      "is_control": false,
-      "notes": "稳定网页应用。"
+      "is_control": true,
+      "notes": "控制组，稳定官网入口。"
     },
     {
       "id": "link-excalidraw-web",

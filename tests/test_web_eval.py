@@ -18,15 +18,25 @@ from run_web_eval import (  # noqa: E402
 
 
 class WebEvalDatasetTests(unittest.TestCase):
-    def test_draft_has_thirty_cases_and_control_group(self) -> None:
+    def test_locked_set_has_thirty_cases_and_exact_control_group(self) -> None:
         dataset = load_dataset(DEFAULT_DATASET)
         cases = dataset["cases"]
 
-        self.assertEqual(dataset["status"], "draft_for_user_review")
+        self.assertEqual(dataset["status"], "locked")
         self.assertEqual(len(cases), 30)
-        self.assertGreaterEqual(
-            sum(bool(case.get("is_control")) for case in cases),
-            5,
+        self.assertEqual(
+            {
+                case["id"]
+                for case in cases
+                if case.get("is_control") is True
+            },
+            {
+                "python-latest-stable",
+                "python-release-3152",
+                "moe-2025-major-approval",
+                "python-download-page",
+                "link-photopea-web",
+            },
         )
         self.assertEqual(
             {case["category"] for case in cases},
