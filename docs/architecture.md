@@ -24,7 +24,7 @@ TuneAgent 要解决两件事：
   scripts/interactive_cli.py
         │
         v
-  AgentEngine ──> LLMClient（DeepSeek 主模型 / OpenAI 兼容备用）
+  AgentEngine ──> LLMClient（DeepSeek Flash）
         │                 │
         │                 └─ 无 Key 或全部失败时：离线规则解析
         v
@@ -52,10 +52,12 @@ TuneAgent 要解决两件事：
 
 | 模块 | 职责 |
 | --- | --- |
-| `tuneagent/agent/engine.py` | Agent 多轮循环：组织消息、调用模型、执行工具、发出事件；按证据状态自适应继续/停止检索，在线失败时回退离线规则 |
+| `tuneagent/agent/engine.py` | Agent 多轮循环：组织消息、调用模型、执行工具、发出事件；执行检索意图门与最终答案 grounding |
+| `tuneagent/agent/web_intent.py` | 确定性识别实时、新闻、梗、出处、图片/GIF、链接和显式 URL 请求 |
+| `tuneagent/agent/grounding.py` | 从回答提取 URL，核对当前轮和会话历史中的工具 URL，并检查无正文证据声明 |
 | `tuneagent/agent/research.py` | 单次请求隔离的 `WebResearchState`、集中安全限额、软预算提示、去重和结构化检索轨迹 |
 | `tuneagent/agent/session_view.py` | 与 Rich/Gradio 无关的 trace 摘要、中文步骤、Markdown 渲染、回答预览和 CLI 会话历史 |
-| `tuneagent/agent/llm_client.py` | OpenAI 兼容客户端，模型列表、主备切换、工具调用解析 |
+| `tuneagent/agent/llm_client.py` | OpenAI 兼容客户端，默认锁定 `deepseek-flash`，工具调用解析 |
 | `tuneagent/agent/tool_executor.py` | 工具定义、参数校验、音乐搜索/网页搜索/正文抓取/下载执行 |
 | `tuneagent/agent/events.py` | 与展示层无关的事件对象（文本、工具开始/结束、错误等） |
 | `tuneagent/agent/intent_parser.py` | 离线规则解析，例如“国风 按热度 前15” |
@@ -122,6 +124,19 @@ TuneAgent 要解决两件事：
    `web_fetch(url, max_chars)`。
 7. 抓取工具校验地址和 DNS 后发出 HTTP(S) 请求，提取页面标题和可见正文。
 8. 结构化正文以 `tool` 消息回传模型，模型据此回答并保留来源链接。
+
+### 检索意图门与答案 grounding
+
+实时信息、新闻、梗、出处、图片/GIF、链接和显式 URL 请求由
+`web_intent.py` 确定性识别。模型若未调用任何 Web 工具就准备回答，引擎只
+注入一次强制检索要求。模型第二次仍拒绝检索时允许结束，但最终回答附带
+“未执行联网检索，可能不含最新信息”的明确提示。
+
+最终回答生成后，`grounding.py` 提取 Markdown 和裸 URL，并核对它们的来源：
+当前轮搜索 URL、抓取最终 URL、用户消息 URL，以及同一 CLI 会话之前轮次的
+工具 URL。没有有效正文却声称“已阅读/正文确认”也会被识别。发现违规时，
+引擎用空工具列表执行一次答案修正；修正后仍有违规时保留回答并附加
+“证据校验警告”，不会循环重写。
 
 ### 自适应检索预算
 
@@ -205,7 +220,7 @@ Gradio 的联网问答每次请求创建独立 AgentEngine，不共享会话消�
 | 初始骨架概念 | 实际 Python 实现 | 说明 |
 | --- | --- | --- |
 | Agent Loop | `AgentEngine` | 多轮模型/工具循环 |
-| LLM Provider | `LLMClient` | DeepSeek 主模型 + OpenAI 兼容备用 |
+| LLM Provider | `LLMClient` | 默认锁定 `deepseek-flash` |
 | Tool Registry | `MusicToolExecutor` | `search_music`、`check_song_access`、`web_search`、`web_fetch`、`download_song` |
 | Web Provider | `platforms/web_search.py`、`platforms/web_fetch.py` | Tavily + DeepSeek + Bing 融合搜索与 HTTP(S) 正文读取 |
 | 平台适配 | `platforms/netease.py` | 网易云公开搜索 |
@@ -240,7 +255,7 @@ TS 骨架中的 `apps/cli` 保留了一个可选桥接壳，可以转调 Python 
 python -m pytest -q
 ```
 
-当前 178 个测试通过，全部使用本地 fixtures、Fake HTTP 响应、Mock 适配器、Fake 数据源和临时 SQLite。
+当前 200 个测试通过，全部使用本地 fixtures、Fake HTTP 响应、Mock 适配器、Fake 数据源和临时 SQLite。
 
 ## 10. 设计取舍与限制
 

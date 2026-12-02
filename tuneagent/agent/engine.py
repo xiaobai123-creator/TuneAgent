@@ -9,6 +9,7 @@ from dataclasses import replace
 from typing import Any, Callable, Mapping
 
 from tuneagent.agent.events import AgentEvent, AgentTurnResult, EventKind
+from tuneagent.agent.grounding import check_grounded, collect_tool_urls
 from tuneagent.agent.intent_parser import IntentParseError, parse_intent
 from tuneagent.agent.llm_client import (
     AllModelsFailedError,
@@ -28,6 +29,7 @@ from tuneagent.agent.tool_executor import (
     MusicToolExecutor,
     SearchToolResult,
 )
+from tuneagent.agent.web_intent import detect_web_intent
 
 EventSink = Callable[[AgentEvent], None]
 ConfirmationHandler = Callable[[int], bool]
@@ -43,6 +45,10 @@ _OFFLINE_WEB_PATTERN = re.compile(
 _WEB_TOOL_NAMES = {"web_search", "web_fetch"}
 _MAX_TRACE_CANDIDATES = 10
 _FINAL_EXCERPT_CHARS = 400
+_WEB_GATE_INSTRUCTION = (
+    "该问题涉及实时或外部信息，必须先调用 web_search 检索后再回答。"
+)
+_GATE_DEFIED_NOTE = "注意：本回答未执行联网检索，可能不含最新信息"
 
 
 def _web_search_status_message(content: Mapping[str, Any]) -> str:
@@ -104,8 +110,9 @@ SYSTEM_PROMPT = """你是 TuneAgent，一个中文音乐搜索、下载与公开
 4. 平台当前只支持 netease。
 5. 回答使用简洁中文；当使用回退排序时，要如实说明指标来源。
 6. 下载工具会由终端界面再次向用户确认，不要声称已经下载成功，除非工具返回成功。
-7. 当用户询问实时信息、新闻、或音乐之外的领域知识，而你不确定答案时，
-   调用 web_search 工具获取候选网页；给出结论时必须保留来源链接。
+7. 实时信息、近期事件、梗、出处、图片/GIF/链接类问题必须先检索后回答。
+   调用 web_search 工具获取候选网页；用户消息包含具体 URL 时优先直接
+   调用 web_fetch。给出结论时必须保留来源链接。
    若工具返回失败，如实说明"未获取到联网结果"，绝不编造。
 8. 联网检索采用自适应预算，由你根据证据决定继续或停止：
    - 前 2 次搜索/抓取只是轻量阶段提示，不阻止继续；
@@ -168,6 +175,7 @@ class AgentEngine:
         self.messages: list[dict[str, Any]] = [
             {"role": "system", "content": SYSTEM_PROMPT}
         ]
+        self.session_tool_urls: set[str] = set()
 
     @property
     def online(self) -> bool:
@@ -236,20 +244,30 @@ class AgentEngine:
         self.messages.append({"role": "user", "content": normalized_text})
         research = WebResearchState(limits=self.limits)
         tool_outcomes: list[tuple[str, dict[str, Any]]] = []
+        web_intent = detect_web_intent(normalized_text)
+        web_gate_triggered = False
+        gate_defied = False
+        web_tool_called = False
+        grounding_violations: tuple[str, ...] = ()
 
         for _round in range(self.limits.max_tool_rounds):
             if research.time_exceeded():
-                text = self._finalize_turn(
+                text, grounding_violations = self._finalize_turn(
                     research,
                     tool_outcomes,
                     emit,
+                    user_text=normalized_text,
                     reason="time_limit",
                     try_model=True,
                 )
+                self._remember_tool_urls(research.trace())
                 return AgentTurnResult(
                     final_text=text,
                     events=tuple(events),
                     research_trace=research.trace(),
+                    web_gate_triggered=web_gate_triggered,
+                    gate_defied=gate_defied,
+                    grounding_violations=grounding_violations,
                 )
 
             try:
@@ -274,10 +292,11 @@ class AgentEngine:
                         "在线模型不可用，使用已有检索结果摘要："
                         f"{error}",
                     )
-                    text = self._finalize_turn(
+                    text, grounding_violations = self._finalize_turn(
                         research,
                         tool_outcomes,
                         emit,
+                        user_text=normalized_text,
                         reason="model_unavailable",
                         try_model=False,
                         note=str(error),
@@ -296,13 +315,22 @@ class AgentEngine:
                         {"role": "assistant", "content": text}
                     )
                     self._trim_history()
+                self._remember_tool_urls(research.trace())
                 return AgentTurnResult(
                     final_text=text,
                     events=tuple(events),
                     research_trace=research.trace(),
+                    web_gate_triggered=web_gate_triggered,
+                    gate_defied=gate_defied,
+                    grounding_violations=grounding_violations,
                 )
 
             if completion.tool_calls:
+                if any(
+                    call.name in _WEB_TOOL_NAMES
+                    for call in completion.tool_calls
+                ):
+                    web_tool_called = True
                 self.messages.append(
                     {
                         "role": "assistant",
@@ -352,8 +380,38 @@ class AgentEngine:
             final_text = completion.content.strip()
             if not final_text:
                 final_text = "请求已处理完成。"
-            self.messages.append({"role": "assistant", "content": final_text})
-            self._trim_history()
+
+            if (
+                web_intent.required
+                and not web_tool_called
+                and not web_gate_triggered
+            ):
+                web_gate_triggered = True
+                self.messages.append(
+                    {"role": "assistant", "content": completion.content or ""}
+                )
+                self.messages.append(
+                    {"role": "user", "content": _WEB_GATE_INSTRUCTION}
+                )
+                emit(
+                    EventKind.STATUS,
+                    "意图门：该问题必须执行联网检索，已要求模型先调用工具。",
+                    {"web_gate_triggered": True},
+                )
+                continue
+
+            if (
+                web_intent.required
+                and web_gate_triggered
+                and not web_tool_called
+            ):
+                gate_defied = True
+                emit(
+                    EventKind.STATUS,
+                    "模型仍未执行联网检索，按一次性意图门规则结束。",
+                    {"gate_defied": True},
+                )
+
             if research.steps:
                 message = self._model_finished_message(research)
                 step = research.finish_step("model_finished", message)
@@ -365,24 +423,43 @@ class AgentEngine:
                     f"有效正文 {research.valid_content_count} 篇）",
                     {"web_research": step},
                 )
+            final_text, grounding_violations = self._apply_grounding(
+                normalized_text,
+                final_text,
+                research,
+                emit,
+            )
+            if gate_defied:
+                final_text = self._append_note(final_text, _GATE_DEFIED_NOTE)
+            self.messages.append({"role": "assistant", "content": final_text})
+            self._trim_history()
+            self._remember_tool_urls(research.trace())
             emit(EventKind.ASSISTANT_MESSAGE, final_text)
             return AgentTurnResult(
                 final_text=final_text,
                 events=tuple(events),
                 research_trace=research.trace(),
+                web_gate_triggered=web_gate_triggered,
+                gate_defied=gate_defied,
+                grounding_violations=grounding_violations,
             )
 
-        text = self._finalize_turn(
+        text, grounding_violations = self._finalize_turn(
             research,
             tool_outcomes,
             emit,
+            user_text=normalized_text,
             reason=research.stop_reason or "max_rounds",
             try_model=True,
         )
+        self._remember_tool_urls(research.trace())
         return AgentTurnResult(
             final_text=text,
             events=tuple(events),
             research_trace=research.trace(),
+            web_gate_triggered=web_gate_triggered,
+            gate_defied=gate_defied,
+            grounding_violations=grounding_violations,
         )
 
     def _execute_tool_call(
@@ -646,6 +723,15 @@ class AgentEngine:
             for name, status in provider_status.items()
             if isinstance(status, dict)
         }
+        result_urls: list[str] = []
+        for item in results:
+            if not isinstance(item, Mapping):
+                continue
+            normalized = normalize_research_url(
+                str(item.get("url") or "")
+            )
+            if normalized and normalized not in result_urls:
+                result_urls.append(normalized)
         candidates = [
             {
                 "title": str(item.get("title") or ""),
@@ -664,6 +750,7 @@ class AgentEngine:
                 "provider_status": provider_status,
                 "returned_counts": returned_counts,
                 "deduped_count": int(content.get("count") or len(results)),
+                "result_urls": result_urls,
                 "new_unique_urls": len(new_urls),
                 "new_evidence": new_evidence,
                 "no_new_evidence_streak": streak,
@@ -768,10 +855,11 @@ class AgentEngine:
         tool_outcomes: list[tuple[str, dict[str, Any]]],
         emit: Callable[..., None],
         *,
+        user_text: str,
         reason: str,
         try_model: bool,
         note: str = "",
-    ) -> str:
+    ) -> tuple[str, tuple[str, ...]]:
         message = self._stop_message(reason, research)
         stop_step = research.finish_step(reason, message)
         emit(
@@ -839,10 +927,127 @@ class AgentEngine:
                 ):
                     self.messages.pop()
 
+        final_text, grounding_violations = self._apply_grounding(
+            user_text,
+            final_text,
+            research,
+            emit,
+        )
         self.messages.append({"role": "assistant", "content": final_text})
         self._trim_history()
         emit(EventKind.ASSISTANT_MESSAGE, final_text)
-        return final_text
+        return final_text, grounding_violations
+
+    def _apply_grounding(
+        self,
+        user_text: str,
+        final_text: str,
+        research: WebResearchState,
+        emit: Callable[..., None],
+    ) -> tuple[str, tuple[str, ...]]:
+        trace = research.trace()
+        violations = check_grounded(
+            final_text,
+            trace,
+            user_text,
+            previous_urls=self.session_tool_urls,
+        )
+        if not violations:
+            return final_text, ()
+
+        emit(
+            EventKind.STATUS,
+            "证据校验发现问题，正在执行一次答案修正。",
+            {"grounding_violations": list(violations)},
+        )
+        instruction = (
+            "[系统证据校验]\n"
+            "当前回答存在以下引用或证据表述问题：\n"
+            + "\n".join(f"- {item}" for item in violations)
+            + "\n请只修正引用和证据表述，保留已有结论；只输出修正后的最终回答，"
+            "不要调用任何工具。引用只能使用本轮工具结果、用户消息自带 URL "
+            "或当前会话之前轮次已经获得的工具 URL。"
+        )
+        self.messages.append({"role": "user", "content": instruction})
+        try:
+            if self.llm_client is None:
+                raise LLMNoModelsError("没有可用模型执行证据修正")
+            completion = self.llm_client.complete(
+                self.messages,
+                [],
+                on_switch=lambda switch: emit(
+                    EventKind.MODEL_SWITCH,
+                    f"模型已自动切换：{switch.source} -> {switch.target}",
+                    {
+                        "source": switch.source,
+                        "target": switch.target,
+                        "reason": switch.reason,
+                    },
+                ),
+            )
+            corrected = completion.content.strip()
+            if completion.tool_calls or not corrected:
+                corrected = ""
+        except (
+            AllModelsFailedError,
+            LLMNoModelsError,
+            LLMClientError,
+        ) as error:
+            emit(
+                EventKind.STATUS,
+                f"证据修正模型不可用：{error}",
+            )
+            corrected = ""
+        finally:
+            if (
+                self.messages
+                and self.messages[-1].get("role") == "user"
+                and self.messages[-1].get("content") == instruction
+            ):
+                self.messages.pop()
+
+        if not corrected:
+            return self._append_grounding_warning(final_text, violations), violations
+        corrected_violations = check_grounded(
+            corrected,
+            trace,
+            user_text,
+            previous_urls=self.session_tool_urls,
+        )
+        if corrected_violations:
+            return (
+                self._append_grounding_warning(
+                    corrected,
+                    corrected_violations,
+                ),
+                corrected_violations,
+            )
+        return corrected, ()
+
+    @staticmethod
+    def _append_note(final_text: str, note: str) -> str:
+        if not final_text.strip():
+            return note
+        if note in final_text:
+            return final_text
+        return final_text.rstrip() + "\n\n" + note
+
+    @classmethod
+    def _append_grounding_warning(
+        cls,
+        final_text: str,
+        violations: tuple[str, ...],
+    ) -> str:
+        return cls._append_note(
+            final_text,
+            "证据校验警告：" + "；".join(violations),
+        )
+
+    def _remember_tool_urls(
+        self,
+        trace: tuple[Mapping[str, Any], ...],
+    ) -> None:
+        self.session_tool_urls.update(collect_tool_urls(trace, ""))
 
     def _stop_message(
         self,

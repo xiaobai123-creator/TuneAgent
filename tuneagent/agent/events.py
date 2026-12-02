@@ -31,3 +31,6 @@ class AgentTurnResult:
     final_text: str
     events: tuple[AgentEvent, ...]
     research_trace: tuple[Mapping[str, Any], ...] = ()
+    web_gate_triggered: bool = False
+    gate_defied: bool = False
+    grounding_violations: tuple[str, ...] = ()

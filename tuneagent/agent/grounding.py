@@ -13,7 +13,10 @@ _MARKDOWN_URL = re.compile(
     re.IGNORECASE,
 )
 _ANGLE_URL = re.compile(r"<(https?://[^>\s]+)>", re.IGNORECASE)
-_BARE_URL = re.compile(r"https?://[^\s<>\[\]()]+", re.IGNORECASE)
+_BARE_URL = re.compile(
+    r"https?://[^\s<>\[\]()（）`*、，。；：！？“”‘’\"']+",
+    re.IGNORECASE,
+)
 _BODY_CLAIM = re.compile(
     r"(?:已(?:经)?阅读|已(?:经)?读取(?:了)?(?:网页|页面|原文)?正文|"
     r"正文(?:已|已经)?(?:确认|核实)|原文(?:已|已经)?(?:确认|核实))"
@@ -22,7 +25,7 @@ _BODY_CLAIM = re.compile(
 
 def _normalize_url(value: Any) -> str:
     text = str(value or "").strip().rstrip(
-        ".,;:!?，。；：！？）)]}`\"'"
+        ".,;:!?，。；：！？）)]}`*\"'“”‘’"
     )
     return normalize_research_url(text)
 

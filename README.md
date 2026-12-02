@@ -11,13 +11,15 @@ TuneAgent 是一个面向“数据爬虫与清洗”课程的本地 Agent。它�
 - **联网搜索**：有可用 Key 时并行融合 Tavily、DeepSeek Search 与 Bing RSS。结果会规范化 URL、去除常见跟踪参数并标注真实来源。
 - **自适应检索预算**：模型根据工具结果自行判断证据是否足够；前 2 次搜索/抓取只是提示，不硬性拦截。系统只保留搜索 6 次、抓取 6 次、12 轮、约 90 秒的安全上限，并在达到上限或连续无新增证据时要求模型基于已有结果作有限回答。
 - **模糊查询规划**：对热梗、谐音、错别字、人物绰号和“网页版链接/最早出处”类问题，模型先用简短可见方向规划互补搜索；候选理解只用于搜索，不作为事实回答。
+- **强制检索意图门**：实时信息、新闻、梗、出处、图片/GIF、链接和显式 URL 请求必须先检索；模型跳过检索时只拦截一次，仍拒绝检索则明确标注“可能不含最新信息”。
+- **证据 grounding**：最终回答会检查引用 URL 是否来自当前轮或同一会话之前的工具结果，并检查无正文却声称“已阅读正文”等表述；违规时执行一次无工具修正。
 - **网页正文读取**：Agent 可把搜索得到的 URL 交给 `web_fetch`，读取公开静态网页正文；支持标题提取、脚本剔除、正文截断，并阻止访问本机、私网和云元数据地址。
 - **账号权限检测**：复用标准音质歌曲地址接口逐首检查当前账号权限，只返回状态，不下载音频、不暴露临时 URL。
 - **受控下载**：使用自己的网易云 Cookie，只下载标准音质 MP3；多首歌逐首确认、逐首汇报，不绕过 VIP 或版权限制。
 - **24 小时采集**：定时抓取网易云新歌榜，保存原始 JSON、歌曲档案、每轮榜单快照和质量报告。
 - **跨批次对比**：统计新上榜、掉榜、排名上升/下降，并保留上一轮成功快照。
 - **可选 Web UI**：Gradio 界面包含音乐 Mock 搜索和真实联网问答；联网问答使用可折叠面板展示检索过程。
-- **离线测试**：178 个测试，不依赖真实网络和模型 API。
+- **离线测试**：200 个测试，不依赖真实网络和模型 API。
 
 ## 当前工具与真实运行边界
 
@@ -105,15 +107,14 @@ cp .env.example .env
 
 ```dotenv
 DEEPSEEK_API_KEY=your-deepseek-api-key
-# 可选备用模型
-OPENAI_API_KEY=your-openai-api-key
 # 可选网页搜索；缺少 Key 时自动跳过对应 Provider
 TAVILY_API_KEY=your-tavily-api-key
 TAVILY_ENABLED=true
 DEEPSEEK_SEARCH_ENABLED=true
 ```
 
-模型列表在 `config/llm_models.toml`，API Key 只通过环境变量读取，不写进配置文件。
+默认模型在 `config/llm_models.toml` 中锁定为 `deepseek-flash`，不配置
+OpenAI 自动故障切换。API Key 只通过环境变量读取，不写进配置文件。
 
 Tavily 使用官方 Search REST API 的请求和响应格式，但项目直接通过标准库
 `urllib` 调用，避免为轻量 CLI 新增 SDK 依赖。设置
@@ -236,10 +237,11 @@ python -m pip install -e ".[all]"
 python -m pytest -q
 ```
 
-当前全量离线测试 **178 个通过**，覆盖 Agent 回退、自适应检索预算（超过旧 2 次限制继续、连续无新增停止、硬上限有限回答、并行调用去重）、Tavily/DeepSeek/Bing 融合与 Provider 状态、模糊查询规划、成功空结果与失败区分、搜索→抓取→回答、`/trace` 与 `/history` 展示、Gradio 折叠过程、收费标签与权限筛选、多首下载、网页解析与 SSRF 边界、网易云适配、清洗管线、Cookie、下载、UI 服务、24 小时采集与调度。测试使用本地 fixtures、Fake HTTP 响应和临时 SQLite，不会访问真实网络。
+当前全量离线测试 **200 个通过**，覆盖 Agent 回退、意图门、答案 grounding、自适应检索预算（超过旧 2 次限制继续、连续无新增停止、硬上限有限回答、并行调用去重）、Tavily/DeepSeek/Bing 融合与 Provider 状态、模糊查询规划、成功空结果与失败区分、搜索→抓取→回答、`/trace` 与 `/history` 展示、Gradio 折叠过程、收费标签与权限筛选、多首下载、网页解析与 SSRF 边界、网易云适配、清洗管线、Cookie、下载、UI 服务、24 小时采集与调度。测试使用本地 fixtures、Fake HTTP 响应和临时 SQLite，不会访问真实网络。
 
 评测问题清单在 `tests/fixtures/web_eval_cases.json`，用于在线验收时逐条记录实际
 Provider 状态、调用次数、停止原因和引用；该清单不会被全量离线测试联网执行。
+基线结果见 [`docs/eval-baseline.md`](docs/eval-baseline.md)。
 
 可重复的网页工具验收命令：
 

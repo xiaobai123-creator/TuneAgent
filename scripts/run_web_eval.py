@@ -234,6 +234,38 @@ def _score_result(
     return values
 
 
+def recheck_grounding_results(
+    results: list[dict[str, Any]],
+) -> list[dict[str, Any]]:
+    """Recompute grounding from stored answers without network calls."""
+
+    refreshed: list[dict[str, Any]] = []
+    for result in results:
+        updated = dict(result)
+        final_answer = updated.get("final_answer")
+        trace = updated.get("research_trace")
+        question = updated.get("question")
+        if (
+            isinstance(final_answer, str)
+            and isinstance(trace, list)
+            and isinstance(question, str)
+        ):
+            updated["grounding_violations"] = list(
+                check_grounded(
+                    final_answer,
+                    trace,
+                    question,
+                    valid_content_count=(
+                        updated.get("valid_content_count")
+                        if isinstance(updated.get("valid_content_count"), int)
+                        else None
+                    ),
+                )
+            )
+        refreshed.append(updated)
+    return refreshed
+
+
 def summarize_results(
     results: list[dict[str, Any]],
     manual_scores: Mapping[str, Mapping[str, Any]] | None = None,
@@ -394,8 +426,19 @@ def _load_results(output_dir: Path) -> list[dict[str, Any]]:
     return results
 
 
+def _write_result_jsonl(
+    output_dir: Path,
+    results: list[dict[str, Any]],
+) -> None:
+    with (output_dir / "results.jsonl").open("w", encoding="utf-8") as handle:
+        for result in results:
+            handle.write(json.dumps(result, ensure_ascii=False) + "\n")
+
+
 def _summarize_existing(output_dir: Path) -> int:
-    results = _load_results(output_dir)
+    results = recheck_grounding_results(_load_results(output_dir))
+    _write_result_jsonl(output_dir, results)
+    _write_review(output_dir / "review.md", results)
     summary = summarize_results(results, _manual_scores(output_dir))
     (output_dir / "summary.json").write_text(
         json.dumps(summary, ensure_ascii=False, indent=2) + "\n",

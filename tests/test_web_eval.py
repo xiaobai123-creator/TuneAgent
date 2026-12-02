@@ -13,6 +13,7 @@ from run_web_eval import (  # noqa: E402
     DEFAULT_DATASET,
     LOCKED_MODEL_ID,
     load_dataset,
+    recheck_grounding_results,
     summarize_results,
 )
 
@@ -68,6 +69,29 @@ class WebEvalDatasetTests(unittest.TestCase):
 
 
 class WebEvalSummaryTests(unittest.TestCase):
+    def test_grounding_recheck_uses_current_parser(self) -> None:
+        result = {
+            "case_id": "url",
+            "question": "读取页面",
+            "final_answer": "来源：https://example.com/a（说明）",
+            "research_trace": [
+                {
+                    "type": "web_search",
+                    "result_urls": ["https://example.com/a"],
+                },
+                {
+                    "type": "stop",
+                    "valid_content_count": 1,
+                },
+            ],
+            "valid_content_count": 1,
+            "grounding_violations": ["stale"],
+        }
+
+        refreshed = recheck_grounding_results([result])
+
+        self.assertEqual(refreshed[0]["grounding_violations"], [])
+
     def test_manual_scores_control_and_media_metrics(self) -> None:
         results = [
             {

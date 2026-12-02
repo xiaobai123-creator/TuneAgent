@@ -35,6 +35,31 @@ guardrail failure or a runner omission.
 Provider coverage is measured from Provider metadata attached to the search
 candidates retained in the trace.
 
+### URL Boundary Recheck
+
+The original baseline grounding parser produced 10 violation cases and 16
+violation items. Re-running the stored baseline answers offline with the
+corrected Chinese URL boundary parser produced 5 cases and 6 items.
+
+The following parser false positives were removed:
+
+- `python-release-3152`
+- `latest-open-model-release`
+- `link-excalidraw-web`
+- `gif-cat-shock`
+- `gif-checkmark`
+
+The following true violations remained:
+
+- `meme-hajimi-origin`: summary-only Wikipedia URL
+- `meme-citybu-city-origin`: two summary-only report URLs
+- `ambiguous-homophone-link`: summary-only Chrome Web Store URL
+- `link-mathway-web`: URL absent from the tool trace
+- `nonexistent-meme-blue-moon`: body-claim text with zero valid bodies
+
+This correction does not spend API quota and does not change the original
+baseline answer scores.
+
 ## Overall Results
 
 | Group | Cases | Errors | Valid fetch rate | Provider coverage | Grounding violation cases | Manual average |

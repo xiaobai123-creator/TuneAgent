@@ -59,6 +59,31 @@ class GroundingTests(unittest.TestCase):
             ("https://www.python.org/downloads",),
         )
 
+    def test_stops_at_baseline_chinese_url_boundaries(self) -> None:
+        text = (
+            "https://www.python.org/downloads/release/python-3152/（以上内容来自正文）"
+            " https://github.com/MoonshotAI/Kimi-K3`（README）"
+            " https://github.com/zai-org/GLM-4.5、https://github.com/deepseek-ai"
+            " “https://example.com/quote”"
+        )
+
+        self.assertEqual(
+            extract_urls(text),
+            (
+                "https://www.python.org/downloads/release/python-3152",
+                "https://github.com/MoonshotAI/Kimi-K3",
+                "https://github.com/zai-org/GLM-4.5",
+                "https://github.com/deepseek-ai",
+                "https://example.com/quote",
+            ),
+        )
+
+    def test_strips_markdown_emphasis_after_bare_url(self) -> None:
+        self.assertEqual(
+            extract_urls("**https://www.photopea.com/****"),
+            ("https://www.photopea.com/",),
+        )
+
     def test_collects_search_fetch_user_and_previous_urls(self) -> None:
         urls = collect_tool_urls(
             _trace(),

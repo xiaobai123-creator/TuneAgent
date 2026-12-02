@@ -71,14 +71,9 @@ Create or update `.env` in the project root:
 DEEPSEEK_API_KEY=your-deepseek-api-key
 ```
 
-The model list is in `config/llm_models.toml`. API keys are referenced through
-environment variable names and are never stored in the TOML file.
-
-To configure a backup model:
-
-```dotenv
-OPENAI_API_KEY=your-openai-api-key
-```
+The default model in `config/llm_models.toml` is locked to `deepseek-flash`.
+No OpenAI backup model is configured automatically. API keys are referenced
+through environment variable names and are never stored in the TOML file.
 
 ## Launch
 
@@ -129,6 +124,19 @@ may briefly state a visible search direction before calling tools: `task_type`,
 `answer_condition`. These interpretations only guide search; they are never
 treated as facts. The CLI does not show this plan by default, and `/trace` only
 shows the queries actually executed.
+
+Current-information, news, meme, origin, image/GIF, link and explicit-URL
+requests pass through a deterministic web-intent gate. If the model tries to
+answer without calling `web_search` or `web_fetch`, the engine injects one
+mandatory-search instruction. If the model still refuses to search, the turn is
+allowed to finish but the answer is marked as not having used live web search.
+
+Before the final answer is shown, grounding checks verify that cited URLs came
+from the current tool trace, the user message, or earlier tool results in the
+same CLI session. A zero-body turn cannot claim that it read or verified page
+text. The engine performs at most one correction call with tools disabled; if
+the corrected answer is still invalid, it keeps the answer and appends an
+explicit evidence-validation warning.
 
 The model decides whether existing evidence is sufficient. The first two
 searches/fetches are advisory soft-budget hints, not hard blocks. The system
