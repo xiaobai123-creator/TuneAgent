@@ -53,6 +53,12 @@ class GroundingTests(unittest.TestCase):
             ),
         )
 
+    def test_strips_inline_code_ticks_from_bare_urls(self) -> None:
+        self.assertEqual(
+            extract_urls("见 `https://www.python.org/downloads/`。"),
+            ("https://www.python.org/downloads",),
+        )
+
     def test_collects_search_fetch_user_and_previous_urls(self) -> None:
         urls = collect_tool_urls(
             _trace(),

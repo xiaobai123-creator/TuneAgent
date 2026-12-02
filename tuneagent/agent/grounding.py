@@ -21,7 +21,9 @@ _BODY_CLAIM = re.compile(
 
 
 def _normalize_url(value: Any) -> str:
-    text = str(value or "").strip().rstrip(".,;:!?，。；：！？）)]}")
+    text = str(value or "").strip().rstrip(
+        ".,;:!?，。；：！？）)]}`\"'"
+    )
     return normalize_research_url(text)
 
 
