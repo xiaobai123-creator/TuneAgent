@@ -81,9 +81,9 @@ systemctl is-enabled tuneagent-watch
 
 1. 模型聊天并判断需要最新公开资料；
 2. `TOOL_STARTED web_search`；有可用 Key 时内部并行请求 Tavily、DeepSeek Search 与 Bing RSS，按 URL 融合并给每条结果标注 `source`；
-3. CLI 默认只显示“正在搜索并阅读来源…”，不逐条打印 Provider 计数和候选 URL；
+3. CLI 默认一行显示一个检索步骤，只展示动作和成功/失败状态，不打印 Provider 计数和候选 URL；
 4. 模型从结果中选择 URL，触发 `TOOL_STARTED web_fetch`；
-5. 本轮结束后先显示摘要，例如“检索完成：阅读 2 篇正文 · 用时 18 秒”；`/trace` 可查看实际搜索词、来源 Tavily / DeepSeek / Bing、读取页面标题和链接、成功/失败/超时及停止原因；
+5. 本轮结束后先显示摘要，例如“检索完成：阅读 2 篇正文 · 用时 18 秒”；`/trace` 可查看完整实际搜索词、来源、页面标题和链接、成功/失败/超时及停止原因，`/trace 3` 只看第 3 步；
 6. 最终回答在独立 Panel 中显示，并保留可点击来源；`/history` 查看最近 15 组问答。
 
 检索预算由模型根据证据判断，前 2 次搜索/抓取只是提示。系统只保留安全上限：
@@ -262,15 +262,18 @@ Tavily 返回的前列结果与歌曲主题相关，Bing 补入的“薛”字�
 #### 2026-12-02 简洁检索、/trace、/history 与 Gradio 折叠过程验收
 
 基线为 `7514dca`。当前搜索 Provider 固定为 Tavily、DeepSeek Search、Bing RSS；
-DuckDuckGo 已作为历史 Provider 删除。CLI 默认只显示：
+DuckDuckGo 已作为历史 Provider 删除。CLI 默认显示紧凑编号步骤：
 
 ```text
 正在搜索并阅读来源…
+[1] 搜索 “滑动变祖器 网页版 链接” · 成功
+[2] 读取《滑动变祖器 · 梁学实验室》 · 成功
 检索完成：阅读 2 篇正文 · 用时 13.1 秒。输入 /trace 查看检索过程。
 ```
 
 最终回答仍使用独立 Panel；`/trace` 按需显示实际搜索词、来源品牌、读取页面
-标题和链接、成功/失败/超时、停止原因和总耗时；`/history` 显示当前进程内
+标题和链接、成功/失败/超时、停止原因和总耗时；`/trace 3` 只显示第 3 步；
+`/history` 显示当前进程内
 最近 15 组问答（从旧到新）。`/verbose` 输入后显示“未知命令”，已完全移除；
 退出只使用 `/exit`。
 
@@ -417,7 +420,7 @@ systemctl is-enabled tuneagent-watch
 
 说明：
 
-- 207 个测试全部离线，不依赖真实网络；
+- 213 个测试全部离线，不依赖真实网络；
 - 覆盖 Agent 回退、自适应检索预算（超过旧 2 次限制继续、连续无新增停止、硬上限有限回答、并行调用去重）、Tavily/DeepSeek/Bing 融合与 Provider 状态、模糊查询规划、`/trace` 与 `/history` 展示、Gradio 折叠过程、搜索→抓取→回答、收费标签与账号权限、多首下载、网页正文解析与私网防护、网易云适配、清洗、UI、采集和调度；
 - 采集测试使用临时 SQLite 和 fake 数据源，不会污染演示数据。
 

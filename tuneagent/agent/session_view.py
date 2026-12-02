@@ -127,6 +127,85 @@ def _blocked_label(step: Mapping[str, Any]) -> str:
     return _BLOCKED_LABELS.get(code, "已跳过")
 
 
+def _search_result_label(step: Mapping[str, Any]) -> str:
+    if step.get("blocked"):
+        return _blocked_label(step)
+
+    deduped = step.get("deduped_count")
+    new_urls = step.get("new_unique_urls")
+    if (
+        isinstance(deduped, int)
+        and not isinstance(deduped, bool)
+        and deduped > 0
+    ) or (
+        isinstance(new_urls, int)
+        and not isinstance(new_urls, bool)
+        and new_urls > 0
+    ):
+        return "成功"
+
+    statuses = step.get("provider_status")
+    provider_values: list[Mapping[str, Any]] = []
+    error_types: list[str] = []
+    if isinstance(statuses, Mapping):
+        for status in statuses.values():
+            if not isinstance(status, Mapping):
+                continue
+            provider_values.append(status)
+            if status.get("status") == "error":
+                error_types.append(
+                    str(status.get("error_type") or "").casefold()
+                )
+        if any(
+            status.get("status") == "success"
+            and isinstance(status.get("count"), int)
+            and not isinstance(status.get("count"), bool)
+            and int(status["count"]) > 0
+            for status in provider_values
+        ):
+            return "成功"
+        if (
+            provider_values
+            and len(error_types) == len(provider_values)
+            and all(value == "timeout" for value in error_types)
+        ):
+            return "超时"
+
+    diagnostics = step.get("diagnostics")
+    if (
+        isinstance(diagnostics, Mapping)
+        and str(diagnostics.get("error") or "").strip()
+    ):
+        return "失败"
+    return "无结果"
+
+
+def compact_step_line(step: Mapping[str, Any]) -> str:
+    """Render one concise live-research step without internal diagnostics."""
+
+    step_type = step.get("type")
+    number = step.get("step", "?")
+    if step_type == "web_search":
+        query = _short(step.get("query"), 100)
+        return (
+            f"[{number}] 搜索 “{query}” · "
+            f"{_search_result_label(step)}"
+        )
+    if step_type == "web_fetch":
+        title = _short(step.get("title"), 70)
+        url = _short(step.get("final_url") or step.get("url"), 100)
+        label = title or url or "未命名页面"
+        if step.get("blocked"):
+            outcome = _blocked_label(step)
+        else:
+            outcome = _OUTCOME_LABELS.get(
+                str(step.get("outcome") or ""),
+                "失败",
+            )
+        return f"[{number}] 读取《{label}》 · {outcome}"
+    return ""
+
+
 def trace_summary(
     trace: Iterable[Mapping[str, Any]] | None,
     *,
@@ -342,6 +421,17 @@ class SessionState:
         if not self.last_trace:
             return "暂无检索过程"
         return trace_markdown(self.last_trace)
+
+    def trace_step(self, number: int) -> tuple[list[str], int]:
+        steps = [
+            step
+            for step in _steps(self.last_trace)
+            if step.get("type") in {"web_search", "web_fetch"}
+        ]
+        selected = [step for step in steps if step.get("step") == number]
+        if not selected:
+            return [], len(steps)
+        return trace_lines(selected), len(steps)
 
     def history_lines(self) -> list[str]:
         if not self.history:

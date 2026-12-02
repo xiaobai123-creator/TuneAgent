@@ -99,6 +99,7 @@ mode.
 - `/model <number-or-name>` switches the current model.
 - `/login` validates the configured Netease cookie without downloading audio.
 - `/trace` shows the most recent Web research trace.
+- `/trace <n>` shows the complete details for one numbered research step.
 - `/history` shows the last 15 question/answer pairs. Each answer preview uses
   its first natural sentence and is truncated only when that sentence exceeds
   60 characters.
@@ -148,10 +149,16 @@ with no new unique source or valid body. When a limit is reached, the model gets
 one final call to organize a limited answer; if that call still returns tool
 calls, the engine uses the structured fallback instead of executing them.
 
-By default the CLI only prints “正在搜索并阅读来源…” and a completion summary
-such as “检索完成：阅读 2 篇正文 · 用时 18 秒”. Use `/trace` for step numbers,
+The CLI prints one compact line for each live research step, such as
+`[1] 搜索 “…” · 成功` or `[2] 读取《页面》 · 失败`. Provider counts,
+deduplication counts, elapsed time and continuation reasons remain hidden until
+the complete trace is requested.
+
+The CLI also prints a completion summary such as
+“检索完成：阅读 2 篇正文 · 用时 18 秒”. Use `/trace` for step numbers,
 actual queries, `来源：Tavily / DeepSeek / Bing`, fetched titles and links,
 success/empty/insufficient/failed/timeout states, stop reason and total time.
+Use `/trace 3` to display only step 3.
 Neither mode prints full page bodies, cookies or API keys. The final answer is
 rendered in a separate panel.
 

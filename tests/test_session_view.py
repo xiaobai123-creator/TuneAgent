@@ -5,6 +5,7 @@ import unittest
 from tuneagent.agent.session_view import (
     SessionState,
     answer_preview,
+    compact_step_line,
     has_web_research,
     trace_lines,
     trace_markdown,
@@ -80,6 +81,109 @@ class TraceViewTests(unittest.TestCase):
         self.assertEqual(trace_summary([]), "")
         self.assertFalse(has_web_research([]))
 
+    def test_compact_search_status_uses_existing_trace_fields(self) -> None:
+        partial = {
+            "type": "web_search",
+            "step": 1,
+            "query": "测试",
+            "deduped_count": 1,
+            "new_unique_urls": 0,
+            "provider_status": {
+                "tavily": {
+                    "status": "success",
+                    "count": 1,
+                    "error_type": "",
+                },
+                "bing": {
+                    "status": "empty",
+                    "count": 0,
+                    "error_type": "",
+                },
+            },
+            "diagnostics": {"error": ""},
+            "elapsed_ms": 1234,
+            "reason": "不应显示",
+        }
+        no_result = {
+            "type": "web_search",
+            "step": 2,
+            "query": "无结果",
+            "deduped_count": 0,
+            "new_unique_urls": 0,
+            "provider_status": {
+                "tavily": {
+                    "status": "empty",
+                    "count": 0,
+                    "error_type": "",
+                }
+            },
+            "diagnostics": {"error": ""},
+        }
+        failed = {
+            **no_result,
+            "step": 3,
+            "provider_status": {
+                "tavily": {
+                    "status": "error",
+                    "count": 0,
+                    "error_type": "network",
+                }
+            },
+            "diagnostics": {"error": "network failure"},
+        }
+        timeout = {
+            **no_result,
+            "step": 4,
+            "provider_status": {
+                "tavily": {
+                    "status": "error",
+                    "count": 0,
+                    "error_type": "timeout",
+                },
+                "deepseek": {
+                    "status": "error",
+                    "count": 0,
+                    "error_type": "timeout",
+                },
+            },
+            "diagnostics": {"error": "timeout"},
+        }
+
+        self.assertEqual(compact_step_line(partial), "[1] 搜索 “测试” · 成功")
+        self.assertEqual(compact_step_line(no_result), "[2] 搜索 “无结果” · 无结果")
+        self.assertEqual(compact_step_line(failed), "[3] 搜索 “无结果” · 失败")
+        self.assertEqual(compact_step_line(timeout), "[4] 搜索 “无结果” · 超时")
+        for line in (
+            compact_step_line(partial),
+            compact_step_line(failed),
+            compact_step_line(timeout),
+        ):
+            self.assertNotIn("Tavily", line)
+            self.assertNotIn("1234", line)
+            self.assertNotIn("不应显示", line)
+
+    def test_compact_fetch_status_uses_outcome(self) -> None:
+        expected = {
+            "success": "成功",
+            "empty": "空正文",
+            "insufficient_body": "正文不足",
+            "error": "失败",
+            "timeout": "超时",
+        }
+        for outcome, label in expected.items():
+            with self.subTest(outcome=outcome):
+                self.assertEqual(
+                    compact_step_line(
+                        {
+                            "type": "web_fetch",
+                            "step": 2,
+                            "title": "页面",
+                            "outcome": outcome,
+                        }
+                    ),
+                    f"[2] 读取《页面》 · {label}",
+                )
+
     def test_trace_lines_show_queries_providers_pages_and_stop(self) -> None:
         rendered = "\n".join(trace_lines(_trace()))
 
@@ -94,6 +198,24 @@ class TraceViewTests(unittest.TestCase):
         self.assertNotIn("count=", rendered)
         self.assertNotIn("候选理解", rendered)
         self.assertNotIn("完整正文不得出现在轨迹里", rendered)
+
+    def test_trace_step_returns_only_requested_complete_step(self) -> None:
+        state = SessionState()
+        state.record_turn("问题", "回答", _trace())
+
+        lines, total = state.trace_step(2)
+        missing, missing_total = state.trace_step(9)
+        empty, empty_total = SessionState().trace_step(1)
+
+        rendered = "\n".join(lines)
+        self.assertEqual(total, 3)
+        self.assertIn("示例页面", rendered)
+        self.assertIn("https://example.com/article", rendered)
+        self.assertNotIn("滑动变祖器 网页版 链接", rendered)
+        self.assertEqual(missing, [])
+        self.assertEqual(missing_total, 3)
+        self.assertEqual(empty, [])
+        self.assertEqual(empty_total, 0)
 
     def test_trace_markdown_escapes_page_text_and_rejects_unsafe_links(self) -> None:
         trace = [

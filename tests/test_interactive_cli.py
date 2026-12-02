@@ -20,8 +20,10 @@ from interactive_cli import (  # noqa: E402
     interactive_login,
     permission_label,
     render_event,
+    render_trace_command,
 )
 from tuneagent.agent.events import AgentEvent, EventKind  # noqa: E402
+from tuneagent.agent.session_view import SessionState  # noqa: E402
 
 
 class InteractiveCLITests(unittest.TestCase):
@@ -113,15 +115,78 @@ class InteractiveCLITests(unittest.TestCase):
         self.assertIn("/history", interactive_cli.COMMANDS)
         self.assertNotIn("/quit", interactive_cli.COMMANDS)
         self.assertIn("/exit", interactive_cli.COMMANDS)
-        self.assertIn("查看最近一次 Web 检索过程", source)
+        self.assertIn("/trace 3` 查看单步", source)
         self.assertIn("查看最近 15 组问答", source)
         self.assertIn('if lowered == "/exit":', source)
         self.assertNotIn("/quit", source)
+        self.assertIn("/trace 3", source)
         self.assertIn("检索完成", "".join(
             (PROJECT_ROOT / "tuneagent" / "agent" / "session_view.py")
             .read_text(encoding="utf-8")
             .splitlines()
         ))
+
+    def test_trace_command_renders_single_step(self) -> None:
+        output = io.StringIO()
+        console = Console(file=output, force_terminal=False, width=200)
+        state = SessionState()
+        state.last_trace = (
+            {
+                "type": "web_search",
+                "step": 1,
+                "query": "第一步",
+                "provider_status": {
+                    "tavily": {"status": "success", "count": 1}
+                },
+            },
+            {
+                "type": "web_fetch",
+                "step": 2,
+                "title": "目标页面",
+                "final_url": "https://example.com/target",
+                "outcome": "success",
+                "content_chars": 100,
+            },
+            {
+                "type": "stop",
+                "step": 3,
+                "message": "完成",
+                "elapsed_ms": 1000,
+            },
+        )
+
+        render_trace_command(console, state, "2")
+
+        rendered = output.getvalue()
+        self.assertIn("目标页面", rendered)
+        self.assertIn("https://example.com/target", rendered)
+        self.assertNotIn("第一步", rendered)
+
+    def test_trace_command_out_of_range_reports_total(self) -> None:
+        output = io.StringIO()
+        console = Console(file=output, force_terminal=False, width=200)
+        state = SessionState()
+        state.last_trace = (
+            {
+                "type": "web_search",
+                "step": 1,
+                "query": "唯一一步",
+                "provider_status": {},
+            },
+        )
+
+        render_trace_command(console, state, "9")
+
+        self.assertIn("步骤 9 不存在", output.getvalue())
+        self.assertIn("共 1 步", output.getvalue())
+
+    def test_trace_command_without_history_is_friendly(self) -> None:
+        output = io.StringIO()
+        console = Console(file=output, force_terminal=False, width=200)
+
+        render_trace_command(console, SessionState(), "1")
+
+        self.assertIn("暂无检索过程", output.getvalue())
 
     def test_render_event_ignores_web_research_steps(self) -> None:
         output = io.StringIO()

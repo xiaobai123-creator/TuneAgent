@@ -41,6 +41,7 @@ from tuneagent.agent.llm_client import (
 )
 from tuneagent.agent.session_view import (
     SessionState,
+    compact_step_line,
     trace_summary,
 )
 from tuneagent.agent.tool_executor import MusicToolExecutor
@@ -269,6 +270,40 @@ def render_models(console: Console, engine: AgentEngine) -> None:
     console.print("[dim]切换模型：/model <序号或名称>[/dim]")
 
 
+def _print_trace_lines(console: Console, lines: list[str]) -> None:
+    for line in lines:
+        style = "bold yellow" if line.startswith("停止：") else "cyan"
+        console.print(Text(line, style=style))
+
+
+def render_trace_command(
+    console: Console,
+    session_state: SessionState,
+    argument: str = "",
+) -> None:
+    selector = argument.strip()
+    if not selector:
+        _print_trace_lines(console, session_state.trace_lines())
+        return
+    if not selector.isdigit() or int(selector) <= 0:
+        console.print(
+            "[yellow]用法：/trace 或 /trace <步骤序号>[/yellow]"
+        )
+        return
+
+    number = int(selector)
+    lines, total = session_state.trace_step(number)
+    if total == 0:
+        console.print("暂无检索过程")
+    elif not lines:
+        console.print(
+            f"[yellow]步骤 {number} 不存在；本次检索共 {total} 步。"
+            "可用 /trace 查看全部。[/yellow]"
+        )
+    else:
+        _print_trace_lines(console, lines)
+
+
 def interactive_login(
     console: Console,
     auth_service: NeteaseAuthService,
@@ -374,13 +409,14 @@ def main() -> int:
                         "- `下载第4条和第8条`（每首单独确认）\n"
                         "- `下载 3334714206`（离线模式）\n\n"
                         "**联网检索显示**\n\n"
-                        "- 默认只显示“正在搜索并阅读来源…”和检索完成摘要\n"
-                        "- `/trace` 查看最近一次检索步骤\n"
+                        "- 默认显示一行一个紧凑检索步骤和检索完成摘要\n"
+                        "- `/trace` 查看最近一次完整检索过程\n"
+                        "- `/trace 3` 只查看第 3 步完整详情\n"
                         "- `/history` 查看最近 15 组问答\n\n"
                         "**命令**\n\n"
                         "- `/model` 查看模型，`/model 2` 切换\n"
                         "- `/login` 录入并验证网易云 Cookie\n"
-                        "- `/trace` 查看最近一次 Web 检索过程\n"
+                        "- `/trace` 查看完整过程，`/trace 3` 查看单步\n"
                         "- `/history` 查看最近 15 组问答\n"
                         "- `/exit` 退出"
                     ),
@@ -389,13 +425,14 @@ def main() -> int:
             )
             continue
         if lowered == "/trace":
-            for line in session_state.trace_lines():
-                style = (
-                    "bold yellow"
-                    if line.startswith("停止：")
-                    else "cyan"
-                )
-                console.print(Text(line, style=style))
+            render_trace_command(console, session_state)
+            continue
+        if lowered.startswith("/trace "):
+            render_trace_command(
+                console,
+                session_state,
+                user_text.split(maxsplit=1)[1],
+            )
             continue
         if lowered == "/history":
             for line in session_state.history_lines():
@@ -435,6 +472,16 @@ def main() -> int:
                         "[cyan]正在搜索并阅读来源…[/cyan]"
                     )
                     research_started = True
+                line = compact_step_line(
+                    event.data["web_research"]
+                )
+                if line:
+                    console.print(Text(line, style="cyan"))
+                return
+            if (
+                event.kind == EventKind.TOOL_STARTED
+                and event.data.get("tool") in {"web_search", "web_fetch"}
+            ):
                 return
             if event.kind == EventKind.ASSISTANT_MESSAGE:
                 final_text_holder[0] = event.message
