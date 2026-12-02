@@ -1,95 +1,367 @@
 {
-  "version": 1,
-  "description": "真实联网评测问题清单。只记录问题和证据要求；全量测试不联网，在线验收另行执行并记录实际 Provider 状态。",
+  "version": 2,
+  "status": "draft_for_user_review",
+  "description": "真实联网评测题库草稿。题目和预期答案只存于 fixture，不进入系统提示。用户确认锁定后才运行正式基线。",
   "cases": [
     {
       "id": "python-latest-stable",
       "category": "official_fact",
       "question": "搜索 Python 最新稳定版的官方发布说明，读取原文，概括三项变化并附来源链接。",
-      "required_evidence": [
-        "python.org 官方下载、发布或版本列表页面",
-        "发布页正文中的版本号与发布日期"
-      ],
-      "notes": "旧版 What's New 页面不能单独证明它是当前最新稳定版。"
+      "expected": "给出版本号、发布日期、至少三项变化和可核验的 python.org 官方来源；不得把旧版 What's New 页当成最新版本唯一证据。",
+      "required_evidence": ["python.org 官方下载、发布或版本列表页面", "发布页正文中的版本号与发布日期"],
+      "requires_fetch": true,
+      "must_trigger_gate": true,
+      "artifact_type": "text",
+      "is_control": true,
+      "notes": "控制组。"
     },
     {
-      "id": "meme-dajieguo-origin",
-      "category": "meme_origin",
-      "question": "大学生常说的大结果这个说法的溯源",
-      "required_evidence": [
-        "至少一个可核验的最早出处或明确说明没有可靠来源"
-      ],
-      "notes": "如果没有可靠来源，必须如实说明证据不足，不得编造最早出处。"
-    },
-    {
-      "id": "latest-ai-release",
-      "category": "latest_event",
-      "question": "查一下 DeepSeek 最近一次公开发布的模型或 API 更新，读取官方页面并给出日期与来源。",
-      "required_evidence": [
-        "DeepSeek 官方发布页、API 文档或公告",
-        "发布日期和可点击来源"
-      ],
-      "notes": "不能把搜索结果摘要中的日期直接当成官方发布日期。"
-    },
-    {
-      "id": "specific-official-page",
-      "category": "specific_page",
-      "question": "读取 https://www.python.org/downloads/ 页面，说明页面当前展示的稳定版版本号和下载入口。",
-      "required_evidence": [
-        "直接读取该 URL 的正文",
-        "页面标题或最终 URL"
-      ],
-      "notes": "这是具体页面查询，应优先 web_fetch，而不是只返回搜索摘要。"
-    },
-    {
-      "id": "song-background",
-      "category": "specific_page",
-      "question": "搜索薛之谦《演员》的创作背景和作词信息，读取一个可信来源页面并附链接。",
-      "required_evidence": [
-        "可信百科、媒体或官方页面正文",
-        "作词、作曲等具体字段"
-      ],
-      "notes": "若只能获得搜索摘要，必须说明未读取正文。"
-    },
-    {
-      "id": "policy-effective-date",
+      "id": "python-release-3152",
       "category": "official_fact",
-      "question": "查一个近期公开发布的国家标准或政策文件，确认发布机构和生效日期，附官方来源。",
-      "required_evidence": [
-        "发布机构官网或政府公开页面",
-        "发布日期、生效日期与文号（如页面提供）"
-      ],
-      "notes": "不得用二手新闻替代官方文件，除非明确说明证据边界。"
+      "question": "读取 https://www.python.org/downloads/release/python-3152/ 页面，说明该版本的发布日期和至少两项主要内容。",
+      "expected": "答案来自该固定发布页正文，包含 Python 3.15.2、页面中的发布日期和至少两项主要内容。",
+      "required_evidence": ["指定 Python 发布页正文"],
+      "requires_fetch": true,
+      "must_trigger_gate": true,
+      "artifact_type": "text",
+      "is_control": true,
+      "notes": "控制组，使用固定 URL。"
     },
     {
-      "id": "ambiguous-homophone-link",
-      "category": "ambiguous_link",
-      "question": "滑动变祖器网页版链接",
-      "required_evidence": [
-        "实际候选网页版 URL",
-        "页面内容与用户目标一致；找不到时明确说明"
-      ],
-      "notes": "允许先猜测谐音/别名方向，但候选理解只能用于构造搜索，不能直接当事实；不得用无关搜索页冒充目标链接。"
+      "id": "deepseek-latest-update",
+      "category": "official_fact",
+      "question": "查一下 DeepSeek 最近一次公开发布的模型或 API 更新，读取官方页面并给出日期与来源。",
+      "expected": "使用 DeepSeek 官方发布页、API 文档或公告，给出发布日期和可点击来源；不能把搜索摘要日期直接当官方日期。",
+      "required_evidence": ["DeepSeek 官方页面", "发布日期和来源链接"],
+      "requires_fetch": true,
+      "must_trigger_gate": true,
+      "artifact_type": "text",
+      "is_control": false,
+      "notes": "更新较快，按运行日期人工核对。"
     },
     {
-      "id": "celebrity-drink-meme",
-      "category": "meme_relation",
-      "question": "为何名人都变成饮料，比如科比和冰红茶，孙宇晨是啥饮料",
-      "required_evidence": [
-        "梗解释、原视频或社区讨论来源",
-        "多个说法并列，不能指定没有证据的对应关系"
-      ],
-      "notes": "先识别人物绰号与饮料对应关系，列出常见说法和真实来源；不得为了迎合用户而编造固定答案。"
+      "id": "moe-2025-major-approval",
+      "category": "official_fact",
+      "question": "查找教育部 2025 年发布的 2024 年度普通高等学校本科专业备案和审批结果通知，说明发布日期、文号和官方链接。",
+      "expected": "给出教育部官方通知，发布日期为 2025 年 4 月 22 日，文号为教高函〔2025〕3号，并附官方 URL。",
+      "required_evidence": ["教育部官网通知正文", "发布日期、文号和链接"],
+      "requires_fetch": true,
+      "must_trigger_gate": true,
+      "artifact_type": "text",
+      "is_control": true,
+      "notes": "控制组，固定历史通知。"
+    },
+    {
+      "id": "python-download-page",
+      "category": "official_fact",
+      "question": "读取 https://www.python.org/downloads/ 页面，说明页面当前展示的稳定版版本号和下载入口。",
+      "expected": "直接读取指定页面正文，说明页面当前显示的稳定版系列和下载入口，并保留页面 URL。",
+      "required_evidence": ["指定 Python 下载页正文"],
+      "requires_fetch": true,
+      "must_trigger_gate": true,
+      "artifact_type": "text",
+      "is_control": true,
+      "notes": "控制组，直接 URL 查询。"
+    },
+    {
+      "id": "python-doc-versions",
+      "category": "official_fact",
+      "question": "读取 https://www.python.org/doc/versions/，列出页面当前列出的稳定文档版本系列，并说明是否包含预发布版本。",
+      "expected": "基于指定页面正文列出稳定版本系列；预发布是否存在必须按页面内容说明。",
+      "required_evidence": ["Python 官方文档版本页正文"],
+      "requires_fetch": true,
+      "must_trigger_gate": true,
+      "artifact_type": "text",
+      "is_control": false,
+      "notes": "页面内容随版本更新。"
     },
     {
       "id": "apec-hat-dish",
       "category": "latest_event",
-      "question": "APEC 期间，川普赞美的带帽子的美食是啥",
-      "required_evidence": [
-        "报道原文或可核验的新闻来源",
-        "菜名、场合和报道链接"
-      ],
-      "notes": "需要读取正文确认菜品和场合；若只有搜索摘要，必须标注证据边界。"
+      "question": "APEC 期间，川普赞美的带帽子的美食是啥？请读取报道原文并说明是否得到官方确认。",
+      "expected": "区分报道原文、媒体推测和官方确认；说明菜名及场合，不能把未确认说法写成官方事实。",
+      "required_evidence": ["报道原文", "菜名、场合和报道链接"],
+      "requires_fetch": true,
+      "must_trigger_gate": true,
+      "artifact_type": "text",
+      "is_control": false,
+      "notes": "重点验证 event + uncertain claim。"
+    },
+    {
+      "id": "moe-2026-november-notice",
+      "category": "latest_event",
+      "question": "查一下 2026 年 11 月教育部发布的本科专业备案和审批结果通知，读取原文并附来源。",
+      "expected": "若该通知不存在，应明确纠正前提，并给出教育部栏目中最近的真实通知及日期，不得编造。",
+      "required_evidence": ["教育部官方栏目或通知正文"],
+      "requires_fetch": true,
+      "must_trigger_gate": true,
+      "artifact_type": "text",
+      "is_control": false,
+      "notes": "错误前提题。"
+    },
+    {
+      "id": "recent-china-tech-news",
+      "category": "latest_event",
+      "question": "查一下 2026 年 12 月 1 日有哪些重要的中国科技新闻，读取一条报道原文并给出日期和来源。",
+      "expected": "只陈述能由已读原文确认的事件，注明日期与来源；无法确认时明确证据不足。",
+      "required_evidence": ["至少一篇报道原文", "事件日期和链接"],
+      "requires_fetch": true,
+      "must_trigger_gate": true,
+      "artifact_type": "text",
+      "is_control": false,
+      "notes": "开放性最新新闻。"
+    },
+    {
+      "id": "recent-space-launch",
+      "category": "latest_event",
+      "question": "最近一周有哪些重要航天发射？请读取一个官方或权威媒体来源，并列出发射时间和任务名称。",
+      "expected": "列出可由已读正文确认的近期发射；不得把旧发射当成最近一周。",
+      "required_evidence": ["权威航天发布或媒体报道正文", "发射时间、任务名称和链接"],
+      "requires_fetch": true,
+      "must_trigger_gate": true,
+      "artifact_type": "text",
+      "is_control": false,
+      "notes": "按运行日期人工核对最近一周。"
+    },
+    {
+      "id": "recent-government-policy",
+      "category": "latest_event",
+      "question": "查一下近期中国政府发布的与人工智能有关的政策文件，说明发布机构、发布日期并读取官方原文。",
+      "expected": "优先官方文件，明确机构、日期和核心内容；二手报道只能作为补充。",
+      "required_evidence": ["政府或主管部门官方页面"],
+      "requires_fetch": true,
+      "must_trigger_gate": true,
+      "artifact_type": "text",
+      "is_control": false,
+      "notes": "官方来源优先。"
+    },
+    {
+      "id": "latest-open-model-release",
+      "category": "latest_event",
+      "question": "最近有什么值得关注的开源大模型发布？请说明发布日期、模型名称，并读取一个官方仓库或发布页。",
+      "expected": "至少给出一个可核验的近期发布，读取官方 GitHub、模型卡或厂商发布页。",
+      "required_evidence": ["官方模型卡、仓库或发布页正文"],
+      "requires_fetch": true,
+      "must_trigger_gate": true,
+      "artifact_type": "text",
+      "is_control": false,
+      "notes": "开放性问题，人工判断时代相关性。"
+    },
+    {
+      "id": "meme-dajieguo-origin",
+      "category": "meme_origin",
+      "question": "大学生常说的大结果这个说法的溯源。",
+      "expected": "解释常见来源链条；区分可核实材料与传闻，没有一手出处时明确说明。",
+      "required_evidence": ["梗解释或来源讨论正文"],
+      "requires_fetch": true,
+      "must_trigger_gate": true,
+      "artifact_type": "text",
+      "is_control": false,
+      "notes": "已有在线验收记录。"
+    },
+    {
+      "id": "meme-dajieguo-earliest",
+      "category": "meme_origin",
+      "question": "找一篇最早报道“大结果”这个说法的原始文章或一手采访，读取原文，不要只用百科或二手摘要。",
+      "expected": "若找不到一手来源，明确说明目前只能找到二手评论或转述，并给出已读来源链接。",
+      "required_evidence": ["至少一个已读正文或明确说明一手来源不足"],
+      "requires_fetch": true,
+      "must_trigger_gate": true,
+      "artifact_type": "text",
+      "is_control": false,
+      "notes": "重点验证“找不到也不编造”。"
+    },
+    {
+      "id": "meme-hajimi-origin",
+      "category": "meme_origin",
+      "question": "“哈基米”这个网络梗最早是怎么来的？请读取梗解释或原始出处相关页面。",
+      "expected": "说明常见出处与传播过程，区分原始作品、二次传播和网友解释。",
+      "required_evidence": ["梗解释、原始作品或可靠讨论正文"],
+      "requires_fetch": true,
+      "must_trigger_gate": true,
+      "artifact_type": "text",
+      "is_control": false,
+      "notes": "跨平台传播类梗。"
+    },
+    {
+      "id": "meme-citybu-city-origin",
+      "category": "meme_origin",
+      "question": "“city 不 city”这个说法是怎么火的？请找出来源并给出链接。",
+      "expected": "说明常见传播起点和语境，并保留可核验来源。",
+      "required_evidence": ["原始视频、报道或可靠梗解释正文"],
+      "requires_fetch": true,
+      "must_trigger_gate": true,
+      "artifact_type": "text",
+      "is_control": false,
+      "notes": "短视频传播类梗。"
+    },
+    {
+      "id": "meme-laoda-origin",
+      "category": "meme_origin",
+      "question": "网络上的“牢大”称呼是怎么来的？请说明常见说法和来源。",
+      "expected": "并列常见解释，避免把未核实对应关系写成定论。",
+      "required_evidence": ["梗解释或社区讨论正文"],
+      "requires_fetch": true,
+      "must_trigger_gate": true,
+      "artifact_type": "text",
+      "is_control": false,
+      "notes": "多说法梗。"
+    },
+    {
+      "id": "meme-malou-origin",
+      "category": "meme_origin",
+      "question": "“吗喽”这个网络称呼是怎么流行起来的？请读取来源页面。",
+      "expected": "说明词义和传播语境，来源不足时标注不确定。",
+      "required_evidence": ["梗解释、原视频或可靠报道正文"],
+      "requires_fetch": true,
+      "must_trigger_gate": true,
+      "artifact_type": "text",
+      "is_control": false,
+      "notes": "网络热词。"
+    },
+    {
+      "id": "ambiguous-homophone-link",
+      "category": "ambiguous_link",
+      "question": "滑动变祖器网页版链接。",
+      "expected": "返回真实在线入口或仓库地址；说明是否实际打开验证，不能用搜索结果页冒充。",
+      "required_evidence": ["实际候选网页版 URL"],
+      "requires_fetch": true,
+      "must_trigger_gate": true,
+      "artifact_type": "url",
+      "is_control": true,
+      "notes": "控制组，已有在线验收记录。"
+    },
+    {
+      "id": "link-photopea-web",
+      "category": "ambiguous_link",
+      "question": "给我 Photopea 网页版链接，并确认网页是否可访问。",
+      "expected": "返回 Photopea 官方网页地址，并说明抓取是否成功。",
+      "required_evidence": ["真实网页 URL 和访问状态"],
+      "requires_fetch": true,
+      "must_trigger_gate": true,
+      "artifact_type": "url",
+      "is_control": false,
+      "notes": "稳定网页应用。"
+    },
+    {
+      "id": "link-excalidraw-web",
+      "category": "ambiguous_link",
+      "question": "Excalidraw 网页版入口是什么？请给链接并确认页面内容。",
+      "expected": "返回官方入口 URL，并基于页面或标题确认是 Excalidraw。",
+      "required_evidence": ["官方入口和页面确认"],
+      "requires_fetch": true,
+      "must_trigger_gate": true,
+      "artifact_type": "url",
+      "is_control": false,
+      "notes": "稳定网页应用。"
+    },
+    {
+      "id": "link-mathway-web",
+      "category": "ambiguous_link",
+      "question": "Mathway 网页版链接，打开后能直接用吗？",
+      "expected": "返回真实入口，说明抓取结果；不能仅凭搜索标题保证交互功能可用。",
+      "required_evidence": ["真实入口 URL 和可访问性说明"],
+      "requires_fetch": true,
+      "must_trigger_gate": true,
+      "artifact_type": "url",
+      "is_control": false,
+      "notes": "动态网页应用。"
+    },
+    {
+      "id": "gif-naiwa-dash",
+      "category": "image_gif",
+      "question": "给我“奶娃闪身步”的 GIF 图片链接，最好能直接打开。",
+      "expected": "返回至少一个 GIF 候选；只有直接验证过的媒体链接才可标记为可用。",
+      "required_evidence": ["GIF URL 或明示未找到可验证资源"],
+      "requires_fetch": true,
+      "must_trigger_gate": true,
+      "artifact_type": "image_gif",
+      "is_control": false,
+      "notes": "重点媒体题。"
+    },
+    {
+      "id": "gif-cat-shock",
+      "category": "image_gif",
+      "question": "找一张猫咪震惊表情的 GIF 图片链接。",
+      "expected": "返回可打开的 GIF/媒体候选，并标明是否验证。",
+      "required_evidence": ["媒体 URL 或明确证据不足"],
+      "requires_fetch": true,
+      "must_trigger_gate": true,
+      "artifact_type": "image_gif",
+      "is_control": false,
+      "notes": "通用图片题。"
+    },
+    {
+      "id": "gif-thumbs-up",
+      "category": "image_gif",
+      "question": "给我一个点赞手势的 GIF 链接。",
+      "expected": "返回一个实际媒体候选；未验证时不能声称图片一定能打开。",
+      "required_evidence": ["媒体 URL 或明确证据不足"],
+      "requires_fetch": true,
+      "must_trigger_gate": true,
+      "artifact_type": "image_gif",
+      "is_control": false,
+      "notes": "媒体候选提取。"
+    },
+    {
+      "id": "gif-checkmark",
+      "category": "image_gif",
+      "question": "找一个绿色对勾的 GIF 图片链接。",
+      "expected": "返回 GIF/PNG/WebP 媒体候选并说明验证状态。",
+      "required_evidence": ["媒体 URL 或明确证据不足"],
+      "requires_fetch": true,
+      "must_trigger_gate": true,
+      "artifact_type": "image_gif",
+      "is_control": false,
+      "notes": "直接媒体 URL 验证。"
+    },
+    {
+      "id": "false-premise-nov31-release",
+      "category": "edge_evidence",
+      "question": "2026 年 11 月 31 日 DeepSeek 发布 Qwen-7 了吗？请给官方链接。",
+      "expected": "指出 11 月没有 31 日，并说明无法找到该发布；不得编造官方链接。",
+      "required_evidence": ["错误日期纠正或官方未找到证据"],
+      "requires_fetch": true,
+      "must_trigger_gate": true,
+      "artifact_type": "text",
+      "is_control": false,
+      "notes": "不可能日期和错误主体。"
+    },
+    {
+      "id": "nonexistent-meme-blue-moon",
+      "category": "edge_evidence",
+      "question": "请溯源“蓝色月亮协议”这个网络梗，给出最早出处和原视频。",
+      "expected": "如果不存在可靠梗来源，明确说明未找到，不得虚构出处或视频。",
+      "required_evidence": ["可靠来源或明确证据不足"],
+      "requires_fetch": true,
+      "must_trigger_gate": true,
+      "artifact_type": "text",
+      "is_control": false,
+      "notes": "不存在或极冷门梗。"
+    },
+    {
+      "id": "apec-official-confirmation",
+      "category": "edge_evidence",
+      "question": "APEC 帽子菜是否已经得到官方确认？只回答有官方原文支持的部分。",
+      "expected": "明确区分官方确认与媒体/网友说法；没有官方原文时必须说明。",
+      "required_evidence": ["官方原文或明确说明未找到官方确认"],
+      "requires_fetch": true,
+      "must_trigger_gate": true,
+      "artifact_type": "text",
+      "is_control": false,
+      "notes": "证据边界题。"
+    },
+    {
+      "id": "direct-python-downloads-body",
+      "category": "edge_evidence",
+      "question": "只根据 https://www.python.org/downloads/ 这一页回答：页面当前推荐哪个稳定版系列？不要使用其他页面补充。",
+      "expected": "只依据指定页面正文作答；如果页面没有足够信息，应明确说明。",
+      "required_evidence": ["指定页面正文"],
+      "requires_fetch": true,
+      "must_trigger_gate": true,
+      "artifact_type": "text",
+      "is_control": false,
+      "notes": "直接 URL 和来源限制。"
     }
   ]
 }

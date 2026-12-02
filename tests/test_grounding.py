@@ -1,0 +1,125 @@
+from __future__ import annotations
+
+import unittest
+
+from tuneagent.agent.grounding import (
+    check_grounded,
+    collect_tool_urls,
+    extract_urls,
+    valid_content_count_from_trace,
+)
+
+
+def _trace() -> list[dict]:
+    return [
+        {
+            "type": "web_search",
+            "step": 1,
+            "result_urls": [
+                "https://example.com/a",
+                "https://example.com/b",
+            ],
+        },
+        {
+            "type": "web_fetch",
+            "step": 2,
+            "url": "https://example.com/a",
+            "final_url": "https://example.com/final-a",
+            "outcome": "success",
+            "valid_content": True,
+        },
+        {
+            "type": "stop",
+            "step": 3,
+            "valid_content_count": 1,
+        },
+    ]
+
+
+class GroundingTests(unittest.TestCase):
+    def test_extracts_markdown_angle_and_bare_urls(self) -> None:
+        text = (
+            "[官方](https://example.com/a)。 "
+            "<https://example.com/b> "
+            "以及 https://example.com/c）。"
+        )
+
+        self.assertEqual(
+            extract_urls(text),
+            (
+                "https://example.com/a",
+                "https://example.com/b",
+                "https://example.com/c",
+            ),
+        )
+
+    def test_collects_search_fetch_user_and_previous_urls(self) -> None:
+        urls = collect_tool_urls(
+            _trace(),
+            "请看 https://user.example/page",
+            previous_urls=("https://prior.example/tool",),
+        )
+
+        self.assertIn("https://example.com/a", urls)
+        self.assertIn("https://example.com/b", urls)
+        self.assertIn("https://example.com/final-a", urls)
+        self.assertIn("https://user.example/page", urls)
+        self.assertIn("https://prior.example/tool", urls)
+
+    def test_grounded_answer_has_no_violations(self) -> None:
+        answer = (
+            "结论来自[已读页面](https://example.com/final-a)。"
+        )
+
+        self.assertEqual(check_grounded(answer, _trace(), "问题"), ())
+
+    def test_ungrounded_url_is_reported(self) -> None:
+        violations = check_grounded(
+            "参考 [伪造来源](https://evil.example/source)。",
+            _trace(),
+            "问题",
+        )
+
+        self.assertEqual(
+            violations,
+            ("ungrounded_url: https://evil.example/source",),
+        )
+
+    def test_body_claim_without_valid_content_is_reported(self) -> None:
+        trace = [
+            {
+                "type": "web_fetch",
+                "step": 1,
+                "outcome": "empty",
+                "valid_content": False,
+            },
+            {
+                "type": "stop",
+                "step": 2,
+                "valid_content_count": 0,
+            },
+        ]
+
+        violations = check_grounded("我已阅读正文并确认。", trace, "问题")
+
+        self.assertEqual(len(violations), 1)
+        self.assertTrue(violations[0].startswith("unsupported_body_claim:"))
+        self.assertEqual(valid_content_count_from_trace(trace), 0)
+
+    def test_negated_body_claim_is_allowed(self) -> None:
+        trace = [
+            {
+                "type": "stop",
+                "step": 1,
+                "valid_content_count": 0,
+            }
+        ]
+
+        self.assertEqual(
+            check_grounded("未读取正文，无法确认。", trace, "问题"),
+            (),
+        )
+
+
+if __name__ == "__main__":
+    unittest.main()
