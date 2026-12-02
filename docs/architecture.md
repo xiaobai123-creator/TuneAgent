@@ -175,7 +175,8 @@ TuneAgent 要解决两件事：
 有效正文、耗时、继续/停止原因等元数据。事件和 `AgentTurnResult.research_trace`
 不包含完整正文、Cookie、Authorization、临时音频 URL 或模型隐藏推理。
 CLI 默认只显示检索开始提示和完成摘要，`/trace` 展开最近一次 Web 轨迹，
-`/history` 显示当前进程内最近 10 组问答。CLI 与 Gradio 共用
+`/history` 显示当前进程内最近 15 组问答。回答预览优先取第一个自然句，
+仅在首个自然句超过 60 字时截断。CLI 与 Gradio 共用
 `session_view.py` 的 trace 摘要和 Markdown 渲染，不各自复制检索策略；
 Gradio 的联网问答每次请求创建独立 AgentEngine，不共享会话消息。
 
@@ -255,7 +256,7 @@ TS 骨架中的 `apps/cli` 保留了一个可选桥接壳，可以转调 Python 
 python -m pytest -q
 ```
 
-当前 200 个测试通过，全部使用本地 fixtures、Fake HTTP 响应、Mock 适配器、Fake 数据源和临时 SQLite。
+当前 207 个测试通过，全部使用本地 fixtures、Fake HTTP 响应、Mock 适配器、Fake 数据源和临时 SQLite。
 
 ## 10. 设计取舍与限制
 

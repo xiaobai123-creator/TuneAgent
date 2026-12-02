@@ -50,7 +50,7 @@ from tuneagent.platforms.real_download import RealDownloadError
 
 APP_VERSION = "0.1.0"
 DEFAULT_PROMPT = "国风 按热度 前15"
-COMMANDS = ("/help", "/model", "/login", "/trace", "/history", "/exit", "/quit")
+COMMANDS = ("/help", "/model", "/login", "/trace", "/history", "/exit")
 _BANNER_LINES = (
     " _____ _   _ _   _ _____    _    ____ _____ _   _ _____",
     "|_   _| | | | \\ | | ____|  / \\  / ___| ____| \\ | |_   _|",
@@ -357,7 +357,7 @@ def main() -> int:
             return 0
 
         lowered = user_text.lower()
-        if lowered in {"/exit", "/quit"}:
+        if lowered == "/exit":
             console.print("[dim]再见。[/dim]")
             return 0
         if lowered == "/help":
@@ -376,12 +376,12 @@ def main() -> int:
                         "**联网检索显示**\n\n"
                         "- 默认只显示“正在搜索并阅读来源…”和检索完成摘要\n"
                         "- `/trace` 查看最近一次检索步骤\n"
-                        "- `/history` 查看最近 10 组问答\n\n"
+                        "- `/history` 查看最近 15 组问答\n\n"
                         "**命令**\n\n"
                         "- `/model` 查看模型，`/model 2` 切换\n"
                         "- `/login` 录入并验证网易云 Cookie\n"
                         "- `/trace` 查看最近一次 Web 检索过程\n"
-                        "- `/history` 查看最近 10 组问答\n"
+                        "- `/history` 查看最近 15 组问答\n"
                         "- `/exit` 退出"
                     ),
                     border_style="bright_blue",

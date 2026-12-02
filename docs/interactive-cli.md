@@ -99,9 +99,11 @@ mode.
 - `/model <number-or-name>` switches the current model.
 - `/login` validates the configured Netease cookie without downloading audio.
 - `/trace` shows the most recent Web research trace.
-- `/history` shows the last 10 user questions and final-answer previews.
+- `/history` shows the last 15 question/answer pairs. Each answer preview uses
+  its first natural sentence and is truncated only when that sentence exceeds
+  60 characters.
 - `/help` shows usage examples.
-- `/exit` or `/quit` exits.
+- `/exit` exits.
 
 `/trace` and `/history` are local commands; they are not recorded as Agent Q&A.
 `/verbose` has been removed.

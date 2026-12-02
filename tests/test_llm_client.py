@@ -8,6 +8,7 @@ from unittest.mock import patch
 from tuneagent.agent.llm_client import (
     AllModelsFailedError,
     LLMClient,
+    LLMClientError,
     LLMNoModelsError,
     ModelConfig,
 )
@@ -15,6 +16,10 @@ from tuneagent.agent.llm_client import (
 
 class RateLimitFailure(Exception):
     status_code = 429
+
+
+class BadRequestFailure(Exception):
+    status_code = 400
 
 
 def completion_response(content: str) -> SimpleNamespace:
@@ -138,6 +143,36 @@ class LLMClientTests(unittest.TestCase):
         self.assertEqual(len(result.tool_calls), 1)
         self.assertEqual(result.tool_calls[0].name, "search_music")
         self.assertIn('"国风"', result.tool_calls[0].arguments_json)
+
+    def test_bad_request_preserves_detail_and_redacts_secrets(self) -> None:
+        models = [model("deepseek-flash", "ONLY_KEY", 10)]
+        secret = "sk-live-secret-value"
+        detail = (
+            "Error code: 400 - {'error': {'message': "
+            "'messages: tool_call_id is missing'}} "
+            f"Authorization: Bearer {secret}"
+        )
+
+        def factory(config: ModelConfig, api_key: str) -> FakeChatClient:
+            del config, api_key
+
+            def fail(**_: object) -> object:
+                raise BadRequestFailure(detail)
+
+            return FakeChatClient(fail)
+
+        with patch.dict(os.environ, {"ONLY_KEY": secret}, clear=True):
+            client = LLMClient(models, client_factory=factory)
+            with self.assertRaises(LLMClientError) as raised:
+                client.complete([], [])
+
+        message = str(raised.exception)
+        self.assertEqual(raised.exception.status_code, 400)
+        self.assertEqual(raised.exception.error_type, "BadRequestFailure")
+        self.assertIn("messages: tool_call_id is missing", message)
+        self.assertIn("HTTP 400", message)
+        self.assertNotIn(secret, message)
+        self.assertNotIn("Bearer sk-", message)
 
 
 if __name__ == "__main__":

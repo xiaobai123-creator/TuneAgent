@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+import re
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Callable
@@ -15,6 +16,7 @@ except ModuleNotFoundError:  # pragma: no cover - Python 3.10 compatibility
 PROJECT_ROOT = Path(__file__).resolve().parents[2]
 DEFAULT_CONFIG_PATH = PROJECT_ROOT / "config" / "llm_models.toml"
 DEFAULT_TIMEOUT_SECONDS = 30.0
+ERROR_DETAIL_LIMIT = 4000
 
 
 @dataclass(frozen=True, slots=True)
@@ -59,6 +61,17 @@ class ModelSwitch:
 
 class LLMClientError(RuntimeError):
     """Base error raised by the model client."""
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        status_code: int | None = None,
+        error_type: str = "LLMClientError",
+    ) -> None:
+        super().__init__(message)
+        self.status_code = status_code
+        self.error_type = error_type
 
 
 class LLMNoModelsError(LLMClientError):
@@ -158,6 +171,41 @@ def _is_failover_error(error: Exception) -> bool:
         "unsupported model",
     )
     return any(marker in error_name or marker in message for marker in markers)
+
+
+def _error_status_code(error: Exception) -> int | None:
+    value = getattr(error, "status_code", None)
+    if isinstance(value, int) and not isinstance(value, bool):
+        return value
+    response = getattr(error, "response", None)
+    nested = getattr(response, "status_code", None)
+    if isinstance(nested, int) and not isinstance(nested, bool):
+        return nested
+    return None
+
+
+def _safe_error_detail(error: Exception, api_key: str = "") -> str:
+    detail = str(error).strip() or repr(error)
+    if api_key:
+        detail = detail.replace(api_key, "[REDACTED]")
+    detail = re.sub(
+        r"(?i)(authorization\s*:\s*)(?:bearer\s+)?[^\s,;]+",
+        r"\1[REDACTED]",
+        detail,
+    )
+    detail = re.sub(
+        r"(?i)\bbearer\s+[A-Za-z0-9._~+/=-]+",
+        "Bearer [REDACTED]",
+        detail,
+    )
+    detail = re.sub(
+        r"\bsk-[A-Za-z0-9_-]{6,}\b",
+        "[REDACTED]",
+        detail,
+    )
+    if len(detail) > ERROR_DETAIL_LIMIT:
+        detail = detail[: ERROR_DETAIL_LIMIT - 1].rstrip() + "…"
+    return detail
 
 
 class LLMClient:
@@ -279,11 +327,24 @@ class LLMClient:
                 )
                 completion = self._parse_completion(response, model)
             except Exception as error:
+                status_code = _error_status_code(error)
+                error_type = type(error).__name__
+                detail = _safe_error_detail(error, api_key)
+                status_text = (
+                    f"（HTTP {status_code} / {error_type}）"
+                    if status_code is not None
+                    else f"（{error_type}）"
+                )
+                reason = (
+                    f"{model.name} 请求失败{status_text}：{detail}"
+                )
                 if not _is_failover_error(error):
                     raise LLMClientError(
-                        f"{model.name} 请求失败：{type(error).__name__}"
+                        reason,
+                        status_code=status_code,
+                        error_type=error_type,
                     ) from error
-                last_reason = f"{model.name}: {type(error).__name__}"
+                last_reason = reason
                 failures.append(last_reason)
                 continue
 

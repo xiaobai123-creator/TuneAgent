@@ -30,9 +30,12 @@ _BLOCKED_LABELS = {
     "no_new_evidence": "连续无新增有效信息",
 }
 _MARKDOWN_LINK = re.compile(r"\[([^\]]+)\]\((?:https?://)?[^)]+\)")
+_MARKDOWN_CODE_FENCE = re.compile(r"```[^\n]*|```")
 _MARKDOWN_HEADING = re.compile(r"(?<!\w)#{1,6}\s+")
+_MARKDOWN_LIST = re.compile(r"(?m)^\s*(?:[-+*]|\d+[.)])\s+")
 _MARKDOWN_EMPHASIS = re.compile(r"[*_`~]+")
 _URL_PATTERN = re.compile(r"https?://\S+")
+_SENTENCE_END = re.compile(r"[。！？!?]")
 _WHITESPACE = re.compile(r"\s+")
 _CONTROL_CHARS = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]")
 _MARKDOWN_ESCAPE_CHARS = ("\\", "`", "*", "_", "[", "]", "(", ")", "#", "|", "~", "!")
@@ -276,28 +279,41 @@ def trace_markdown(trace: Iterable[Mapping[str, Any]] | None) -> str:
 
 
 def answer_preview(text: Any, limit: int = 60) -> str:
-    cleaned = _plain(text)
+    raw = _CONTROL_CHARS.sub("", str(text or ""))
+    raw = _MARKDOWN_LINK.sub(r"\1", raw)
+    raw = _MARKDOWN_CODE_FENCE.sub(" ", raw)
+    raw = _MARKDOWN_HEADING.sub("", raw)
+    raw = _MARKDOWN_LIST.sub("", raw)
+    raw = raw.replace("```", " ")
+    raw = _MARKDOWN_EMPHASIS.sub("", raw)
+    raw = _URL_PATTERN.sub("", raw)
+    raw = raw.replace("|", " ")
+    raw = re.sub(r"\s*-{3,}\s*", " ", raw)
+    cleaned = _WHITESPACE.sub(" ", raw).strip()
     if not cleaned:
         return "（无回答内容）"
-    cleaned = _MARKDOWN_LINK.sub(r"\1", cleaned)
-    cleaned = _URL_PATTERN.sub("", cleaned)
-    cleaned = _MARKDOWN_HEADING.sub("", cleaned)
-    cleaned = _MARKDOWN_EMPHASIS.sub("", cleaned)
-    cleaned = cleaned.replace("|", " ")
-    cleaned = re.sub(r"\s*-{3,}\s*", " ", cleaned)
-    cleaned = _WHITESPACE.sub(" ", cleaned).strip()
-    if not cleaned:
-        return "（无回答内容）"
-    if len(cleaned) <= limit:
-        return cleaned
-    return cleaned[: max(0, limit - 1)].rstrip() + "…"
+
+    sentence = ""
+    start = 0
+    for match in _SENTENCE_END.finditer(cleaned):
+        candidate = cleaned[start : match.end()].strip()
+        if candidate:
+            sentence = candidate
+            break
+        start = match.end()
+    if not sentence:
+        sentence = cleaned[start:].strip() or cleaned
+
+    if len(sentence) <= limit:
+        return sentence
+    return sentence[: max(0, limit - 1)].rstrip() + "…"
 
 
 @dataclass
 class SessionState:
     """In-memory CLI session history and last Web research trace."""
 
-    max_history: int = 10
+    max_history: int = 15
     history: list[tuple[str, str]] = field(default_factory=list)
     last_trace: tuple[Mapping[str, Any], ...] = ()
 
@@ -307,7 +323,10 @@ class SessionState:
         final_text: str,
         research_trace: Iterable[Mapping[str, Any]] | None = None,
     ) -> None:
-        self.history.append((user_text.strip(), final_text))
+        question = user_text.strip()
+        if not question:
+            return
+        self.history.append((question, final_text))
         if len(self.history) > self.max_history:
             self.history = self.history[-self.max_history :]
         steps = _steps(research_trace)
@@ -333,5 +352,5 @@ class SessionState:
             lines.append(
                 f"[{index}] 用户：{_short(question, 80) or '（空输入）'}"
             )
-            lines.append(f"    Agent：{answer_preview(answer)}")
+            lines.append(f"    答：{answer_preview(answer)}")
         return lines

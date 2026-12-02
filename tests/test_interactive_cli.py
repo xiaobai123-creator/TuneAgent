@@ -111,8 +111,12 @@ class InteractiveCLITests(unittest.TestCase):
         )
         self.assertIn("/trace", interactive_cli.COMMANDS)
         self.assertIn("/history", interactive_cli.COMMANDS)
+        self.assertNotIn("/quit", interactive_cli.COMMANDS)
+        self.assertIn("/exit", interactive_cli.COMMANDS)
         self.assertIn("查看最近一次 Web 检索过程", source)
-        self.assertIn("查看最近 10 组问答", source)
+        self.assertIn("查看最近 15 组问答", source)
+        self.assertIn('if lowered == "/exit":', source)
+        self.assertNotIn("/quit", source)
         self.assertIn("检索完成", "".join(
             (PROJECT_ROOT / "tuneagent" / "agent" / "session_view.py")
             .read_text(encoding="utf-8")
@@ -139,6 +143,24 @@ class InteractiveCLITests(unittest.TestCase):
         )
 
         self.assertEqual(output.getvalue(), "")
+
+    def test_offline_fallback_renders_original_bad_request_detail(self) -> None:
+        output = io.StringIO()
+        console = Console(file=output, force_terminal=False, width=240)
+        detail = "messages: tool_call_id is missing"
+
+        render_event(
+            console,
+            AgentEvent(
+                kind=EventKind.OFFLINE_FALLBACK,
+                message=(
+                    "在线模型不可用，已降级为离线规则模式："
+                    f"deepseek-flash 请求失败（HTTP 400）：{detail}"
+                ),
+            ),
+        )
+
+        self.assertIn(detail, output.getvalue())
 
 
 if __name__ == "__main__":

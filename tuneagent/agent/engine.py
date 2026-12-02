@@ -45,10 +45,111 @@ _OFFLINE_WEB_PATTERN = re.compile(
 _WEB_TOOL_NAMES = {"web_search", "web_fetch"}
 _MAX_TRACE_CANDIDATES = 10
 _FINAL_EXCERPT_CHARS = 400
+_MAX_HISTORY_MESSAGES = 40
+_RECOVERY_HISTORY_MESSAGES = 12
 _WEB_GATE_INSTRUCTION = (
     "该问题涉及实时或外部信息，必须先调用 web_search 检索后再回答。"
 )
 _GATE_DEFIED_NOTE = "注意：本回答未执行联网检索，可能不含最新信息"
+
+
+def _tool_call_ids(message: Mapping[str, Any]) -> tuple[str, ...]:
+    if message.get("role") != "assistant":
+        return ()
+    raw_calls = message.get("tool_calls")
+    if not isinstance(raw_calls, list):
+        return ()
+    ids: list[str] = []
+    for raw_call in raw_calls:
+        if not isinstance(raw_call, Mapping):
+            return ()
+        call_id = str(raw_call.get("id") or "").strip()
+        if not call_id:
+            return ()
+        ids.append(call_id)
+    return tuple(ids)
+
+
+def _legal_history_groups(
+    messages: list[dict[str, Any]],
+) -> list[list[dict[str, Any]]]:
+    """Group messages while dropping orphan or incomplete tool exchanges."""
+
+    groups: list[list[dict[str, Any]]] = []
+    index = 0
+    while index < len(messages):
+        message = messages[index]
+        role = str(message.get("role") or "")
+        if role == "tool":
+            # An orphan result has no safe parent to keep.
+            index += 1
+            continue
+
+        raw_calls = message.get("tool_calls")
+        call_ids = _tool_call_ids(message)
+        if role == "assistant" and raw_calls and not call_ids:
+            cursor = index + 1
+            while (
+                cursor < len(messages)
+                and str(messages[cursor].get("role") or "") == "tool"
+            ):
+                cursor += 1
+            index = cursor
+            continue
+        if role == "assistant" and call_ids:
+            expected = set(call_ids)
+            if len(expected) != len(call_ids):
+                index += 1
+                continue
+            tool_messages: list[dict[str, Any]] = []
+            cursor = index + 1
+            while (
+                cursor < len(messages)
+                and str(messages[cursor].get("role") or "") == "tool"
+            ):
+                tool_messages.append(messages[cursor])
+                cursor += 1
+            actual_ids = {
+                str(item.get("tool_call_id") or "").strip()
+                for item in tool_messages
+            }
+            if (
+                len(actual_ids) == len(tool_messages)
+                and actual_ids == expected
+            ):
+                groups.append([message, *tool_messages])
+            # Drop the entire incomplete tool exchange when invalid.
+            index = cursor
+            continue
+
+        groups.append([message])
+        index += 1
+    return groups
+
+
+def _safe_history_window(
+    messages: list[dict[str, Any]],
+    *,
+    max_messages: int,
+) -> list[dict[str, Any]]:
+    if not messages:
+        return []
+    system_message = messages[0]
+    if system_message.get("role") != "system":
+        return messages[-max_messages:]
+
+    groups = _legal_history_groups(messages[1:])
+    selected: list[list[dict[str, Any]]] = []
+    size = 1
+    for group in reversed(groups):
+        projected = size + len(group)
+        if selected and projected > max_messages:
+            break
+        selected.insert(0, group)
+        size = projected
+        if size >= max_messages:
+            break
+    return [system_message, *[item for group in selected for item in group]]
 
 
 def _web_search_status_message(content: Mapping[str, Any]) -> str:
@@ -271,19 +372,9 @@ class AgentEngine:
                 )
 
             try:
-                assert self.llm_client is not None
-                completion = self.llm_client.complete(
-                    self.messages,
+                completion = self._complete_with_recovery(
                     TOOL_DEFINITIONS,
-                    on_switch=lambda switch: emit(
-                        EventKind.MODEL_SWITCH,
-                        f"模型已自动切换：{switch.source} -> {switch.target}",
-                        {
-                            "source": switch.source,
-                            "target": switch.target,
-                            "reason": switch.reason,
-                        },
-                    ),
+                    emit,
                 )
             except (AllModelsFailedError, LLMNoModelsError, LLMClientError) as error:
                 if research.steps or research.search_calls or research.fetch_calls:
@@ -461,6 +552,59 @@ class AgentEngine:
             gate_defied=gate_defied,
             grounding_violations=grounding_violations,
         )
+
+    def _complete_with_recovery(
+        self,
+        tools: list[dict[str, Any]],
+        emit: Callable[..., None],
+    ) -> Any:
+        assert self.llm_client is not None
+
+        def on_switch(switch: Any) -> None:
+            emit(
+                EventKind.MODEL_SWITCH,
+                f"模型已自动切换：{switch.source} -> {switch.target}",
+                {
+                    "source": switch.source,
+                    "target": switch.target,
+                    "reason": switch.reason,
+                },
+            )
+
+        try:
+            return self.llm_client.complete(
+                self.messages,
+                tools,
+                on_switch=on_switch,
+            )
+        except LLMClientError as error:
+            if not self._is_bad_request_error(error):
+                raise
+            self.messages = _safe_history_window(
+                self.messages,
+                max_messages=_RECOVERY_HISTORY_MESSAGES,
+            )
+            emit(
+                EventKind.STATUS,
+                "检测到 HTTP 400，已重建安全会话历史并重试一次。",
+                {
+                    "bad_request_recovery": True,
+                    "error": str(error),
+                },
+            )
+            return self.llm_client.complete(
+                self.messages,
+                tools,
+                on_switch=on_switch,
+            )
+
+    @staticmethod
+    def _is_bad_request_error(error: LLMClientError) -> bool:
+        status_code = getattr(error, "status_code", None)
+        if status_code == 400:
+            return True
+        error_type = str(getattr(error, "error_type", "")).casefold()
+        return error_type == "badrequesterror"
 
     def _execute_tool_call(
         self,
@@ -886,19 +1030,7 @@ class AgentEngine:
             instruction = self._finalization_instruction(reason, message)
             self.messages.append({"role": "user", "content": instruction})
             try:
-                completion = self.llm_client.complete(
-                    self.messages,
-                    [],
-                    on_switch=lambda switch: emit(
-                        EventKind.MODEL_SWITCH,
-                        f"模型已自动切换：{switch.source} -> {switch.target}",
-                        {
-                            "source": switch.source,
-                            "target": switch.target,
-                            "reason": switch.reason,
-                        },
-                    ),
-                )
+                completion = self._complete_with_recovery([], emit)
                 model_text = completion.content.strip()
                 if completion.tool_calls or not model_text:
                     final_text = fallback
@@ -972,19 +1104,7 @@ class AgentEngine:
         try:
             if self.llm_client is None:
                 raise LLMNoModelsError("没有可用模型执行证据修正")
-            completion = self.llm_client.complete(
-                self.messages,
-                [],
-                on_switch=lambda switch: emit(
-                    EventKind.MODEL_SWITCH,
-                    f"模型已自动切换：{switch.source} -> {switch.target}",
-                    {
-                        "source": switch.source,
-                        "target": switch.target,
-                        "reason": switch.reason,
-                    },
-                ),
-            )
+            completion = self._complete_with_recovery([], emit)
             corrected = completion.content.strip()
             if completion.tool_calls or not corrected:
                 corrected = ""
@@ -1408,7 +1528,9 @@ class AgentEngine:
         return text
 
     def _trim_history(self) -> None:
-        if len(self.messages) <= 40:
+        if len(self.messages) <= _MAX_HISTORY_MESSAGES:
             return
-        system_message = self.messages[0]
-        self.messages = [system_message, *self.messages[-39:]]
+        self.messages = _safe_history_window(
+            self.messages,
+            max_messages=_MAX_HISTORY_MESSAGES,
+        )

@@ -174,43 +174,33 @@ class TraceViewTests(unittest.TestCase):
         self.assertNotIn("SECRET-BODY", rendered)
         self.assertNotIn("SECRET-REASON", rendered)
 
-    def test_answer_preview_strips_markdown_links_and_urls(self) -> None:
+    def test_answer_preview_uses_first_sentence_and_strips_markdown(self) -> None:
         preview = answer_preview(
             "## 结论\n\n**报道**提到[来源](https://example.com/a) "
-            "以及 https://example.com/b 的细节。",
-            limit=40,
+            "以及 https://example.com/b 的细节。第二句不应出现。",
         )
 
         self.assertNotIn("#", preview)
         self.assertNotIn("**", preview)
         self.assertNotIn("https://", preview)
         self.assertNotIn("](", preview)
-        self.assertIn("报道", preview)
+        self.assertIn("报道提到来源", preview)
+        self.assertTrue(preview.endswith("。"))
+        self.assertNotIn("第二句", preview)
 
-    def test_answer_preview_strips_inline_headings_after_collapse(self) -> None:
-        preview = answer_preview(
-            "已核实到入口。 ## 滑动变祖器 网页版链接 主入口如下。",
-            limit=60,
-        )
+    def test_answer_preview_handles_punctuation_and_long_first_sentence(self) -> None:
+        long_first = "这" * 70 + "。" + "后续句子。"
+        preview = answer_preview(long_first)
+        short = answer_preview("- 第一句很短。 - 第二句不应出现。")
 
-        self.assertNotIn("##", preview)
-        self.assertIn("滑动变祖器", preview)
-
-    def test_answer_preview_strips_table_markup(self) -> None:
-        preview = answer_preview(
-            "结果如下： | | 歌曲 | 歌手 |\n| --- | --- |\n| 1 | 落了白 | 蒋雪儿 |",
-            limit=80,
-        )
-
-        self.assertNotIn("|", preview)
-        self.assertNotIn("---", preview)
-        self.assertIn("落了白", preview)
-
-    def test_answer_preview_truncates(self) -> None:
-        preview = answer_preview("这是一段很长的回答" * 20, limit=20)
-
-        self.assertLessEqual(len(preview), 20)
+        self.assertEqual(len(preview), 60)
         self.assertTrue(preview.endswith("…"))
+        self.assertNotIn("后续句子", preview)
+        self.assertEqual(short, "第一句很短。")
+
+    def test_answer_preview_empty_text(self) -> None:
+        self.assertEqual(answer_preview(""), "（无回答内容）")
+        self.assertEqual(answer_preview("```\n```"), "（无回答内容）")
 
 
 class SessionStateTests(unittest.TestCase):
@@ -221,17 +211,24 @@ class SessionStateTests(unittest.TestCase):
         self.assertEqual(state.trace_markdown(), "暂无检索过程")
         self.assertEqual(state.history_lines(), ["暂无历史对话"])
 
-    def test_history_is_limited_and_ordered_old_to_new(self) -> None:
-        state = SessionState(max_history=10)
-        for index in range(1, 13):
+    def test_history_is_limited_to_fifteen_and_ordered_old_to_new(self) -> None:
+        state = SessionState()
+        for index in range(1, 18):
             state.record_turn(f"问题 {index}", f"回答 {index}")
 
         lines = state.history_lines()
         rendered = "\n".join(lines)
-        self.assertIn("最近 10 组问答（从旧到新）", rendered)
+        self.assertEqual(state.max_history, 15)
+        self.assertIn("最近 15 组问答（从旧到新）", rendered)
         self.assertIn("[1] 用户：问题 3", rendered)
-        self.assertIn("[10] 用户：问题 12", rendered)
+        self.assertIn("[15] 用户：问题 17", rendered)
         self.assertNotIn("问题 2", rendered)
+
+    def test_empty_question_is_not_recorded(self) -> None:
+        state = SessionState()
+        state.record_turn("   ", "不应记录")
+
+        self.assertEqual(state.history_lines(), ["暂无历史对话"])
 
     def test_music_turn_does_not_overwrite_last_web_trace(self) -> None:
         state = SessionState()
@@ -253,6 +250,8 @@ class SessionStateTests(unittest.TestCase):
 
         rendered = "\n".join(state.history_lines())
         self.assertIn("离线规则模式", rendered)
+        self.assertIn("答：当前为离线规则模式", rendered)
+        self.assertNotIn("Agent：", rendered)
         self.assertEqual(state.last_trace, ())
 
     def test_history_does_not_include_tool_or_system_payloads(self) -> None:
