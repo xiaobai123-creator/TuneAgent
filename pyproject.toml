@@ -24,6 +24,7 @@ agent = [
   "tomli>=2; python_version<'3.11'",
 ]
 cookie = ["browser-cookie3>=0.20"]
+browser = ["playwright>=1.49,<2"]
 cli = [
   "netease-encode-api==1.2.3",
   "openai>=1",

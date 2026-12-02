@@ -174,10 +174,12 @@ Example inputs:
 帮我搜索今天的重要科技新闻，打开一条原文并给出链接。
 ```
 
-`web_fetch` supports public static `http/https` pages. It does not run a browser,
-execute JavaScript, access private/loopback/link-local hosts, or bypass
-authentication. The page text is truncated to a bounded size before it is sent
-back to the model.
+`web_fetch` supports public static `http/https` pages and extracts OpenGraph,
+JSON-LD, image and video candidates. Media queries can verify up to three media
+URLs with HEAD. Install `.[browser]` and Chromium to enable the optional
+Playwright fallback for detected SPA shells; without it, static results are
+returned. Private/loopback/link-local hosts remain blocked and authentication is
+not bypassed.
 
 ## Downloads
 

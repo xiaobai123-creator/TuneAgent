@@ -100,6 +100,7 @@ class WebResearchState:
     search_queries: list[str] = field(default_factory=list)
     attempted_urls: list[str] = field(default_factory=list)
     valid_content_count: int = 0
+    valid_artifact_count: int = 0
     no_new_evidence_streak: int = 0
     steps: list[dict[str, Any]] = field(default_factory=list)
     stop_reason: str = ""
@@ -190,6 +191,7 @@ class WebResearchState:
         *,
         ok: bool,
         error: str = "",
+        artifact_valid: bool = False,
     ) -> tuple[bool, bool, str]:
         """Return (valid_content, new_evidence, outcome)."""
 
@@ -205,9 +207,17 @@ class WebResearchState:
             return False, False, outcome
         body = content.strip()
         if not body:
+            if artifact_valid:
+                self.valid_artifact_count += 1
+                return False, True, "media"
             return False, False, "empty"
         if len(body) < self.limits.min_valid_content_chars:
+            if artifact_valid:
+                self.valid_artifact_count += 1
+                return False, True, "media"
             return False, False, "insufficient_body"
+        if artifact_valid:
+            self.valid_artifact_count += 1
         self.valid_content_count += 1
         return True, True, "success"
 
@@ -249,6 +259,7 @@ class WebResearchState:
             "search_calls": self.search_calls,
             "fetch_calls": self.fetch_calls,
             "valid_content_count": self.valid_content_count,
+            "valid_artifact_count": self.valid_artifact_count,
             "unique_result_urls": len(self.known_url_sources),
             "no_new_evidence_streak": self.no_new_evidence_streak,
             "soft_budget_reached": soft_reached,
@@ -270,6 +281,7 @@ class WebResearchState:
                 "search_calls": self.search_calls,
                 "fetch_calls": self.fetch_calls,
                 "valid_content_count": self.valid_content_count,
+                "valid_artifact_count": self.valid_artifact_count,
                 "no_new_evidence_streak": self.no_new_evidence_streak,
                 "elapsed_ms": self.elapsed_ms(),
             }

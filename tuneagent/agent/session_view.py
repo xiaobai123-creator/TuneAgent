@@ -19,6 +19,7 @@ _OUTCOME_LABELS = {
     "insufficient_body": "正文不足",
     "error": "失败",
     "timeout": "超时",
+    "media": "已验证媒体",
 }
 _BLOCKED_LABELS = {
     "duplicate_query": "重复查询",
@@ -264,6 +265,17 @@ def trace_lines(trace: Iterable[Mapping[str, Any]] | None) -> list[str]:
                 detail += f" · 正文 {step.get('content_chars', 0)} 字"
                 if step.get("truncated"):
                     detail += "（已截断）"
+            renderer = str(step.get("renderer") or "")
+            if renderer == "playwright":
+                detail += " · 浏览器渲染"
+            elif renderer == "static":
+                detail += " · 静态抓取"
+            media_count = step.get("media_candidate_count")
+            if isinstance(media_count, int) and media_count > 0:
+                detail += f" · 媒体候选 {media_count} 个"
+            verified_count = step.get("verified_media_count")
+            if isinstance(verified_count, int) and verified_count > 0:
+                detail += f" · 已验证媒体 {verified_count} 个"
             lines.append(detail)
             if url:
                 lines.append(f"    链接：{url}")
@@ -343,6 +355,17 @@ def trace_markdown(trace: Iterable[Mapping[str, Any]] | None) -> str:
                 detail += f" · 正文 {step.get('content_chars', 0)} 字"
                 if step.get("truncated"):
                     detail += "（已截断）"
+            renderer = str(step.get("renderer") or "")
+            if renderer == "playwright":
+                detail += " · 浏览器渲染"
+            elif renderer == "static":
+                detail += " · 静态抓取"
+            media_count = step.get("media_candidate_count")
+            if isinstance(media_count, int) and media_count > 0:
+                detail += f" · 媒体候选 {media_count} 个"
+            verified_count = step.get("verified_media_count")
+            if isinstance(verified_count, int) and verified_count > 0:
+                detail += f" · 已验证媒体 {verified_count} 个"
             if not url:
                 detail += " · （链接不可用）"
             lines.append(detail)

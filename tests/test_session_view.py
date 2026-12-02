@@ -184,6 +184,30 @@ class TraceViewTests(unittest.TestCase):
                     f"[2] 读取《页面》 · {label}",
                 )
 
+    def test_full_trace_shows_renderer_and_media_counts(self) -> None:
+        trace = [
+            {
+                "type": "web_fetch",
+                "step": 1,
+                "title": "媒体页面",
+                "final_url": "https://example.com/media",
+                "outcome": "success",
+                "content_chars": 500,
+                "renderer": "playwright",
+                "media_candidate_count": 4,
+                "verified_media_count": 2,
+            }
+        ]
+
+        rendered = "\n".join(trace_lines(trace))
+        compact = compact_step_line(trace[0])
+
+        self.assertIn("浏览器渲染", rendered)
+        self.assertIn("媒体候选 4 个", rendered)
+        self.assertIn("已验证媒体 2 个", rendered)
+        self.assertNotIn("媒体候选", compact)
+        self.assertNotIn("媒体候选 4 个", compact)
+
     def test_trace_lines_show_queries_providers_pages_and_stop(self) -> None:
         rendered = "\n".join(trace_lines(_trace()))
 

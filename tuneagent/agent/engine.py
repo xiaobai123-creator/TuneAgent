@@ -250,6 +250,11 @@ SYSTEM_PROMPT = """你是 TuneAgent，一个中文音乐搜索、下载与公开
     最终可以使用“常见说法是……”“可能指……”“目前能核实的信息是……”
     “尚未找到可核验的一手出处……”等措辞，但这些措辞不能替代来源，也不能
     把不确定内容写成确定事实。
+12. web_fetch 返回 assets 时，必须区分 verified=true 的已验证媒体和
+    verified=false 的页面候选。可以引用两类真实返回的 URL，但不能把
+    未验证候选写成“已确认可访问”或“已下载”。直接媒体 URL 请求返回
+    artifact.verified=true 时可作为已验证交付物；没有验证成功的媒体时，
+    如实说明只能提供候选页面。
 """
 
 
@@ -455,6 +460,9 @@ class AgentEngine:
                         emit,
                         confirm_download,
                         continue_reason,
+                        media_intent=(
+                            "artifact" in web_intent.categories
+                        ),
                     )
                     tool_outcomes.append((call.name, content))
                     self.messages.append(
@@ -613,6 +621,8 @@ class AgentEngine:
         emit: Callable[..., None],
         confirm_download: ConfirmationHandler | None,
         continue_reason: str,
+        *,
+        media_intent: bool = False,
     ) -> dict[str, Any]:
         try:
             arguments = json.loads(call.arguments_json)
@@ -668,6 +678,7 @@ class AgentEngine:
                         "total": total,
                     },
                 ),
+                media_intent=media_intent,
             )
             content = dict(tool_result.content)
         except (
@@ -927,10 +938,39 @@ class AgentEngine:
         ok = content.get("ok") is True
         body = str(content.get("content") or "")
         error = str(content.get("error") or "")
+        raw_assets = content.get("assets")
+        assets = (
+            [
+                item
+                for item in raw_assets
+                if isinstance(item, Mapping)
+                and str(item.get("url") or "").strip()
+            ]
+            if isinstance(raw_assets, list)
+            else []
+        )
+        asset_urls: list[str] = []
+        verified_asset_urls: list[str] = []
+        for asset in assets:
+            url = str(asset.get("url") or "").strip()
+            if url and url not in asset_urls:
+                asset_urls.append(url)
+            if (
+                asset.get("verified") is True
+                and url
+                and url not in verified_asset_urls
+            ):
+                verified_asset_urls.append(url)
+        artifact = content.get("artifact")
+        artifact_valid = (
+            isinstance(artifact, Mapping)
+            and artifact.get("verified") is True
+        )
         valid_content, new_evidence, outcome = research.observe_fetch_result(
             body,
             ok=ok,
             error=error,
+            artifact_valid=artifact_valid or bool(verified_asset_urls),
         )
         streak = research.update_no_new_evidence(new_evidence)
         if streak >= 2:
@@ -948,6 +988,11 @@ class AgentEngine:
                 "valid_content": valid_content,
                 "content_chars": len(body.strip()),
                 "truncated": bool(content.get("truncated")),
+                "renderer": str(content.get("renderer") or "static"),
+                "media_candidate_count": len(asset_urls),
+                "verified_media_count": len(verified_asset_urls),
+                "asset_urls": asset_urls,
+                "verified_asset_urls": verified_asset_urls,
                 "new_evidence": new_evidence,
                 "no_new_evidence_streak": streak,
                 "elapsed_ms": elapsed_ms,
@@ -959,7 +1004,9 @@ class AgentEngine:
                 },
             }
         )
-        if not ok:
+        if outcome == "media":
+            message = "已验证网页媒体资源"
+        elif not ok:
             label = "超时" if outcome == "timeout" else "失败"
             message = f"读取网页{label}：{requested_url}"
         elif outcome == "empty":

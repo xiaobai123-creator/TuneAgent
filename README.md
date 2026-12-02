@@ -14,13 +14,13 @@ TuneAgent 是一个面向“数据爬虫与清洗”课程的本地 Agent。它�
 - **强制检索意图门**：实时信息、新闻、梗、出处、图片/GIF、链接和显式 URL 请求必须先检索；模型跳过检索时只拦截一次，仍拒绝检索则明确标注“可能不含最新信息”。
 - **证据 grounding**：最终回答会检查引用 URL 是否来自当前轮或同一会话之前的工具结果，并检查无正文却声称“已阅读正文”等表述；违规时执行一次无工具修正。
 - **BadRequest 自愈**：工具调用历史按完整消息组裁剪；HTTP 400 时保留安全历史并重试一次，仍失败才进入离线回退。
-- **网页正文读取**：Agent 可把搜索得到的 URL 交给 `web_fetch`，读取公开静态网页正文；支持标题提取、脚本剔除、正文截断，并阻止访问本机、私网和云元数据地址。
+- **网页正文与媒体读取**：Agent 可读取公开网页正文，并提取 OpenGraph、JSON-LD、图片和视频候选；媒体题会验证部分图片直链，可选 Playwright 处理动态页面。系统继续阻止本机、私网和云元数据地址。
 - **账号权限检测**：复用标准音质歌曲地址接口逐首检查当前账号权限，只返回状态，不下载音频、不暴露临时 URL。
 - **受控下载**：使用自己的网易云 Cookie，只下载标准音质 MP3；多首歌逐首确认、逐首汇报，不绕过 VIP 或版权限制。
 - **24 小时采集**：定时抓取网易云新歌榜，保存原始 JSON、歌曲档案、每轮榜单快照和质量报告。
 - **跨批次对比**：统计新上榜、掉榜、排名上升/下降，并保留上一轮成功快照。
 - **可选 Web UI**：Gradio 界面包含音乐 Mock 搜索和真实联网问答；联网问答使用可折叠面板展示检索过程。
-- **离线测试**：213 个测试，不依赖真实网络和模型 API。
+- **离线测试**：226 个测试，不依赖真实网络和模型 API。
 
 ## 当前工具与真实运行边界
 
@@ -29,7 +29,7 @@ TuneAgent 是一个面向“数据爬虫与清洗”课程的本地 Agent。它�
 | `search_music` | 搜索网易云音乐并执行清洗 | `all` 展示全部，`free` 仅 fee=0，`playable` 检测排序后的前 10 个真实搜索候选；Mock 不执行账号权限检测 |
 | `check_song_access` | 检查最多 10 首歌的标准音质权限 | 只检查权限，不下载音频，不返回临时音频 URL 或 Cookie |
 | `web_search` | 融合 Tavily、DeepSeek Search 与 Bing RSS | 有 Key 的 Provider 并行请求；各源独立超时、错误类型和状态隔离 |
-| `web_fetch` | 读取搜索结果的网页正文 | 真实请求公开 HTTP(S) 静态页面；不执行 JavaScript，不启动浏览器，不访问私网 |
+| `web_fetch` | 读取正文、元数据和媒体候选 | 默认静态抓取；媒体题可 HEAD 验证图片；安装 `.[browser]` 后可选 Playwright；不访问私网 |
 | `download_song` | 下载用户有权访问的歌曲 | 真实下载，需要用户自己的 Cookie；多首请求逐项调用并逐首确认 |
 
 交互式 Agent 的典型链路是：用户请求 → 模型判断是否需要实时资料 →
@@ -98,6 +98,13 @@ python scripts/interactive_cli.py
 
 ```bash
 python -m pip install -e ".[all]"
+```
+
+如需动态 Python 页面渲染，可安装可选浏览器依赖：
+
+```bash
+python -m pip install -e ".[browser]"
+python -m playwright install chromium
 ```
 
 ### 配置模型
@@ -240,11 +247,12 @@ python -m pip install -e ".[all]"
 python -m pytest -q
 ```
 
-当前全量离线测试 **213 个通过**，覆盖 Agent 回退、意图门、答案 grounding、安全历史裁剪、HTTP 400 重建重试、自适应检索预算（超过旧 2 次限制继续、连续无新增停止、硬上限有限回答、并行调用去重）、Tavily/DeepSeek/Bing 融合与 Provider 状态、模糊查询规划、成功空结果与失败区分、搜索→抓取→回答、紧凑步骤与 `/trace <n>`、`/history` 展示、Gradio 折叠过程、收费标签与权限筛选、多首下载、网页解析与 SSRF 边界、网易云适配、清洗管线、Cookie、下载、UI 服务、24 小时采集与调度。测试使用本地 fixtures、Fake HTTP 响应和临时 SQLite，不会访问真实网络。
+当前全量离线测试 **226 个通过**，覆盖 Agent 回退、意图门、答案 grounding、安全历史裁剪、HTTP 400 重建重试、自适应检索预算（超过旧 2 次限制继续、连续无新增停止、硬上限有限回答、并行调用去重）、Tavily/DeepSeek/Bing 融合与 Provider 状态、模糊查询规划、成功空结果与失败区分、搜索→抓取→回答、媒体提取与 HEAD 验证、可选 Playwright、紧凑步骤与 `/trace <n>`、`/history` 展示、Gradio 折叠过程、收费标签与权限筛选、多首下载、网页解析与 SSRF 边界、网易云适配、清洗管线、Cookie、下载、UI 服务、24 小时采集与调度。测试使用本地 fixtures、Fake HTTP 响应和临时 SQLite，不会访问真实网络。
 
 评测问题清单在 `tests/fixtures/web_eval_cases.json`，用于在线验收时逐条记录实际
 Provider 状态、调用次数、停止原因和引用；该清单不会被全量离线测试联网执行。
 基线结果见 [`docs/eval-baseline.md`](docs/eval-baseline.md)。
+媒体专项结果见 [`docs/eval-media.md`](docs/eval-media.md)。
 
 可重复的网页工具验收命令：
 

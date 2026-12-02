@@ -65,7 +65,7 @@ TuneAgent 要解决两件事：
 | `tuneagent/platforms/mock.py` | 本地 fixture 适配器，供离线演示和测试 |
 | `tuneagent/platforms/real_download.py` | 账号标准音质权限检测、受控下载、原子写入、SHA-256 清单 |
 | `tuneagent/platforms/web_search.py` | 并发融合 Tavily、DeepSeek Search 与 Bing；规范化 URL、去重并标注来源和 Provider 状态 |
-| `tuneagent/platforms/web_fetch.py` | 抓取公开静态网页，校验 URL/DNS/重定向，提取标题和可见正文 |
+| `tuneagent/platforms/web_fetch.py` | 抓取公开网页，校验 URL/DNS/重定向，提取正文、元数据和媒体候选；支持可选 Playwright |
 | `tuneagent/cleaning/models.py` | 平台无关的 `Song` 模型 |
 | `tuneagent/cleaning/pipeline.py` | 去重、免费/VIP/付费统计、all/free/playable 筛选和清洗报告 |
 | `tuneagent/collector/chart.py` | 网易云榜单抓取与解析 |
@@ -164,9 +164,12 @@ TuneAgent 要解决两件事：
 - 只接受 `http/https`，不接受 URL 内嵌用户名或密码；
 - 请求前及每次重定向前解析 DNS，拒绝回环、私网、链路本地、组播、保留地址和云元数据地址；
 - 限制重定向次数、请求超时、响应字节数和最终正文长度；
-- 只接受文本、HTML、JSON 和 XML 类内容，不把 PDF 或未知二进制当作正文；
+- 接受文本、HTML、JSON、XML 和常见图片/视频媒体；不把 PDF 或未知二进制当作正文；
 - 用标准库 `HTMLParser` 去除 `script/style/noscript`，不执行网页中的命令；
-- 不做 JavaScript 渲染、登录、Cookie 注入或私有资源访问。
+- 提取 OpenGraph、JSON-LD、懒加载图片和视频候选；
+- 媒体查询可对最多 3 个候选执行 HEAD，非媒体查询不做额外验证；
+- 默认静态抓取；安装可选 Playwright 后可渲染检测到的 SPA 空壳；
+- 不做登录、Cookie 注入或私有资源访问。
 
 ### 检索过程事件
 
@@ -257,7 +260,7 @@ TS 骨架中的 `apps/cli` 保留了一个可选桥接壳，可以转调 Python 
 python -m pytest -q
 ```
 
-当前 213 个测试通过，全部使用本地 fixtures、Fake HTTP 响应、Mock 适配器、Fake 数据源和临时 SQLite。
+当前 226 个测试通过，全部使用本地 fixtures、Fake HTTP 响应、Mock 适配器、Fake 数据源和临时 SQLite。
 
 ## 10. 设计取舍与限制
 

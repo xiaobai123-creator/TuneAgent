@@ -216,6 +216,138 @@ class RuntimeGuardTests(unittest.TestCase):
         self.assertEqual(second.grounding_violations, ())
         self.assertEqual(llm.calls, 3)
 
+    def test_media_assets_are_traced_and_grounding_uses_all_candidates(
+        self,
+    ) -> None:
+        verified_url = "https://cdn.example/verified.gif"
+        candidate_url = "https://cdn.example/candidate.gif"
+
+        def handler(call_number, messages, tools):
+            del messages, tools
+            if call_number == 1:
+                return _completion(
+                    "",
+                    _tool_call(
+                        "web_fetch",
+                        {"url": "https://example.com/gallery"},
+                    ),
+                )
+            return _completion(f"候选图片：{candidate_url}")
+
+        llm = SequenceLLM(handler)
+        engine = self._engine(llm)
+        fetched = {
+            "ok": True,
+            "url": "https://example.com/gallery",
+            "final_url": "https://example.com/gallery",
+            "title": "GIF gallery",
+            "content": "这是一个包含 GIF 候选的足够长页面正文。" * 8,
+            "truncated": False,
+            "content_type": "text/html",
+            "renderer": "static",
+            "metadata": {},
+            "assets": [
+                {
+                    "url": verified_url,
+                    "media_type": "image/gif",
+                    "verified": True,
+                },
+                {
+                    "url": candidate_url,
+                    "media_type": "image/gif",
+                    "verified": False,
+                },
+            ],
+            "verified_asset_urls": [verified_url],
+            "artifact": None,
+        }
+        with patch(
+            "tuneagent.agent.tool_executor.fetch_web_safe",
+            return_value=(fetched, ""),
+        ) as fetch_mock:
+            result = engine.run_turn("给我一个 GIF 图片链接")
+
+        fetch_mock.assert_called_once_with(
+            "https://example.com/gallery",
+            8000,
+            media_intent=True,
+        )
+        fetch_step = next(
+            step
+            for step in result.research_trace
+            if step.get("type") == "web_fetch"
+        )
+        self.assertEqual(fetch_step["renderer"], "static")
+        self.assertEqual(fetch_step["media_candidate_count"], 2)
+        self.assertEqual(fetch_step["verified_media_count"], 1)
+        self.assertEqual(
+            fetch_step["asset_urls"],
+            [verified_url, candidate_url],
+        )
+        self.assertEqual(fetch_step["verified_asset_urls"], [verified_url])
+        self.assertEqual(result.grounding_violations, ())
+        stop = next(
+            step
+            for step in result.research_trace
+            if step.get("type") == "stop"
+        )
+        self.assertEqual(stop["valid_content_count"], 1)
+        self.assertEqual(stop["valid_artifact_count"], 1)
+
+    def test_direct_media_counts_as_artifact_evidence_not_body(self) -> None:
+        media_url = "https://cdn.example/direct.gif"
+
+        def handler(call_number, messages, tools):
+            del messages, tools
+            if call_number == 1:
+                return _completion(
+                    "",
+                    _tool_call("web_fetch", {"url": media_url}),
+                )
+            return _completion(f"已验证 GIF：{media_url}")
+
+        llm = SequenceLLM(handler)
+        engine = self._engine(llm)
+        fetched = {
+            "ok": True,
+            "url": media_url,
+            "final_url": media_url,
+            "title": "",
+            "content": "",
+            "truncated": False,
+            "content_type": "image/gif",
+            "renderer": "static",
+            "metadata": {},
+            "assets": [
+                {
+                    "url": media_url,
+                    "media_type": "image/gif",
+                    "verified": True,
+                }
+            ],
+            "verified_asset_urls": [media_url],
+            "artifact": {
+                "type": "media",
+                "url": media_url,
+                "media_type": "image/gif",
+                "verified": True,
+            },
+        }
+        with patch(
+            "tuneagent.agent.tool_executor.fetch_web_safe",
+            return_value=(fetched, ""),
+        ):
+            result = engine.run_turn("直接打开这个 GIF")
+
+        stop = next(
+            step
+            for step in result.research_trace
+            if step.get("type") == "stop"
+        )
+        self.assertEqual(stop["valid_content_count"], 0)
+        self.assertEqual(stop["valid_artifact_count"], 1)
+        self.assertEqual(result.grounding_violations, ())
+
 
 class HistoryRecoveryTests(unittest.TestCase):
     @staticmethod
