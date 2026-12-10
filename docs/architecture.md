@@ -37,6 +37,18 @@ TuneAgent 要解决两件事：
         v
   CleaningPipeline（去重、收费分类、显式筛选、排序回退）
 
+跑分链路
+  scripts/harness_agent.py / tuneagent-harness
+        │
+        v
+  HarnessToolExecutor（文件工具 + 普通 TuneAgent 工具）
+        │
+        v
+  AgentEngine ──> 临时 baseurl/key 的 OpenAI 兼容模型
+        │
+        v
+  <hb_result> + 工作区产物 + .harness-bench/trace.jsonl
+
 采集链路
   scripts/run_watch.py
         │
@@ -60,6 +72,7 @@ TuneAgent 要解决两件事：
 | `tuneagent/agent/llm_client.py` | OpenAI 兼容客户端，默认锁定 `deepseek-flash`，工具调用解析 |
 | `tuneagent/agent/tool_executor.py` | 工具定义、参数校验、音乐搜索/网页搜索/正文抓取/下载执行 |
 | `tuneagent/agent/events.py` | 与展示层无关的事件对象（文本、工具开始/结束、错误等） |
+| `tuneagent/harness.py` | Harness Bench 单题 headless 适配、文件工具、JSONL trace 和结果协议 |
 | `tuneagent/agent/intent_parser.py` | 离线规则解析，例如“国风 按热度 前15” |
 | `tuneagent/platforms/netease.py` | 网易云公开搜索接口适配 |
 | `tuneagent/platforms/mock.py` | 本地 fixture 适配器，供离线演示和测试 |
@@ -252,6 +265,7 @@ TS 骨架中的 `apps/cli` 保留了一个可选桥接壳，可以转调 Python 
 - `tests/test_web_fetch.py`：标题/正文提取、脚本剔除、截断、HTTP/JSON 错误、协议和私网防护；
 - `tests/test_session_view.py`：trace 摘要、中文步骤、Markdown 转义/链接校验、回答预览、历史顺序与截断；
 - `tests/test_fuzzy_research.py`：模糊查询提示字段和“不写死具体梗答案”；
+- `tests/test_harness.py`：跑分参数、文件沙箱、trace、结果块和 Key 脱敏；
 - `tests/test_interactive_cli.py`：命令、帮助、Cookie 隐藏输入和本地命令清理。
 
 运行：
@@ -260,7 +274,7 @@ TS 骨架中的 `apps/cli` 保留了一个可选桥接壳，可以转调 Python 
 python -m pytest -q
 ```
 
-当前 221 个测试通过，全部使用本地 fixtures、Fake HTTP 响应、Mock 适配器、Fake 数据源和临时 SQLite。
+当前 227 个测试通过，全部使用本地 fixtures、Fake HTTP 响应、Mock 适配器、Fake 数据源和临时 SQLite。
 
 ## 10. 设计取舍与限制
 

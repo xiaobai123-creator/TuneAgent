@@ -272,6 +272,7 @@ class AgentEngine:
         *,
         max_tool_rounds: int | None = None,
         limits: AgentLimits | None = None,
+        tool_definitions: list[dict[str, Any]] | None = None,
     ) -> None:
         self.llm_client = llm_client
         self.tools = tools
@@ -282,6 +283,7 @@ class AgentEngine:
                 max_tool_rounds=max_tool_rounds,
             )
         self.max_tool_rounds = self.limits.max_tool_rounds
+        self.tool_definitions = list(tool_definitions or TOOL_DEFINITIONS)
         self.messages: list[dict[str, Any]] = [
             {"role": "system", "content": SYSTEM_PROMPT}
         ]
@@ -382,7 +384,7 @@ class AgentEngine:
 
             try:
                 completion = self._complete_with_recovery(
-                    TOOL_DEFINITIONS,
+                    self.tool_definitions,
                     emit,
                 )
             except (AllModelsFailedError, LLMNoModelsError, LLMClientError) as error:

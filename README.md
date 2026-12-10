@@ -19,7 +19,7 @@ TuneAgent 是一个面向“数据爬虫与清洗”课程的本地 Agent。它�
 - **受控下载**：使用自己的网易云 Cookie，只下载标准音质 MP3；多首歌逐首确认、逐首汇报，不绕过 VIP 或版权限制。
 - **24 小时采集**：定时抓取网易云新歌榜，保存原始 JSON、歌曲档案、每轮榜单快照和质量报告。
 - **跨批次对比**：统计新上榜、掉榜、排名上升/下降，并保留上一轮成功快照。
-- **离线测试**：221 个测试，不依赖真实网络和模型 API。
+- **离线测试**：227 个测试，不依赖真实网络和模型 API。
 
 ## 当前工具与真实运行边界
 
@@ -151,6 +151,7 @@ DeepSeek Search 使用官方独立接口
 | --- | --- | --- |
 | 全局 CLI 命令 | `tuneagent` | 运行 `install.sh` / `install.bat` 后，可在任意目录启动交互式 CLI |
 | 交互式 CLI | `python scripts/interactive_cli.py` | 主入口，支持模型对话、工具调用、下载确认 |
+| 跑分适配器 | `./scripts/harness_agent.py --baseurl ... --key ... prompt "..."` | 单题 headless 运行，输出平台要求的 `<hb_result>` 与 JSONL trace |
 | 单次命令模式 | `python scripts/run_cli.py '国风 按热度 前15'` | 适合调试和自动化；默认 Mock，加 `--real` 使用网易云公开搜索 |
 | 24 小时采集 | `python scripts/run_watch.py --status` | 查看采集状态；`--once` 只抓一轮 |
 
@@ -245,13 +246,14 @@ python -m pip install -e ".[all]"
 python -m pytest -q
 ```
 
-当前全量离线测试 **221 个通过**，覆盖 Agent 回退、意图门、答案 grounding、安全历史裁剪、HTTP 400 重建重试、自适应检索预算（超过旧 2 次限制继续、连续无新增停止、硬上限有限回答、并行调用去重）、RRF 融合、时效与权威重排、Tavily/DeepSeek/Bing Provider 状态、模糊查询规划、成功空结果与失败区分、搜索→抓取→回答、媒体提取与 HEAD 验证、可选 Playwright、紧凑步骤与 `/trace <n>`、`/history` 展示、收费标签与权限筛选、多首下载、网页解析与 SSRF 边界、网易云适配、清洗管线、Cookie、下载、24 小时采集与调度。测试使用本地 fixtures、Fake HTTP 响应和临时 SQLite，不会访问真实网络。
+当前全量离线测试 **227 个通过**，覆盖 Agent 回退、意图门、答案 grounding、安全历史裁剪、HTTP 400 重建重试、自适应检索预算（超过旧 2 次限制继续、连续无新增停止、硬上限有限回答、并行调用去重）、RRF 融合、时效与权威重排、Tavily/DeepSeek/Bing Provider 状态、模糊查询规划、成功空结果与失败区分、搜索→抓取→回答、媒体提取与 HEAD 验证、可选 Playwright、Harness Bench headless 适配与 JSONL trace、紧凑步骤与 `/trace <n>`、`/history` 展示、收费标签与权限筛选、多首下载、网页解析与 SSRF 边界、网易云适配、清洗管线、Cookie、下载、24 小时采集与调度。测试使用本地 fixtures、Fake HTTP 响应和临时 SQLite，不会访问真实网络。
 
 评测问题清单在 `tests/fixtures/web_eval_cases.json`，用于在线验收时逐条记录实际
 Provider 状态、调用次数、停止原因和引用；该清单不会被全量离线测试联网执行。
 基线结果见 [`docs/eval-baseline.md`](docs/eval-baseline.md)。
 媒体专项结果见 [`docs/eval-media.md`](docs/eval-media.md)。
 RRF 独立与累计对比见 [`docs/eval-search-rrf.md`](docs/eval-search-rrf.md)。
+跑分平台接入说明见 [`docs/harness-bench.md`](docs/harness-bench.md)。
 
 可重复的网页工具验收命令：
 
