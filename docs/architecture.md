@@ -9,14 +9,14 @@ TuneAgent 要解决两件事：
 1. **交互式任务**：用户用自然语言提出音乐搜索、联网查询或下载请求，Agent 调用工具完成，并给出可解释的清洗结果。
 2. **无人值守任务**：每 30 分钟抓取一次网易云新歌榜，持久化原始数据和清洗结果，比较相邻批次的榜位变化。
 
-设计上尽量保持“展示层”和“核心逻辑”分离：`tuneagent/agent` 不依赖 Rich、prompt_toolkit 或 Gradio；CLI 和 Web UI 只是消费 `AgentEvent` 的不同外壳。
+设计上尽量保持“展示层”和“核心逻辑”分离：`tuneagent/agent` 不依赖 Rich
+或 prompt_toolkit；CLI 只是消费 `AgentEvent` 的一个展示外壳。
 
 ## 2. 总览
 
 ```text
 入口层
   run.sh / run.bat ──> scripts/interactive_cli.py
-  scripts/run_ui.py ─> tuneagent/ui/service.py
   scripts/run_cli.py
   scripts/run_watch.py ─> tuneagent/collector/scheduler.py
 
@@ -56,7 +56,7 @@ TuneAgent 要解决两件事：
 | `tuneagent/agent/web_intent.py` | 确定性识别实时、新闻、梗、出处、图片/GIF、链接和显式 URL 请求 |
 | `tuneagent/agent/grounding.py` | 从回答提取 URL，核对当前轮和会话历史中的工具 URL，并检查无正文证据声明 |
 | `tuneagent/agent/research.py` | 单次请求隔离的 `WebResearchState`、集中安全限额、软预算提示、去重和结构化检索轨迹 |
-| `tuneagent/agent/session_view.py` | 与 Rich/Gradio 无关的 trace 摘要、中文步骤、Markdown 渲染、回答预览和 CLI 会话历史 |
+| `tuneagent/agent/session_view.py` | 与 Rich 无关的 trace 摘要、中文步骤、Markdown 渲染、回答预览和 CLI 会话历史 |
 | `tuneagent/agent/llm_client.py` | OpenAI 兼容客户端，默认锁定 `deepseek-flash`，工具调用解析 |
 | `tuneagent/agent/tool_executor.py` | 工具定义、参数校验、音乐搜索/网页搜索/正文抓取/下载执行 |
 | `tuneagent/agent/events.py` | 与展示层无关的事件对象（文本、工具开始/结束、错误等） |
@@ -73,7 +73,6 @@ TuneAgent 要解决两件事：
 | `tuneagent/collector/store.py` | SQLite schema、运行记录、原始数据、歌曲、快照、状态 |
 | `tuneagent/collector/runner.py` | 单轮采集：抓取 → 保存原始 → 解析 → 清洗 → 对比 → 入库 |
 | `tuneagent/collector/scheduler.py` | 固定间隔运行、失败指数退避、优雅停止 |
-| `tuneagent/ui/service.py` | 独立的搜索服务；音乐 Mock 搜索 + 真实 Web Agent 查询（每次请求创建独立 AgentEngine） |
 | `scripts/*.py` | 各运行入口和开发工具 |
 | `tests/*` | 离线测试与 fixtures |
 
@@ -98,7 +97,8 @@ TuneAgent 要解决两件事：
 
 **离线模式**：没有配置模型 Key，或所有模型都失败时，`AgentEngine` 使用 `parse_intent` 解析请求，并用 Mock 适配器完成搜索。这样即使验收现场没有网络或 API Key，CLI 仍能演示完整的清洗流程。
 
-**Web UI**：`scripts/run_ui.py` 复用 `tuneagent/ui/service.py`。音乐页继续使用 Mock 平台展示搜索、去重和清洗漏斗；联网问答页通过真实 `AgentEngine` 调用 Tavily/DeepSeek/Bing 和 `web_fetch`，用默认折叠的 Accordion 展示 `research_trace`。UI 不提供 Cookie、下载权限或密钥输入，联网问答每次请求创建独立 AgentEngine。
+当前仓库只提供 CLI。未来如需其他展示层，可以直接订阅 `AgentEvent` 或消费
+`AgentTurnResult.research_trace`；核心 Agent 不依赖具体 UI 框架。
 
 ## 5. 网页搜索与正文抓取
 
@@ -182,9 +182,8 @@ TuneAgent 要解决两件事：
 CLI 默认实时显示一行一个紧凑检索步骤和完成摘要，`/trace` 展开最近一次 Web
 完整轨迹，`/trace <n>` 只展开指定步骤，
 `/history` 显示当前进程内最近 15 组问答。回答预览优先取第一个自然句，
-仅在首个自然句超过 60 字时截断。CLI 与 Gradio 共用
-`session_view.py` 的 trace 摘要和 Markdown 渲染，不各自复制检索策略；
-Gradio 的联网问答每次请求创建独立 AgentEngine，不共享会话消息。
+仅在首个自然句超过 60 字时截断。CLI 使用 `session_view.py` 的 trace 摘要和
+Markdown 渲染，不复制检索策略。
 
 ## 6. 24 小时采集的数据流
 
@@ -253,7 +252,6 @@ TS 骨架中的 `apps/cli` 保留了一个可选桥接壳，可以转调 Python 
 - `tests/test_web_fetch.py`：标题/正文提取、脚本剔除、截断、HTTP/JSON 错误、协议和私网防护；
 - `tests/test_session_view.py`：trace 摘要、中文步骤、Markdown 转义/链接校验、回答预览、历史顺序与截断；
 - `tests/test_fuzzy_research.py`：模糊查询提示字段和“不写死具体梗答案”；
-- `tests/test_ui_service.py`：音乐搜索、Web Agent 服务、Gradio Accordion 默认折叠；
 - `tests/test_interactive_cli.py`：命令、帮助、Cookie 隐藏输入和本地命令清理。
 
 运行：
@@ -262,7 +260,7 @@ TS 骨架中的 `apps/cli` 保留了一个可选桥接壳，可以转调 Python 
 python -m pytest -q
 ```
 
-当前 231 个测试通过，全部使用本地 fixtures、Fake HTTP 响应、Mock 适配器、Fake 数据源和临时 SQLite。
+当前 221 个测试通过，全部使用本地 fixtures、Fake HTTP 响应、Mock 适配器、Fake 数据源和临时 SQLite。
 
 ## 10. 设计取舍与限制
 
@@ -283,7 +281,7 @@ python -m pytest -q
 优先级从高到低：
 
 1. **确认 DSH 口径**：向老师确认是否强制 TypeScript/Cordis、插件名、最小工具和启动命令。
-2. **P1 功能**：增加关键词/其他榜单采集源、Gradio 历史页、Agent 查询采集历史的工具、CSV/JSON 导出。
+2. **P1 功能**：增加关键词/其他榜单采集源、Agent 查询采集历史的工具、CSV/JSON 导出。
 3. **架构收敛**：若 Cordis 是硬性要求，用约三周完成最小纵向切片；否则保留 Python 主实现并归档未使用的 TS 骨架。
 
 相关文档：[README](../README.md)、[采集器](collector.md)、[交互式 CLI](interactive-cli.md)、[真实下载](real-download.md)、[中期演示清单](midterm-demo.md)。

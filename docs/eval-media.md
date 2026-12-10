@@ -11,7 +11,8 @@ This stage adds:
 - optional Playwright rendering;
 - media-aware trace and grounding semantics.
 
-The Web UI was not removed and search ranking was not changed.
+The Web UI was removed in the subsequent cleanup stage; search ranking was not
+changed in this media stage.
 
 ## Implementation Summary
 

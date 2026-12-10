@@ -15,8 +15,8 @@ tuneagent/agent/engine.py
 scripts/interactive_cli.py
 ```
 
-The core Agent modules do not import Rich or prompt_toolkit. A future Web UI can
-consume the same events by replacing only the presentation layer.
+The core Agent modules do not import Rich or prompt_toolkit. A future
+presentation layer can consume the same events without changing the Agent core.
 
 `tuneagent/cli_entry.py` is the thin console entry point installed as the
 `tuneagent` command; it delegates to `scripts/interactive_cli.py`.
@@ -44,8 +44,8 @@ tuneagent
 ```
 
 The installer uses `uv` when available and otherwise bootstraps `pipx`. It
-installs the lightweight `.[cli]` extra, so Gradio, pandas and numpy are not
-downloaded. The install is editable: changes from `git pull` take effect
+installs the lightweight `.[cli]` extra. The install is editable: changes from
+`git pull` take effect
 without reinstalling, but dependency changes require running the installer
 again.
 
@@ -57,7 +57,7 @@ source .venv/bin/activate          # Windows: .venv\Scripts\activate
 python -m pip install -e '.[cli]'
 ```
 
-For the Gradio UI or the full test suite:
+For the full test suite:
 
 ```bash
 python -m pip install -e '.[all]'

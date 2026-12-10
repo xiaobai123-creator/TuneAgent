@@ -259,7 +259,7 @@ Tavily 返回的前列结果与歌曲主题相关，Bing 补入的“薛”字�
 - 如果后续 Provider 网络失败或 Key 失效，应记录为 `error`/`disabled`，不能用
   离线 Mock 搜索替代，也不能把失败写成成功。
 
-#### 2026-12-02 简洁检索、/trace、/history 与 Gradio 折叠过程验收
+#### 2026-12-02 简洁检索、/trace 与 /history 验收
 
 基线为 `7514dca`。当前搜索 Provider 固定为 Tavily、DeepSeek Search、Bing RSS；
 DuckDuckGo 已作为历史 Provider 删除。CLI 默认显示紧凑编号步骤：
@@ -347,20 +347,6 @@ DuckDuckGo 已作为历史 Provider 删除。CLI 默认显示紧凑编号步骤�
 回答预览会移除 Markdown 标题、强调、表格竖线、链接目标和其他符号干扰，
 只保留第一个自然句。普通音乐搜索和下载不会覆盖最近一次 Web `/trace`。
 
-**Gradio 真实验收**
-
-实际启动 `scripts/run_ui.py`（`127.0.0.1:7861`），并用 Gradio 客户端调用
-`/handle_web_query` 提交“APEC 期间，川普赞美的带帽子的美食是啥”。服务返回：
-
-- 最终回答 Markdown；
-- 摘要“检索完成：阅读 3 篇正文 · 用时 23.2 秒”；
-- 折叠面板内容：3 次搜索、4 次抓取尝试（其中香港 01 页面失败）、3 篇有效正文，
-  以及可点击的新浪、卫星通讯社等来源链接。
-
-`build_demo()` 组件检查确认 `gr.Accordion("查看检索过程", open=False)` 默认折叠。
-当前环境没有浏览器自动化工具，因此“展开折叠面板”只完成了组件/服务层验证，
-未做真实浏览器点击；不把服务层提交说成浏览器交互验收。
-
 ### 3:00–4:00 单次命令模式：音乐搜索 + 清洗
 
 这条命令默认使用本地 Mock 数据，不依赖网络和 API Key，适合稳定演示：
@@ -420,8 +406,8 @@ systemctl is-enabled tuneagent-watch
 
 说明：
 
-- 231 个测试全部离线，不依赖真实网络；
-- 覆盖 Agent 回退、自适应检索预算（超过旧 2 次限制继续、连续无新增停止、硬上限有限回答、并行调用去重）、Tavily/DeepSeek/Bing 融合与 Provider 状态、模糊查询规划、`/trace` 与 `/history` 展示、Gradio 折叠过程、搜索→抓取→回答、收费标签与账号权限、多首下载、网页正文解析与私网防护、网易云适配、清洗、UI、采集和调度；
+- 221 个测试全部离线，不依赖真实网络；
+- 覆盖 Agent 回退、自适应检索预算（超过旧 2 次限制继续、连续无新增停止、硬上限有限回答、并行调用去重）、Tavily/DeepSeek/Bing 融合与 Provider 状态、模糊查询规划、`/trace` 与 `/history` 展示、搜索→抓取→回答、收费标签与账号权限、多首下载、网页正文解析与私网防护、网易云适配、清洗、采集和调度；
 - 采集测试使用临时 SQLite 和 fake 数据源，不会污染演示数据。
 
 然后打开 [README](../README.md) 的“项目结构”和“与 DeepSeek Harness 骨架的关系”两节，说明实际 Python 分层和早期 TS 骨架的边界。
@@ -505,7 +491,6 @@ systemctl is-enabled tuneagent-watch
 | 网易云搜索失败 | `MusicToolExecutor` 自动回退 Mock；`run_cli.py` 默认就是 Mock |
 | Web 搜索或抓取失败 | 展示工具错误并说明未取得正文；随后演示离线测试，不伪造在线来源 |
 | 采集器最近一轮失败 | 展示 `--status` 中的历史成功轮次和错误原因，说明退避机制；不要现场删库 |
-| Gradio 打不开 | 跳过 UI；CLI + 采集状态 + 测试已经能证明核心功能 |
 | 老师要求看数据库 | 用 `--status` 或 [采集器文档](collector.md) 里的 SQL，不要现场改数据 |
 
 ## 演示时不要做的事

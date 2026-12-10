@@ -14,7 +14,6 @@ tuneagent = "tuneagent.cli_entry:main"
 
 [project.optional-dependencies]
 test = ["pytest>=8"]
-ui = ["gradio>=5"]
 real = ["netease-encode-api==1.2.3", "requests>=2.32,<3"]
 agent = [
   "openai>=1",
@@ -36,7 +35,6 @@ cli = [
 ]
 all = [
   "browser-cookie3>=0.20",
-  "gradio>=5",
   "netease-encode-api==1.2.3",
   "openai>=1",
   "prompt-toolkit>=3",

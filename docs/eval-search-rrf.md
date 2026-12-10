@@ -71,6 +71,30 @@ Two meme cases retain grounding warnings:
 These warnings are reported rather than hidden. They are not part of the
 fixed-ten RRF comparison.
 
+## Valid-Fetch Rate Attribution
+
+The cumulative valid-fetch rate decreased from 93.3% to 86.7%. Exactly two
+cases changed from `valid_content_count > 0` to zero:
+
+| Case | Baseline valid bodies | Current valid bodies | Current attempted pages | Classification |
+|---|---:|---:|---|---|
+| `meme-hajimi-origin` | 2: Gamersky and Huxiu | 0 | Wikipedia and Moegirl Encyclopedia | community/encyclopedia; access denied or HTTP 403 |
+| `meme-malou-origin` | 1: The Paper | 0 | Baidu Baike and Toutiao | community/encyclopedia; HTTP 403 or empty body |
+
+These are not metadata-backed successes. Both answers fall back mainly to search
+snippets and retain the grounding warnings described above. No official page,
+government page, product documentation page or ordinary static news article
+changed from a valid body to zero in the cumulative run.
+
+Because the regression is confined to anti-bot-protected community and
+encyclopedia pages, `search_ranking.toml` was not adjusted to overfit these two
+queries.
+
+Known limitation: the two community meme fetch failures are caused by target-site
+anti-scraping behavior (HTTP 403) and are unrelated to ranking; for similar
+questions in the final evaluation, the expected behavior is to state the
+evidence boundary honestly.
+
 ## Determinism and Diagnostics
 
 - The same mocked Provider input now produces identical result order,

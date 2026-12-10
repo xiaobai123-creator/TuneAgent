@@ -19,8 +19,7 @@ TuneAgent 是一个面向“数据爬虫与清洗”课程的本地 Agent。它�
 - **受控下载**：使用自己的网易云 Cookie，只下载标准音质 MP3；多首歌逐首确认、逐首汇报，不绕过 VIP 或版权限制。
 - **24 小时采集**：定时抓取网易云新歌榜，保存原始 JSON、歌曲档案、每轮榜单快照和质量报告。
 - **跨批次对比**：统计新上榜、掉榜、排名上升/下降，并保留上一轮成功快照。
-- **可选 Web UI**：Gradio 界面包含音乐 Mock 搜索和真实联网问答；联网问答使用可折叠面板展示检索过程。
-- **离线测试**：231 个测试，不依赖真实网络和模型 API。
+- **离线测试**：221 个测试，不依赖真实网络和模型 API。
 
 ## 当前工具与真实运行边界
 
@@ -74,7 +73,8 @@ tuneagent
 
 已预留同样的 Unix 安装脚本，可尝试 `./install.sh`；目前尚未专门测试，课程验收以 Linux / Windows 为准。
 
-安装脚本会优先使用 `uv`，没有就自动准备 `pipx`，只安装命令行需要的 `.[cli]` 依赖。相比原来的 `.[all]`，不会下载 Gradio、pandas、numpy 等大包，首次安装更快、占用更小。
+安装脚本会优先使用 `uv`，没有就自动准备 `pipx`，只安装命令行需要的
+`.[cli]` 依赖。相比原来的 `.[all]`，首次安装更快、占用更小。
 
 > 安装采用 editable 模式：以后 `git pull` 更新代码会直接生效，不需要重新安装；只有依赖发生变化时才需要再跑一次安装脚本。
 
@@ -94,7 +94,7 @@ python -m pip install -e ".[cli]"
 python scripts/interactive_cli.py
 ```
 
-如果需要 Gradio 页面、完整测试或浏览器 Cookie 支持，再安装完整依赖：
+如果需要完整测试或浏览器 Cookie 支持，再安装完整依赖：
 
 ```bash
 python -m pip install -e ".[all]"
@@ -153,7 +153,6 @@ DeepSeek Search 使用官方独立接口
 | 交互式 CLI | `python scripts/interactive_cli.py` | 主入口，支持模型对话、工具调用、下载确认 |
 | 单次命令模式 | `python scripts/run_cli.py '国风 按热度 前15'` | 适合调试和自动化；默认 Mock，加 `--real` 使用网易云公开搜索 |
 | 24 小时采集 | `python scripts/run_watch.py --status` | 查看采集状态；`--once` 只抓一轮 |
-| Gradio UI | `python scripts/run_ui.py` | 可选，音乐 Mock 搜索 + 真实联网问答（折叠检索过程），默认 `127.0.0.1:7860` |
 
 `run_cli.py` 还可以把清洗结果导出成 JSON，适合验收时展示清洗报告：
 
@@ -193,7 +192,6 @@ tuneagent/agent        Agent 循环、LLM 客户端、工具执行、事件、�
 tuneagent/platforms    网易云适配、Mock、真实下载、Cookie、多源网页搜索、网页正文抓取
 tuneagent/cleaning     单次搜索的清洗管线与歌曲模型
 tuneagent/collector    24 小时采集、跨批次清洗、SQLite、调度
-tuneagent/ui           Gradio 音乐搜索与真实联网问答服务
 scripts/               启动脚本和命令行工具
 tests/                 离线测试与 fixtures
 config/                模型列表、采集器配置
@@ -220,7 +218,7 @@ packages/bundle/minimal
 profiles/minimal
 ```
 
-这套骨架保留了“能力接口 / provider / consumer / agent loop”的分层思想，但大部分插件仍是 `not implemented`。后续接入网易云公开接口、清洗、下载、CLI、Gradio 和 24 小时采集时，主体实现落在了 Python `tuneagent/` 中。
+这套骨架保留了“能力接口 / provider / consumer / agent loop”的分层思想，但大部分插件仍是 `not implemented`。后续接入网易云公开接口、清洗、下载、联网检索、CLI 和 24 小时采集时，主体实现落在了 Python `tuneagent/` 中。
 
 两边的概念对应关系：
 
@@ -240,14 +238,14 @@ TS 骨架不参与 `run.sh` 和 `run_watch.py` 的主流程；`apps/cli` 中保�
 
 ## 测试
 
-测试需要完整依赖（含 Gradio、pytest 等）；如果当前环境只装过 `.[cli]`，先补装：
+测试需要完整依赖（含 pytest 等）；如果当前环境只装过 `.[cli]`，先补装：
 
 ```bash
 python -m pip install -e ".[all]"
 python -m pytest -q
 ```
 
-当前全量离线测试 **231 个通过**，覆盖 Agent 回退、意图门、答案 grounding、安全历史裁剪、HTTP 400 重建重试、自适应检索预算（超过旧 2 次限制继续、连续无新增停止、硬上限有限回答、并行调用去重）、RRF 融合、时效与权威重排、Tavily/DeepSeek/Bing Provider 状态、模糊查询规划、成功空结果与失败区分、搜索→抓取→回答、媒体提取与 HEAD 验证、可选 Playwright、紧凑步骤与 `/trace <n>`、`/history` 展示、Gradio 折叠过程、收费标签与权限筛选、多首下载、网页解析与 SSRF 边界、网易云适配、清洗管线、Cookie、下载、UI 服务、24 小时采集与调度。测试使用本地 fixtures、Fake HTTP 响应和临时 SQLite，不会访问真实网络。
+当前全量离线测试 **221 个通过**，覆盖 Agent 回退、意图门、答案 grounding、安全历史裁剪、HTTP 400 重建重试、自适应检索预算（超过旧 2 次限制继续、连续无新增停止、硬上限有限回答、并行调用去重）、RRF 融合、时效与权威重排、Tavily/DeepSeek/Bing Provider 状态、模糊查询规划、成功空结果与失败区分、搜索→抓取→回答、媒体提取与 HEAD 验证、可选 Playwright、紧凑步骤与 `/trace <n>`、`/history` 展示、收费标签与权限筛选、多首下载、网页解析与 SSRF 边界、网易云适配、清洗管线、Cookie、下载、24 小时采集与调度。测试使用本地 fixtures、Fake HTTP 响应和临时 SQLite，不会访问真实网络。
 
 评测问题清单在 `tests/fixtures/web_eval_cases.json`，用于在线验收时逐条记录实际
 Provider 状态、调用次数、停止原因和引用；该清单不会被全量离线测试联网执行。
