@@ -172,8 +172,8 @@ class TavilySearchTests(unittest.TestCase):
         self.assertEqual(
             [item["url"] for item in results],
             [
-                "https://tavily.example/best",
                 "https://example.com/shared?id=1",
+                "https://tavily.example/best",
                 "https://bing.example/only",
             ],
         )
@@ -181,9 +181,9 @@ class TavilySearchTests(unittest.TestCase):
             [item["source"] for item in results],
             ["tavily", "tavily", "bing"],
         )
-        self.assertNotIn("utm_source", results[1]["url"])
-        self.assertEqual(results[1]["sources"], ["tavily", "bing"])
-        self.assertEqual(results[1]["score"], 0.3)
+        self.assertNotIn("utm_source", results[0]["url"])
+        self.assertEqual(results[0]["sources"], ["tavily", "bing"])
+        self.assertEqual(results[0]["score"], 0.3)
         self.assertNotIn("score", results[2])
         authorization = mock.tavily_requests[0].get_header("Authorization")
         self.assertEqual(authorization, f"Bearer {TEST_TAVILY_KEY}")

@@ -271,7 +271,8 @@ class AdaptiveResearchTests(unittest.TestCase):
 
         self.assertEqual(search_mock.call_count, 1)
         self.assertEqual(llm.calls, 2)
-        self.assertEqual(result.final_text, "现有证据已足够，直接回答。")
+        self.assertIn("现有证据已足够，直接回答。", result.final_text)
+        self.assertIn("https://example.com/only", result.final_text)
         self.assertEqual(
             result.research_trace[-1]["stop_reason"],
             "model_finished",

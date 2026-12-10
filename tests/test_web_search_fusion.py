@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import datetime as dt
 import html
 import io
 import json
@@ -10,7 +11,12 @@ from email.message import Message
 from unittest.mock import patch
 from urllib.error import HTTPError, URLError
 
-from tuneagent.platforms.web_search import search_web_safe
+from tuneagent.platforms.web_search import (
+    _authority,
+    _freshness,
+    _limit_domains,
+    search_web_safe,
+)
 
 TEST_TAVILY_KEY = "test-only-tavily-key"
 TEST_DEEPSEEK_KEY = "test-only-deepseek-key"
@@ -177,16 +183,20 @@ class WebSearchFusionTests(unittest.TestCase):
         self.assertEqual(
             [item["url"] for item in results],
             [
-                "https://tavily.example/best",
                 "https://example.com/shared",
+                "https://tavily.example/best",
                 "https://deepseek.example/only",
                 "https://bing.example/only",
             ],
         )
-        self.assertEqual(results[1]["source"], "tavily")
+        self.assertEqual(results[0]["source"], "tavily")
         self.assertEqual(
-            results[1]["sources"],
+            results[0]["sources"],
             ["tavily", "deepseek", "bing"],
+        )
+        self.assertEqual(
+            results[0]["provider_ranks"],
+            {"tavily": 2, "deepseek": 1, "bing": 1},
         )
         self.assertEqual(
             results.provider_status["tavily"]["status"],
@@ -330,6 +340,155 @@ class WebSearchFusionTests(unittest.TestCase):
             results.provider_status["deepseek"]["status"],
             "disabled",
         )
+
+    def test_full_tavily_results_do_not_starve_deepseek(self) -> None:
+        tavily_items = [
+            {
+                "title": f"Tavily {index}",
+                "url": f"https://tavily-{index}.example/page",
+                "content": f"Tavily {index}",
+                "score": 1.0 - index / 10,
+            }
+            for index in range(1, 6)
+        ]
+        mock = ProviderMock(
+            tavily=[_tavily_payload(tavily_items)],
+            deepseek=[
+                _deepseek_payload(
+                    [
+                        {
+                            "title": "DeepSeek only",
+                            "url": "https://deepseek.example/only",
+                            "snippet": "DeepSeek only",
+                            "rerank_score": 2.0,
+                        }
+                    ]
+                )
+            ],
+        )
+
+        results, error = _run_search(mock, max_results=5)
+
+        self.assertEqual(error, "")
+        self.assertEqual(len(results), 5)
+        self.assertTrue(
+            any("deepseek" in item["sources"] for item in results)
+        )
+
+    def test_same_mock_input_is_deterministic(self) -> None:
+        mock = ProviderMock(
+            tavily=[
+                _tavily_payload(
+                    [
+                        {
+                            "title": "T1",
+                            "url": "https://a.example/1",
+                            "content": "T1",
+                            "score": 0.8,
+                        },
+                        {
+                            "title": "T2",
+                            "url": "https://b.example/2",
+                            "content": "T2",
+                            "score": 0.7,
+                        },
+                    ]
+                )
+            ],
+            deepseek=[
+                _deepseek_payload(
+                    [
+                        {
+                            "title": "D1",
+                            "url": "https://d.example/1",
+                            "snippet": "D1",
+                            "rerank_score": 2.0,
+                        }
+                    ]
+                )
+            ],
+            bing=_rss_feed(
+                [("B1", "https://c.example/1", "B1")]
+            ),
+        )
+
+        first, first_error = _run_search(mock, max_results=5)
+        second, second_error = _run_search(mock, max_results=5)
+
+        self.assertEqual(first_error, "")
+        self.assertEqual(second_error, "")
+        self.assertEqual(first, second)
+        self.assertEqual(
+            [item["provider_ranks"] for item in first],
+            [item["provider_ranks"] for item in second],
+        )
+
+    def test_freshness_and_authority_rules(self) -> None:
+        recent_date = (
+            dt.datetime.now(dt.timezone.utc).date()
+            - dt.timedelta(days=1)
+        ).isoformat()
+        recent_factor, recent_tier = _freshness(
+            recent_date,
+            query_needs_freshness=True,
+        )
+        neutral_factor, unknown_tier = _freshness(
+            "",
+            query_needs_freshness=True,
+        )
+        official_factor, official_tier = _authority(
+            "https://www.gov.cn/zhengce/example"
+        )
+        unknown_factor, unknown_authority = _authority(
+            "https://unknown.example/page"
+        )
+
+        self.assertEqual((recent_factor, recent_tier), (1.35, "recent"))
+        self.assertEqual((neutral_factor, unknown_tier), (1.0, "unknown"))
+        self.assertEqual((official_factor, official_tier), (1.30, "official"))
+        self.assertEqual(
+            (unknown_factor, unknown_authority),
+            (1.0, "neutral"),
+        )
+
+    def test_domain_limit_is_soft_and_site_query_is_exempt(self) -> None:
+        ranked = [
+            {
+                "url": f"https://github.com/org/repo-{index}",
+                "fusion_score": 1.0 - index / 100,
+            }
+            for index in range(5)
+        ]
+        mixed = [
+            *ranked[:3],
+            {
+                "url": "https://other.example/a",
+                "fusion_score": 0.8,
+            },
+            {
+                "url": "https://third.example/b",
+                "fusion_score": 0.7,
+            },
+            {
+                "url": "https://fourth.example/c",
+                "fusion_score": 0.6,
+            },
+            {
+                "url": "https://fifth.example/d",
+                "fusion_score": 0.5,
+            },
+        ]
+
+        limited = _limit_domains(mixed, 5, "查询")
+        single_domain = _limit_domains(ranked, 5, "查询")
+        site_query = _limit_domains(mixed, 5, "site:github.com repo")
+
+        self.assertEqual(
+            sum("github.com" in item["url"] for item in limited),
+            2,
+        )
+        self.assertEqual(len(single_domain), 5)
+        self.assertEqual(site_query, mixed[:5])
 
 
 if __name__ == "__main__":

@@ -1,0 +1,46 @@
+[ranking]
+rrf_k = 60
+max_results_per_domain = 2
+
+[freshness]
+recent_days = 7
+normal_days = 30
+old_days = 180
+stale_days = 365
+recent_factor = 1.35
+normal_factor = 1.20
+old_factor = 1.05
+stale_factor = 0.75
+
+[authority]
+official = [
+  "gov.cn",
+  "edu.cn",
+  "python.org",
+  "deepseek.com",
+]
+trusted = [
+  "xinhuanet.com",
+  "people.com.cn",
+  "thepaper.cn",
+  "sina.com.cn",
+  "sina.cn",
+  "cgtn.com",
+  "hk01.com",
+  "huxiu.com",
+  "gamersky.com",
+  "github.com",
+]
+community = [
+  "bilibili.com",
+  "zhihu.com",
+  "weibo.com",
+  "douyin.com",
+  "xiaohongshu.com",
+  "baike.baidu.com",
+  "moegirl.org.cn",
+]
+low_quality = [
+  "zhidao.baidu.com",
+  "wenda.so.com",
+]

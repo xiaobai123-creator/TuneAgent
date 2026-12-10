@@ -216,6 +216,29 @@ class RuntimeGuardTests(unittest.TestCase):
         self.assertEqual(second.grounding_violations, ())
         self.assertEqual(llm.calls, 3)
 
+    def test_answer_without_url_gets_tool_source_appendix(self) -> None:
+        def handler(call_number, messages, tools):
+            del messages, tools
+            if call_number == 1:
+                return _completion(
+                    "",
+                    _tool_call("web_search", {"query": "资料来源"}),
+                )
+            return _completion("已根据资料完成总结。")
+
+        llm = SequenceLLM(handler)
+        engine = self._engine(llm)
+        source_url = "https://example.com/source"
+        with patch(
+            "tuneagent.agent.tool_executor.search_web_safe",
+            return_value=(_search_results(source_url), ""),
+        ):
+            result = engine.run_turn("搜索资料")
+
+        self.assertIn("工具返回的来源：", result.final_text)
+        self.assertIn(source_url, result.final_text)
+        self.assertEqual(result.grounding_violations, ())
+
     def test_media_assets_are_traced_and_grounding_uses_all_candidates(
         self,
     ) -> None:

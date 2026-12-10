@@ -118,8 +118,10 @@ TuneAgent 要解决两件事：
 4. 结果 URL 统一协议与主机大小写、默认端口、末尾斜杠，移除常见跟踪参数，
    再按 URL 去重；Tavily 按其自身 score 排序，DeepSeek 按其自身
    `rerank_score` 排序，Bing 保持原有顺序。不同 Provider 的分数不互相比较。
-5. 每条结果保留真实 `source`，同一 URL 的其他来源记录在 `sources`；融合
-   优先级为 Tavily → DeepSeek → Bing。
+5. 使用 Reciprocal Rank Fusion 合并三源排名：每条结果记录
+   `provider_ranks` 和 `fusion_score`，同一 URL 的其他来源记录在 `sources`；
+   时效、权威来源和域名软上限再参与最终排序。未知域名保持中性，不为任何
+   Provider 保留固定优先槽位。
 6. 模型获得标题、URL、摘要、发布时间和来源，需要正文依据时选 URL 调用
    `web_fetch(url, max_chars)`。
 7. 抓取工具校验地址和 DNS 后发出 HTTP(S) 请求，提取页面标题和可见正文。
@@ -260,7 +262,7 @@ TS 骨架中的 `apps/cli` 保留了一个可选桥接壳，可以转调 Python 
 python -m pytest -q
 ```
 
-当前 226 个测试通过，全部使用本地 fixtures、Fake HTTP 响应、Mock 适配器、Fake 数据源和临时 SQLite。
+当前 231 个测试通过，全部使用本地 fixtures、Fake HTTP 响应、Mock 适配器、Fake 数据源和临时 SQLite。
 
 ## 10. 设计取舍与限制
 

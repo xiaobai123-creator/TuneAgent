@@ -836,6 +836,7 @@ def _fetch_web_once(
     metadata: dict[str, str] = {}
     assets: list[dict[str, Any]] = []
     renderer = "static"
+    renderer_error = ""
     if media_type in {"text/html", "application/xhtml+xml"}:
         parsed = _extract_html_page(text, final_url)
         needs_browser = is_spa_shell(text) or (
@@ -848,14 +849,18 @@ def _fetch_web_once(
                     playwright_factory=playwright_factory,
                 )
                 rendered = _parse_rendered_html(rendered_html, final_url)
-            except Exception:
-                pass
+            except Exception as error:
+                renderer_error = (
+                    f"{type(error).__name__}: {error}"
+                )[:500]
             else:
                 parsed = rendered
                 renderer = "playwright"
         title = parsed.title
         content = parsed.content
-        metadata = parsed.metadata
+        metadata = dict(parsed.metadata)
+        if renderer_error:
+            metadata["renderer_error"] = renderer_error
         assets = parsed.assets
         if media_intent:
             assets = _verify_media_assets(assets)

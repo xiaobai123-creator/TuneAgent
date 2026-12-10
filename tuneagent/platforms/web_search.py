@@ -3,9 +3,12 @@
 from __future__ import annotations
 
 import concurrent.futures
+import datetime as dt
+import functools
 import html
 import json
 import os
+import re
 import socket
 import time
 import urllib.error
@@ -13,7 +16,14 @@ import urllib.parse
 import urllib.request
 import xml.etree.ElementTree as ET
 from collections.abc import Callable
+from email.utils import parsedate_to_datetime
 from html.parser import HTMLParser
+from pathlib import Path
+
+try:
+    import tomllib
+except ModuleNotFoundError:  # pragma: no cover - Python 3.10 compatibility
+    import tomli as tomllib
 
 BING_RSS_ENDPOINT = "https://cn.bing.com/search"
 TAVILY_SEARCH_ENDPOINT = "https://api.tavily.com/search"
@@ -32,6 +42,13 @@ USER_AGENT = (
 )
 
 _TRACKING_QUERY_KEYS = {"fbclid", "gclid", "mc_cid", "mc_eid"}
+_PROJECT_ROOT = Path(__file__).resolve().parents[2]
+_RANKING_CONFIG_PATH = _PROJECT_ROOT / "config" / "search_ranking.toml"
+_FRESHNESS_QUERY = re.compile(
+    r"(?:最新|近期|最近|今天|今日|昨天|本周|本月|当前|"
+    r"发布|更新|刚刚|latest|recent|today|new)",
+    re.IGNORECASE,
+)
 _TRUE_ENV_VALUES = {"1", "true", "yes", "on", "enabled"}
 _FALSE_ENV_VALUES = {"0", "false", "no", "off", "disabled"}
 
@@ -68,6 +85,164 @@ def _is_timeout_error(error: BaseException) -> bool:
         return True
     text = str(error).casefold()
     return "timed out" in text or "timeout" in text
+
+
+@functools.lru_cache(maxsize=1)
+def _ranking_config() -> dict:
+    with _RANKING_CONFIG_PATH.open("rb") as config_file:
+        return tomllib.load(config_file)
+
+
+def _parse_published(value: str) -> dt.datetime | None:
+    text = str(value or "").strip()
+    if not text:
+        return None
+    normalized = text.replace("Z", "+00:00")
+    try:
+        parsed = dt.datetime.fromisoformat(normalized)
+    except ValueError:
+        try:
+            parsed = parsedate_to_datetime(text)
+        except (TypeError, ValueError, OverflowError):
+            parsed = None
+    if parsed is None:
+        match = re.search(
+            r"(\d{4})[年/-](\d{1,2})[月/-](\d{1,2})",
+            text,
+        )
+        if match:
+            try:
+                parsed = dt.datetime(
+                    int(match.group(1)),
+                    int(match.group(2)),
+                    int(match.group(3)),
+                    tzinfo=dt.timezone.utc,
+                )
+            except ValueError:
+                return None
+    if parsed is None:
+        return None
+    if parsed.tzinfo is None:
+        parsed = parsed.replace(tzinfo=dt.timezone.utc)
+    return parsed.astimezone(dt.timezone.utc)
+
+
+def _freshness(
+    published: str,
+    *,
+    query_needs_freshness: bool,
+) -> tuple[float, str]:
+    parsed = _parse_published(published)
+    if parsed is None:
+        return 1.0, "unknown"
+    age_days = max(
+        0.0,
+        (dt.datetime.now(dt.timezone.utc) - parsed).total_seconds() / 86400,
+    )
+    config = _ranking_config()["freshness"]
+    if age_days <= float(config["recent_days"]):
+        tier, factor = "recent", float(config["recent_factor"])
+    elif age_days <= float(config["normal_days"]):
+        tier, factor = "normal", float(config["normal_factor"])
+    elif age_days <= float(config["old_days"]):
+        tier, factor = "normal", float(config["old_factor"])
+    elif age_days > float(config["stale_days"]):
+        tier, factor = "stale", float(config["stale_factor"])
+    else:
+        tier, factor = "normal", 1.0
+    return (factor if query_needs_freshness else 1.0), tier
+
+
+def _host_matches(hostname: str, suffix: str) -> bool:
+    normalized = suffix.casefold().lstrip(".")
+    return hostname == normalized or hostname.endswith("." + normalized)
+
+
+def _authority(url: str) -> tuple[float, str]:
+    hostname = (urllib.parse.urlsplit(url).hostname or "").casefold()
+    config = _ranking_config()["authority"]
+    tiers = (
+        ("low", 0.60, config.get("low_quality", [])),
+        ("official", 1.30, config.get("official", [])),
+        ("trusted", 1.15, config.get("trusted", [])),
+        ("community", 1.00, config.get("community", [])),
+    )
+    for tier, factor, suffixes in tiers:
+        if any(_host_matches(hostname, str(suffix)) for suffix in suffixes):
+            return factor, tier
+    return 1.0, "neutral"
+
+
+def _domain_name(url: str) -> str:
+    return (urllib.parse.urlsplit(url).hostname or "").lower()
+
+
+def _limit_domains(
+    ranked: list[dict],
+    max_results: int,
+    query: str,
+) -> list[dict]:
+    if "site:" in query.casefold() or len(
+        {_domain_name(item["url"]) for item in ranked}
+    ) <= 1:
+        return ranked[:max_results]
+    limit = int(_ranking_config()["ranking"]["max_results_per_domain"])
+    selected: list[dict] = []
+    overflow: list[dict] = []
+    counts: dict[str, int] = {}
+    for item in ranked:
+        domain = _domain_name(item["url"])
+        if counts.get(domain, 0) < limit:
+            selected.append(item)
+            counts[domain] = counts.get(domain, 0) + 1
+        else:
+            overflow.append(item)
+        if len(selected) >= max_results:
+            return selected
+    if len(selected) < max_results:
+        selected.extend(overflow[: max_results - len(selected)])
+    return selected
+
+
+def _ensure_provider_coverage(
+    ranked: list[dict],
+    selected: list[dict],
+    *,
+    max_results: int,
+    provider_order: dict[str, int],
+    sort_key: Callable[[dict], tuple],
+) -> list[dict]:
+    selected = list(selected)
+    for provider in provider_order:
+        if any(provider in item.get("sources", []) for item in selected):
+            continue
+        best = next(
+            (
+                item
+                for item in ranked
+                if provider in item.get("sources", [])
+            ),
+            None,
+        )
+        if best is None:
+            continue
+        if len(selected) < max_results:
+            selected.append(best)
+            continue
+        replacement = next(
+            (
+                index
+                for index in range(len(selected) - 1, -1, -1)
+                if len(selected[index].get("sources", [])) == 1
+            ),
+            None,
+        )
+        if replacement is not None:
+            selected[replacement] = best
+    unique: dict[str, dict] = {}
+    for item in selected:
+        unique.setdefault(str(item["url"]), item)
+    return sorted(unique.values(), key=sort_key)[:max_results]
 
 
 class SearchResults(list[dict]):
@@ -602,76 +777,112 @@ def _search_web_fused(
             provider_status,
         ), "; ".join(errors) if errors else "所有搜索后端均失败"
 
-    merged: list[dict] = []
+    ranking_config = _ranking_config()["ranking"]
+    rrf_k = int(ranking_config["rrf_k"])
+    provider_order = {
+        name: index for index, (name, _results, _error) in enumerate(backend_entries)
+    }
     by_normalized_url: dict[str, dict] = {}
+    candidates: list[dict] = []
+    query_needs_freshness = bool(_FRESHNESS_QUERY.search(query))
 
-    def add_result(name: str, result: dict) -> None:
+    def merged_result(name: str, rank: int, result: dict) -> dict | None:
         raw_url = result.get("url")
         normalized_url = _normalize_result_url(
             raw_url if isinstance(raw_url, str) else ""
         )
         title = result.get("title")
         if not normalized_url or not isinstance(title, str) or not title.strip():
-            return
+            return None
+        rank_score = 1.0 / (rrf_k + rank)
         existing = by_normalized_url.get(normalized_url)
         if existing is not None:
-            sources = existing.setdefault("sources", [existing["source"]])
-            if name not in sources:
-                sources.append(name)
-            return
-        merged_result = dict(result)
-        merged_result["url"] = normalized_url
-        merged_result["title"] = title.strip()
-        merged_result["source"] = name
-        merged_result["sources"] = [name]
-        by_normalized_url[normalized_url] = merged_result
-        merged.append(merged_result)
+            if name not in existing["sources"]:
+                existing["sources"].append(name)
+            existing["provider_ranks"][name] = rank
+            existing["_rank_score"] += rank_score
+            existing["_source_count"] = len(existing["sources"])
+            snippet = _normalize_text(str(result.get("snippet") or ""))
+            if len(snippet) > len(existing.get("snippet") or ""):
+                existing["snippet"] = snippet[:SNIPPET_LIMIT]
+            published = str(result.get("published") or "")
+            existing_date = _parse_published(existing.get("published", ""))
+            new_date = _parse_published(published)
+            if new_date is not None and (
+                existing_date is None or new_date > existing_date
+            ):
+                existing["published"] = published
+            return existing
 
-    tavily_results = next(
-        (results for name, results, _error in backend_entries if name == "tavily"),
-        [],
-    )
-    tavily_results = sorted(
-        tavily_results,
-        key=lambda result: (
-            isinstance(result.get("score"), (int, float))
-            and not isinstance(result.get("score"), bool),
-            float(result.get("score") or 0),
-        ),
-        reverse=True,
-    )
-    for result in tavily_results:
-        add_result("tavily", result)
+        candidate = dict(result)
+        candidate["url"] = normalized_url
+        candidate["title"] = title.strip()
+        candidate["source"] = name
+        candidate["sources"] = [name]
+        candidate["provider_ranks"] = {name: rank}
+        candidate["_rank_score"] = rank_score
+        candidate["_source_count"] = 1
+        candidate["_provider_order"] = provider_order.get(name, 99)
+        candidate["_best_rank"] = rank
+        by_normalized_url[normalized_url] = candidate
+        candidates.append(candidate)
+        return candidate
 
-    # DeepSeek results are already ordered by their own rerank_score during
-    # parsing. Scores from different providers are never compared.
-    deepseek_results = next(
-        (
-            results
-            for name, results, _error in backend_entries
-            if name == "deepseek"
-        ),
-        [],
-    )
-    for result in deepseek_results:
-        add_result("deepseek", result)
+    for name, results, _error in backend_entries:
+        if name == "tavily":
+            results = sorted(
+                results,
+                key=lambda item: float(item.get("score") or 0),
+                reverse=True,
+            )
+        for rank, result in enumerate(results, start=1):
+            merged_result(name, rank, result)
 
-    secondary_backends = [
-        entry
-        for entry in backend_entries
-        if entry[0] not in {"tavily", "deepseek"}
-    ]
-    secondary_limit = max(
-        (len(results) for _name, results, _error in secondary_backends),
-        default=0,
-    )
-    for index in range(secondary_limit):
-        for name, results, _error in secondary_backends:
-            if index >= len(results):
-                continue
-            add_result(name, results[index])
+    def sort_key(item: dict) -> tuple:
+        published = _parse_published(str(item.get("published") or ""))
+        return (
+            -float(item["fusion_score"]),
+            -int(item["_source_count"]),
+            -(published.timestamp() if published else 0.0),
+            int(item["_provider_order"]),
+            int(item["_best_rank"]),
+            str(item["title"]).casefold(),
+            str(item["url"]),
+        )
 
-    return SearchResults(merged[:max_results], provider_status), ""
+    for item in candidates:
+        freshness_factor, freshness_tier = _freshness(
+            str(item.get("published") or ""),
+            query_needs_freshness=query_needs_freshness,
+        )
+        authority_factor, authority_tier = _authority(str(item["url"]))
+        item["fusion_score"] = round(
+            float(item["_rank_score"])
+            * freshness_factor
+            * authority_factor,
+            10,
+        )
+        item["freshness_tier"] = freshness_tier
+        item["authority_tier"] = authority_tier
+
+    ranked = sorted(candidates, key=sort_key)
+    selected = _limit_domains(ranked, max_results, query)
+    selected = _ensure_provider_coverage(
+        ranked,
+        selected,
+        max_results=max_results,
+        provider_order=provider_order,
+        sort_key=sort_key,
+    )
+    for item in selected:
+        for key in (
+            "_rank_score",
+            "_source_count",
+            "_provider_order",
+            "_best_rank",
+        ):
+            item.pop(key, None)
+    return SearchResults(selected, provider_status), ""
 
 
 def search_web(query: str, max_results: int = 5) -> list[dict]:

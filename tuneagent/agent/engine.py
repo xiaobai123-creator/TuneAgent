@@ -9,7 +9,11 @@ from dataclasses import replace
 from typing import Any, Callable, Mapping
 
 from tuneagent.agent.events import AgentEvent, AgentTurnResult, EventKind
-from tuneagent.agent.grounding import check_grounded, collect_tool_urls
+from tuneagent.agent.grounding import (
+    check_grounded,
+    collect_tool_urls,
+    extract_urls,
+)
 from tuneagent.agent.intent_parser import IntentParseError, parse_intent
 from tuneagent.agent.llm_client import (
     AllModelsFailedError,
@@ -978,6 +982,12 @@ class AgentEngine:
 
         title = str(content.get("title") or "")
         final_url = str(content.get("final_url") or content.get("url") or "")
+        metadata = content.get("metadata")
+        renderer_error = (
+            str(metadata.get("renderer_error") or "")
+            if isinstance(metadata, Mapping)
+            else ""
+        )
         step = research.append_step(
             {
                 "type": "web_fetch",
@@ -989,6 +999,7 @@ class AgentEngine:
                 "content_chars": len(body.strip()),
                 "truncated": bool(content.get("truncated")),
                 "renderer": str(content.get("renderer") or "static"),
+                "renderer_error": renderer_error,
                 "media_candidate_count": len(asset_urls),
                 "verified_media_count": len(verified_asset_urls),
                 "asset_urls": asset_urls,
@@ -1001,6 +1012,7 @@ class AgentEngine:
                     "requested_url": requested_url,
                     "final_url": final_url,
                     "error": error,
+                    "renderer_error": renderer_error,
                 },
             }
         )
@@ -1125,6 +1137,7 @@ class AgentEngine:
         emit: Callable[..., None],
     ) -> tuple[str, tuple[str, ...]]:
         trace = research.trace()
+        final_text = self._ensure_source_links(final_text, trace)
         violations = check_grounded(
             final_text,
             trace,
@@ -1190,6 +1203,45 @@ class AgentEngine:
                 corrected_violations,
             )
         return corrected, ()
+
+    @staticmethod
+    def _ensure_source_links(
+        final_text: str,
+        trace: tuple[Mapping[str, Any], ...],
+    ) -> str:
+        if extract_urls(final_text):
+            return final_text
+        fetched_urls: list[str] = []
+        search_urls: list[str] = []
+        for step in trace:
+            if step.get("type") == "web_fetch":
+                if step.get("outcome") not in {"success", "media"}:
+                    continue
+                url = str(
+                    step.get("final_url") or step.get("url") or ""
+                ).strip()
+                if url and url not in fetched_urls:
+                    fetched_urls.append(url)
+            elif step.get("type") == "web_search":
+                result_urls = step.get("result_urls")
+                if isinstance(result_urls, list):
+                    for value in result_urls:
+                        url = str(value or "").strip()
+                        if url and url not in search_urls:
+                            search_urls.append(url)
+        urls: list[str] = []
+        for url in (*fetched_urls, *search_urls):
+            if url in urls:
+                continue
+            urls.append(url)
+            if len(urls) >= 5:
+                break
+        if not urls:
+            return final_text
+        return final_text.rstrip() + (
+            "\n\n工具返回的来源：\n"
+            + "\n".join(f"- {url}" for url in urls)
+        )
 
     @staticmethod
     def _append_note(final_text: str, note: str) -> str:

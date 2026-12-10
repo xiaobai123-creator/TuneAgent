@@ -548,6 +548,10 @@ class WebFetchTests(unittest.TestCase):
                 self.assertEqual(fetch_error, "")
                 assert result is not None
                 self.assertEqual(result["renderer"], "static")
+                self.assertIn(
+                    type(error).__name__,
+                    result["metadata"]["renderer_error"],
+                )
 
     def test_returns_readable_plain_text_and_json(self) -> None:
         with (
