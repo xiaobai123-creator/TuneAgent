@@ -20,6 +20,7 @@ class AgentLimits:
     max_tool_rounds: int = 12
     max_web_searches: int = 6
     max_web_fetches: int = 6
+    reserve_final_model_call: bool = False
     max_turn_seconds: float = 90.0
     soft_search_budget: int = 2
     soft_fetch_budget: int = 2
@@ -32,6 +33,8 @@ STOP_REASON_MESSAGES = {
     "max_searches": "达到本轮搜索调用安全上限",
     "max_fetches": "达到本轮抓取调用安全上限",
     "max_rounds": "达到本轮工具调用轮次安全上限",
+    "reserved_final_answer": "达到工具轮次预算，保留最终回答调用",
+    "rate_limited": "模型调用达到平台上限，使用已有工具结果收尾",
     "time_limit": "达到本轮检索时间安全上限",
     "model_unavailable": "模型不可用，使用已有检索结果摘要",
 }

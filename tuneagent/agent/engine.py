@@ -408,6 +408,28 @@ class AgentEngine:
         grounding_violations: tuple[str, ...] = ()
 
         for _round in range(self.limits.max_tool_rounds):
+            if (
+                self.limits.reserve_final_model_call
+                and _round >= self.limits.max_tool_rounds - 1
+            ):
+                text, grounding_violations = self._finalize_turn(
+                    research,
+                    tool_outcomes,
+                    emit,
+                    user_text=normalized_text,
+                    reason="reserved_final_answer",
+                    try_model=True,
+                )
+                self._remember_tool_urls(research.trace())
+                return AgentTurnResult(
+                    final_text=text,
+                    events=tuple(events),
+                    research_trace=research.trace(),
+                    web_gate_triggered=web_gate_triggered,
+                    gate_defied=gate_defied,
+                    grounding_violations=grounding_violations,
+                )
+
             if research.time_exceeded():
                 text, grounding_violations = self._finalize_turn(
                     research,
@@ -434,17 +456,29 @@ class AgentEngine:
                 )
             except (AllModelsFailedError, LLMNoModelsError, LLMClientError) as error:
                 if research.steps or research.search_calls or research.fetch_calls:
-                    emit(
-                        EventKind.OFFLINE_FALLBACK,
-                        "在线模型不可用，使用已有检索结果摘要："
-                        f"{error}",
-                    )
+                    rate_limited = self._is_rate_limit_error(error)
+                    if rate_limited:
+                        emit(
+                            EventKind.STATUS,
+                            "模型调用达到平台上限，使用已有工具结果收尾。",
+                            {"rate_limited": True},
+                        )
+                    else:
+                        emit(
+                            EventKind.OFFLINE_FALLBACK,
+                            "在线模型不可用，使用已有检索结果摘要："
+                            f"{error}",
+                        )
                     text, grounding_violations = self._finalize_turn(
                         research,
                         tool_outcomes,
                         emit,
                         user_text=normalized_text,
-                        reason="model_unavailable",
+                        reason=(
+                            "rate_limited"
+                            if rate_limited
+                            else "model_unavailable"
+                        ),
                         try_model=False,
                         note=str(error),
                     )
@@ -671,6 +705,15 @@ class AgentEngine:
             return True
         error_type = str(getattr(error, "error_type", "")).casefold()
         return error_type == "badrequesterror"
+
+    @staticmethod
+    def _is_rate_limit_error(error: Exception) -> bool:
+        status_codes = getattr(error, "status_codes", ())
+        if isinstance(status_codes, tuple) and 429 in status_codes:
+            return True
+        return getattr(error, "status_code", None) == 429 or "HTTP 429" in str(
+            error
+        )
 
     def _execute_tool_call(
         self,
@@ -1158,11 +1201,19 @@ class AgentEngine:
                 LLMNoModelsError,
                 LLMClientError,
             ) as error:
-                emit(
-                    EventKind.OFFLINE_FALLBACK,
-                    "最终整理模型不可用，已使用已有检索结果摘要："
-                    f"{error}",
-                )
+                if self._is_rate_limit_error(error):
+                    emit(
+                        EventKind.STATUS,
+                        "最终整理达到平台模型调用上限，"
+                        "使用已有工具结果收尾。",
+                        {"rate_limited": True},
+                    )
+                else:
+                    emit(
+                        EventKind.OFFLINE_FALLBACK,
+                        "最终整理模型不可用，已使用已有检索结果摘要："
+                        f"{error}",
+                    )
                 final_text = fallback
             finally:
                 if (

@@ -9,7 +9,13 @@ from unittest.mock import patch
 
 from tuneagent.agent.engine import AgentEngine, _safe_history_window
 from tuneagent.agent.events import EventKind
-from tuneagent.agent.llm_client import LLMClientError, LLMCompletion, ToolCall
+from tuneagent.agent.llm_client import (
+    AllModelsFailedError,
+    LLMClientError,
+    LLMCompletion,
+    ToolCall,
+)
+from tuneagent.agent.research import AgentLimits
 from tuneagent.agent.tool_executor import MusicToolExecutor
 from tuneagent.platforms.web_search import SearchResults
 
@@ -303,6 +309,113 @@ class RuntimeGuardTests(unittest.TestCase):
         self.assertIn("本科在读（学士阶段）", result.final_text)
         self.assertNotIn("没有学士学位", result.final_text)
         self.assertEqual(result.grounding_violations, ())
+
+    def test_rate_limit_uses_existing_results_without_offline_fallback(
+        self,
+    ) -> None:
+        source_url = "https://example.com/rate-limit"
+
+        def handler(call_number, messages, tools):
+            del messages, tools
+            if call_number == 1:
+                return _completion(
+                    "",
+                    _tool_call(
+                        "web_search",
+                        {"query": "最新资料"},
+                    ),
+                )
+            raise AllModelsFailedError(
+                [
+                    "harness-bench 请求失败（HTTP 429 / RateLimitError）："
+                    "当前题目达到模型调用上限"
+                ],
+                status_codes=(429,),
+            )
+
+        llm = SequenceLLM(handler)
+        events = []
+        with patch(
+            "tuneagent.agent.tool_executor.search_web_safe",
+            return_value=(_search_results(source_url), ""),
+        ):
+            result = self._engine(llm).run_turn(
+                "查询最新资料",
+                event_sink=events.append,
+            )
+
+        self.assertEqual(llm.calls, 2)
+        self.assertIn("使用已有工具结果收尾", result.final_text)
+        self.assertIn("未读取正文", result.final_text)
+        self.assertIn(source_url, result.final_text)
+        self.assertFalse(
+            any(
+                event.kind == EventKind.OFFLINE_FALLBACK
+                for event in events
+            )
+        )
+        self.assertTrue(
+            any(
+                event.kind == EventKind.STATUS
+                and event.data.get("rate_limited") is True
+                for event in events
+            )
+        )
+
+    def test_rate_limit_during_reserved_finalization_uses_results(
+        self,
+    ) -> None:
+        source_url = "https://example.com/final-rate-limit"
+
+        def handler(call_number, messages, tools):
+            del messages, tools
+            if call_number == 1:
+                return _completion(
+                    "",
+                    _tool_call(
+                        "web_search",
+                        {"query": "最新资料"},
+                    ),
+                )
+            raise AllModelsFailedError(
+                ["harness-bench 请求失败（HTTP 429 / RateLimitError）"],
+                status_codes=(429,),
+            )
+
+        llm = SequenceLLM(handler)
+        engine = AgentEngine(
+            llm,
+            MusicToolExecutor(PROJECT_ROOT, adapter_mode="mock"),
+            limits=AgentLimits(
+                max_tool_rounds=2,
+                reserve_final_model_call=True,
+            ),
+        )
+        events = []
+        with patch(
+            "tuneagent.agent.tool_executor.search_web_safe",
+            return_value=(_search_results(source_url), ""),
+        ):
+            result = engine.run_turn(
+                "查询最新资料",
+                event_sink=events.append,
+            )
+
+        self.assertEqual(llm.calls, 2)
+        self.assertIn(source_url, result.final_text)
+        self.assertFalse(
+            any(
+                event.kind == EventKind.OFFLINE_FALLBACK
+                for event in events
+            )
+        )
+        self.assertTrue(
+            any(
+                event.kind == EventKind.STATUS
+                and event.data.get("rate_limited") is True
+                for event in events
+            )
+        )
 
     def test_media_assets_are_traced_and_grounding_uses_all_candidates(
         self,

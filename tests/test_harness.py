@@ -14,6 +14,7 @@ from types import SimpleNamespace
 from unittest.mock import patch
 
 from tuneagent.harness import (
+    HARNESS_AGENT_LIMITS,
     HARNESS_KEY_ENV,
     HarnessTaskResult,
     HarnessToolExecutor,
@@ -24,6 +25,7 @@ from tuneagent.harness import (
     run_harness_prompt,
 )
 from tuneagent.agent.events import AgentEvent, AgentTurnResult, EventKind
+from tuneagent.agent.llm_client import LLMCompletion, ToolCall
 
 
 class HarnessArgumentTests(unittest.TestCase):
@@ -390,6 +392,73 @@ class HarnessProtocolTests(unittest.TestCase):
                         llm_client=client,  # type: ignore[arg-type]
                     )
         engine_cls.assert_not_called()
+
+    def test_harness_budget_reserves_one_final_model_call(self) -> None:
+        class BudgetLLM:
+            def __init__(self) -> None:
+                self.calls = 0
+                self.tools_seen: list[list[dict[str, object]]] = []
+                self.models = (
+                    SimpleNamespace(
+                        base_url="https://bench.example/v1",
+                    ),
+                )
+
+            @property
+            def current_model(self) -> SimpleNamespace:
+                return SimpleNamespace(name="harness-bench")
+
+            def has_any_api_key(self) -> bool:
+                return True
+
+            def complete(
+                self,
+                messages,
+                tools,
+                *,
+                on_switch=None,
+            ) -> LLMCompletion:
+                del messages, on_switch
+                self.calls += 1
+                self.tools_seen.append(list(tools))
+                if tools:
+                    return LLMCompletion(
+                        content="",
+                        tool_calls=(
+                            ToolCall(
+                                id=f"list-{self.calls}",
+                                name="list_files",
+                                arguments_json='{"path":"."}',
+                            ),
+                        ),
+                        model_name="harness-bench",
+                    )
+                return LLMCompletion(
+                    content="最终答案",
+                    tool_calls=(),
+                    model_name="harness-bench",
+                )
+
+        llm = BudgetLLM()
+        self.assertEqual(HARNESS_AGENT_LIMITS.max_tool_rounds, 6)
+        self.assertEqual(HARNESS_AGENT_LIMITS.max_web_searches, 3)
+        self.assertEqual(HARNESS_AGENT_LIMITS.max_web_fetches, 3)
+        self.assertTrue(HARNESS_AGENT_LIMITS.reserve_final_model_call)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            result = run_harness_prompt(
+                baseurl="https://bench.example/v1",
+                key="secret",
+                prompt="持续调用工具",
+                workspace=tmp,
+                llm_client=llm,  # type: ignore[arg-type]
+            )
+
+        self.assertIn("最终答案", result.answer)
+        self.assertEqual(llm.calls, 6)
+        self.assertEqual(len(llm.tools_seen), 6)
+        self.assertTrue(all(llm.tools_seen[:5]))
+        self.assertEqual(llm.tools_seen[-1], [])
 
 
 if __name__ == "__main__":

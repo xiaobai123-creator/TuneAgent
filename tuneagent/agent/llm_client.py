@@ -85,10 +85,25 @@ class LLMModelNotFoundError(LLMClientError):
 class AllModelsFailedError(LLMClientError):
     """Raised after every configured model failed."""
 
-    def __init__(self, failures: list[str]) -> None:
+    def __init__(
+        self,
+        failures: list[str],
+        *,
+        status_codes: tuple[int, ...] = (),
+    ) -> None:
         self.failures = tuple(failures)
+        self.status_codes = status_codes
         detail = "; ".join(failures) if failures else "no available model"
-        super().__init__(f"所有模型均不可用：{detail}")
+        status_code = (
+            429
+            if 429 in status_codes
+            else status_codes[0] if status_codes else None
+        )
+        super().__init__(
+            f"所有模型均不可用：{detail}",
+            status_code=status_code,
+            error_type="AllModelsFailedError",
+        )
 
 
 def load_model_configs(path: str | Path | None = None) -> list[ModelConfig]:
@@ -304,6 +319,7 @@ class LLMClient:
             ),
         ]
         failures: list[str] = []
+        status_codes: list[int] = []
         last_reason = "主模型不可用"
 
         for model in ordered:
@@ -328,6 +344,8 @@ class LLMClient:
                 completion = self._parse_completion(response, model)
             except Exception as error:
                 status_code = _error_status_code(error)
+                if status_code is not None:
+                    status_codes.append(status_code)
                 error_type = type(error).__name__
                 detail = _safe_error_detail(error, api_key)
                 status_text = (
@@ -361,7 +379,10 @@ class LLMClient:
                     )
             return completion
 
-        raise AllModelsFailedError(failures)
+        raise AllModelsFailedError(
+            failures,
+            status_codes=tuple(dict.fromkeys(status_codes)),
+        )
 
     @staticmethod
     def _parse_completion(response: Any, model: ModelConfig) -> LLMCompletion:

@@ -20,6 +20,7 @@ from tuneagent.agent.llm_client import (
     LLMClient,
     ModelConfig,
 )
+from tuneagent.agent.research import AgentLimits
 from tuneagent.agent.tool_executor import (
     MusicToolExecutor,
     TOOL_DEFINITIONS,
@@ -36,6 +37,12 @@ MAX_OUTPUT_BYTES = 12 * 1024 * 1024
 MAX_TRACE_BYTES = 4 * 1024 * 1024
 MAX_TRACE_STRING = 100000
 HARNESS_REQUEST_TIMEOUT_SECONDS = 30.0
+HARNESS_AGENT_LIMITS = AgentLimits(
+    max_tool_rounds=6,
+    max_web_searches=3,
+    max_web_fetches=3,
+    reserve_final_model_call=True,
+)
 
 _MARKDOWN_IMAGE = re.compile(r"!\[[^\]]*\]\((https?://[^)]+)\)")
 _MARKDOWN_LINK = re.compile(r"\[[^\]]*\]\((https?://[^)]+)\)")
@@ -538,6 +545,7 @@ def run_harness_prompt(
             client,
             tools,  # type: ignore[arg-type]
             tool_definitions=HARNESS_TOOL_DEFINITIONS,
+            limits=HARNESS_AGENT_LIMITS,
         )
         events: list[Any] = []
         result = engine.run_turn(prompt, event_sink=events.append)
