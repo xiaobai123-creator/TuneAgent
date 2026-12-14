@@ -6,11 +6,13 @@ import argparse
 import json
 import os
 import re
+import ssl
 import sys
 import time
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Callable, Mapping
+from urllib.parse import urlsplit
 
 from tuneagent.agent.engine import AgentEngine
 from tuneagent.agent.events import EventKind
@@ -33,6 +35,7 @@ MAX_OUTPUT_FILES = 100
 MAX_OUTPUT_BYTES = 12 * 1024 * 1024
 MAX_TRACE_BYTES = 4 * 1024 * 1024
 MAX_TRACE_STRING = 100000
+HARNESS_REQUEST_TIMEOUT_SECONDS = 30.0
 
 _MARKDOWN_IMAGE = re.compile(r"!\[[^\]]*\]\((https?://[^)]+)\)")
 _MARKDOWN_LINK = re.compile(r"\[[^\]]*\]\((https?://[^)]+)\)")
@@ -267,18 +270,73 @@ class HarnessToolExecutor:
         return outputs
 
 
+def _first_env(*names: str) -> str:
+    for name in names:
+        value = os.getenv(name, "").strip()
+        if value:
+            return value
+    return ""
+
+
+def _harness_proxy_url(baseurl: str) -> str:
+    scheme = urlsplit(baseurl).scheme.lower()
+    if scheme == "https":
+        names = ("HTTPS_PROXY", "HTTP_PROXY", "ALL_PROXY")
+    else:
+        names = ("HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY")
+    return _first_env(*names)
+
+
+def _harness_ca_bundle() -> str:
+    return _first_env("REQUESTS_CA_BUNDLE", "SSL_CERT_FILE")
+
+
+def _build_harness_http_client(baseurl: str) -> Any | None:
+    proxy = _harness_proxy_url(baseurl)
+    verify = _harness_ca_bundle()
+    if not proxy and not verify:
+        return None
+
+    from openai import DefaultHttpxClient
+
+    options: dict[str, Any] = {"trust_env": False}
+    if proxy:
+        options["proxy"] = proxy
+    if verify:
+        options["verify"] = ssl.create_default_context(cafile=verify)
+    return DefaultHttpxClient(**options)
+
+
+def _build_harness_openai_client(
+    baseurl: str,
+    key: str,
+    *,
+    timeout: float,
+) -> Any:
+    from openai import OpenAI
+
+    http_client = _build_harness_http_client(baseurl)
+    options: dict[str, Any] = {
+        "api_key": key,
+        "base_url": baseurl,
+        "timeout": timeout,
+        "max_retries": 0,
+    }
+    if http_client is not None:
+        options["http_client"] = http_client
+    return OpenAI(**options)
+
+
 def resolve_model_id(baseurl: str, key: str) -> str:
     override = os.getenv("HARNESS_BENCH_MODEL", "").strip()
     if override:
         return override
+    client = None
     try:
-        from openai import OpenAI
-
-        client = OpenAI(
-            api_key=key,
-            base_url=baseurl,
+        client = _build_harness_openai_client(
+            baseurl,
+            key,
             timeout=10,
-            max_retries=0,
         )
         models = client.models.list()
         for model in getattr(models, "data", ()):
@@ -287,12 +345,26 @@ def resolve_model_id(baseurl: str, key: str) -> str:
                 return model_id
     except Exception:
         pass
+    finally:
+        if client is not None:
+            try:
+                client.close()
+            except Exception:
+                pass
     return DEFAULT_HARNESS_MODEL
 
 
 def build_harness_client(baseurl: str, key: str) -> LLMClient:
     model_id = resolve_model_id(baseurl, key)
     os.environ[HARNESS_KEY_ENV] = key
+
+    def client_factory(model: ModelConfig, api_key: str) -> Any:
+        return _build_harness_openai_client(
+            model.base_url,
+            api_key,
+            timeout=HARNESS_REQUEST_TIMEOUT_SECONDS,
+        )
+
     return LLMClient(
         [
             ModelConfig(
@@ -303,8 +375,27 @@ def build_harness_client(baseurl: str, key: str) -> LLMClient:
                 priority=10,
                 temperature=0.2,
             )
-        ]
+        ],
+        client_factory=client_factory,
     )
+
+
+def _assert_harness_baseurl(client: Any, baseurl: str) -> None:
+    models = getattr(client, "models", None)
+    if not models:
+        raise RuntimeError(
+            "Harness LLM client 未暴露模型配置，无法校验 base_url"
+        )
+    mismatched = [
+        str(getattr(model, "base_url", "") or "")
+        for model in models
+        if str(getattr(model, "base_url", "") or "") != baseurl
+    ]
+    if mismatched:
+        raise RuntimeError(
+            "Harness LLM base_url 必须等于 --baseurl："
+            f"期望 {baseurl!r}，实际 {mismatched!r}"
+        )
 
 
 def _trace_value(value: Any) -> Any:
@@ -441,6 +532,7 @@ def run_harness_prompt(
 
     client = llm_client or build_harness_client(baseurl, key)
     try:
+        _assert_harness_baseurl(client, baseurl)
         tools = HarnessToolExecutor(task_workspace)
         engine = AgentEngine(
             client,

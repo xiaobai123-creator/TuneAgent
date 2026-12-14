@@ -1,0 +1,9 @@
+#!/usr/bin/env sh
+set -eu
+
+SCRIPT_PATH="$(readlink -f "$0")"
+SCRIPTS_DIR="$(dirname "$SCRIPT_PATH")"
+PROJECT_ROOT="$(dirname "$SCRIPTS_DIR")"
+
+exec "$PROJECT_ROOT/.venv/bin/python" \
+  "$SCRIPTS_DIR/harness_agent.py" "$@"

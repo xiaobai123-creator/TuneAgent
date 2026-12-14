@@ -2,16 +2,23 @@ from __future__ import annotations
 
 import io
 import json
+import os
+import ssl
 import tempfile
+import threading
 import unittest
 from contextlib import redirect_stderr, redirect_stdout
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import patch
 
 from tuneagent.harness import (
+    HARNESS_KEY_ENV,
     HarnessTaskResult,
     HarnessToolExecutor,
     build_trace,
+    build_harness_client,
     main,
     parse_args,
     run_harness_prompt,
@@ -209,8 +216,180 @@ class HarnessTraceTests(unittest.TestCase):
                         key="secret",
                         prompt="问题",
                         workspace=tmp,
-                        llm_client=object(),  # type: ignore[arg-type]
+                        llm_client=SimpleNamespace(
+                            models=(
+                                SimpleNamespace(
+                                    base_url="https://bench.example/v1"
+                                ),
+                            )
+                        ),  # type: ignore[arg-type]
                     )
+
+
+class HarnessProtocolTests(unittest.TestCase):
+    def test_chat_request_uses_explicit_proxy_and_ca_bundle(self) -> None:
+        requests_seen: list[tuple[str, str, str]] = []
+
+        class ProxyHandler(BaseHTTPRequestHandler):
+            def do_GET(self) -> None:
+                requests_seen.append(
+                    (
+                        self.command,
+                        self.path,
+                        self.headers.get("Authorization") or "",
+                    )
+                )
+                payload = json.dumps(
+                    {
+                        "object": "list",
+                        "data": [
+                            {
+                                "id": "deepseek-flash",
+                                "object": "model",
+                                "created": 0,
+                                "owned_by": "platform",
+                            }
+                        ],
+                    }
+                ).encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(payload)))
+                self.end_headers()
+                self.wfile.write(payload)
+
+            def do_POST(self) -> None:
+                length = int(self.headers.get("Content-Length") or 0)
+                self.rfile.read(length)
+                requests_seen.append(
+                    (
+                        self.command,
+                        self.path,
+                        self.headers.get("Authorization") or "",
+                    )
+                )
+                payload = json.dumps(
+                    {
+                        "id": "chatcmpl-test",
+                        "object": "chat.completion",
+                        "created": 1,
+                        "model": "deepseek-flash",
+                        "choices": [
+                            {
+                                "index": 0,
+                                "message": {
+                                    "role": "assistant",
+                                    "content": "proxied",
+                                },
+                                "finish_reason": "stop",
+                            }
+                        ],
+                        "usage": {
+                            "prompt_tokens": 1,
+                            "completion_tokens": 1,
+                            "total_tokens": 2,
+                        },
+                    }
+                ).encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(payload)))
+                self.end_headers()
+                self.wfile.write(payload)
+
+            def log_message(self, format: str, *args: object) -> None:
+                del format, args
+
+        server = ThreadingHTTPServer(("127.0.0.1", 0), ProxyHandler)
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        proxy_url = f"http://127.0.0.1:{server.server_port}"
+        baseurl = "http://platform.invalid/v1"
+        ca_bundle = ssl.get_default_verify_paths().cafile
+        if not ca_bundle:
+            server.shutdown()
+            server.server_close()
+            self.skipTest("系统没有可用于测试的 CA bundle")
+
+        from openai import DefaultHttpxClient
+
+        try:
+            with patch.dict(
+                os.environ,
+                {
+                    "HTTP_PROXY": proxy_url,
+                    "HTTPS_PROXY": proxy_url,
+                    "REQUESTS_CA_BUNDLE": ca_bundle,
+                    "HARNESS_BENCH_MODEL": "",
+                },
+                clear=False,
+            ):
+                with patch(
+                    "tuneagent.harness.ssl.create_default_context",
+                    wraps=ssl.create_default_context,
+                ) as ca_factory:
+                    with patch(
+                        "openai.DefaultHttpxClient",
+                        wraps=DefaultHttpxClient,
+                    ) as http_client_factory:
+                        client = build_harness_client(
+                            baseurl,
+                            "temporary-key",
+                        )
+                        result = client.complete(
+                            [{"role": "user", "content": "hello"}],
+                            [],
+                        )
+                os.environ.pop(HARNESS_KEY_ENV, None)
+        finally:
+            server.shutdown()
+            server.server_close()
+            thread.join(timeout=5)
+
+        self.assertEqual(result.content, "proxied")
+        self.assertEqual(ca_factory.call_count, 2)
+        for call in ca_factory.call_args_list:
+            self.assertEqual(call.kwargs["cafile"], ca_bundle)
+        self.assertEqual(http_client_factory.call_count, 2)
+        for call in http_client_factory.call_args_list:
+            self.assertEqual(call.kwargs["proxy"], proxy_url)
+            self.assertIsInstance(call.kwargs["verify"], ssl.SSLContext)
+            self.assertFalse(call.kwargs["trust_env"])
+        self.assertEqual(
+            requests_seen,
+            [
+                (
+                    "GET",
+                    "http://platform.invalid/v1/models",
+                    "Bearer temporary-key",
+                ),
+                (
+                    "POST",
+                    "http://platform.invalid/v1/chat/completions",
+                    "Bearer temporary-key",
+                ),
+            ],
+        )
+        self.assertEqual(client.models[0].base_url, baseurl)
+        self.assertEqual(client.models[0].api_key_env, HARNESS_KEY_ENV)
+
+    def test_startup_rejects_non_platform_model_baseurl(self) -> None:
+        client = SimpleNamespace(
+            models=(
+                SimpleNamespace(base_url="https://third-party.example/v1"),
+            )
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            with patch("tuneagent.harness.AgentEngine") as engine_cls:
+                with self.assertRaisesRegex(RuntimeError, "base_url"):
+                    run_harness_prompt(
+                        baseurl="https://bench.example/v1",
+                        key="secret",
+                        prompt="问题",
+                        workspace=tmp,
+                        llm_client=client,  # type: ignore[arg-type]
+                    )
+        engine_cls.assert_not_called()
 
 
 if __name__ == "__main__":
