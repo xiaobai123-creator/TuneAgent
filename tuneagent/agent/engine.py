@@ -55,6 +55,38 @@ _WEB_GATE_INSTRUCTION = (
     "该问题涉及实时或外部信息，必须先调用 web_search 检索后再回答。"
 )
 _GATE_DEFIED_NOTE = "注意：本回答未执行联网检索，可能不含最新信息"
+_OVERCONSERVATIVE_ANSWER = re.compile(
+    r"(?:无法|不能|未能|难以)(?:确定|确认|核实|给出|判断|回答|找到)"
+    r"[^。！？\n]{0,30}(?:确切|精确|准确)?(?:数字|数值|答案|结果)?"
+    r"|(?:没有|缺乏)(?:足够|明确)(?:证据|信息)"
+    r"(?:来)?(?:确定|确认|给出|判断)"
+    r"|未找到(?:确切|明确|可靠)(?:数字|数值|答案|结果)"
+)
+_FACT_SIGNAL = re.compile(
+    r"\d|(?:[一二三四五六七八九十百千万亿]+)"
+    r"(?:人|名|个|元|年|月|日|%|％)"
+)
+_DEGREE_EVIDENCE = re.compile(
+    r"(?:大一|本科|学士|大学)[^。！？\n]{0,8}在读"
+    r"|在读[^。！？\n]{0,8}(?:本科|学士|大学)"
+)
+_DEGREE_ABSENCE = re.compile(
+    r"(?:尚未|没有|未获得|未取得|无)(?:学士)?学位"
+)
+_CANDIDATE_STOP_TERMS = {
+    "什么",
+    "多少",
+    "怎么",
+    "是否",
+    "请问",
+    "查询",
+    "截至",
+    "截止",
+    "当前",
+    "最新",
+    "这个",
+    "那个",
+}
 
 
 def _tool_call_ids(message: Mapping[str, Any]) -> tuple[str, ...]:
@@ -254,7 +286,20 @@ SYSTEM_PROMPT = """你是 TuneAgent，一个中文音乐搜索、下载与公开
     最终可以使用“常见说法是……”“可能指……”“目前能核实的信息是……”
     “尚未找到可核验的一手出处……”等措辞，但这些措辞不能替代来源，也不能
     把不确定内容写成确定事实。
-12. web_fetch 返回 assets 时，必须区分 verified=true 的已验证媒体和
+12. 候选答案优先，不要把“证据不够硬”自动降级成“无法确定”：
+    - 如果本轮工具结果中出现与问题直接相关的候选事实（数字、名称、日期、
+      身份、学历状态等），最终回答第一句先给出最可信候选值，再用一句话说明
+      证据边界；不要先写多段“无法确认”再给数字；
+    - 候选值必须原样来自工具结果，不能自行补齐；引用 URL 必须是本轮工具
+      返回的真实 URL；
+    - 搜索摘要已有候选但正文抓取失败、正文不足或没有精确到日的快照，不代表
+      候选值不可用；应明确说明“来自搜索摘要/最近可查数值”，而不是拒答；
+    - 用户询问“截至某日”且该日期与当前相近时，最近可检索到的计数或版本
+      就是最佳候选，但必须保留来源和日期边界；
+    - “大一在读”应表述为“本科在读（学士阶段）”，不要写成“没有学士学位”；
+    - 多个候选值冲突时，列出主要候选及各自来源，不要无说明地任选一个；
+    - 完全没有相关结果时才回答“未找到”，不要编造候选。
+13. web_fetch 返回 assets 时，必须区分 verified=true 的已验证媒体和
     verified=false 的页面候选。可以引用两类真实返回的 URL，但不能把
     未验证候选写成“已确认可访问”或“已下载”。直接媒体 URL 请求返回
     artifact.verified=true 时可作为已验证交付物；没有验证成功的媒体时，
@@ -528,6 +573,13 @@ class AgentEngine:
                     f"有效正文 {research.valid_content_count} 篇）",
                     {"web_research": step},
                 )
+            final_text = self._apply_answer_strategy(
+                normalized_text,
+                final_text,
+                tool_outcomes,
+                research,
+                emit,
+            )
             final_text, grounding_violations = self._apply_grounding(
                 normalized_text,
                 final_text,
@@ -1120,6 +1172,13 @@ class AgentEngine:
                 ):
                     self.messages.pop()
 
+        final_text = self._apply_answer_strategy(
+            user_text,
+            final_text,
+            tool_outcomes,
+            research,
+            emit,
+        )
         final_text, grounding_violations = self._apply_grounding(
             user_text,
             final_text,
@@ -1264,6 +1323,159 @@ class AgentEngine:
             "证据校验警告：" + "；".join(violations),
         )
 
+    @staticmethod
+    def _candidate_terms(value: str) -> set[str]:
+        folded = str(value or "").casefold()
+        terms = {
+            term
+            for term in re.findall(r"[a-z0-9]{2,}", folded)
+            if term not in _CANDIDATE_STOP_TERMS
+        }
+        for run in re.findall(r"[\u4e00-\u9fff]{2,}", folded):
+            if run not in _CANDIDATE_STOP_TERMS:
+                terms.add(run)
+            for size in (2, 3):
+                terms.update(
+                    run[index : index + size]
+                    for index in range(len(run) - size + 1)
+                    if run[index : index + size] not in _CANDIDATE_STOP_TERMS
+                )
+        return terms
+
+    @classmethod
+    def _candidate_sentences(
+        cls,
+        user_text: str,
+        title: str,
+        text: str,
+    ) -> list[str]:
+        query_terms = cls._candidate_terms(user_text + " " + title)
+        sentences: list[tuple[int, int, str]] = []
+        for raw in re.split(
+            r"(?<=[。！？!?；;])\s*",
+            str(text or ""),
+        ):
+            sentence = " ".join(raw.split()).strip()
+            if len(sentence) < 4:
+                continue
+            overlap = len(
+                query_terms
+                & cls._candidate_terms(title + " " + sentence)
+            )
+            has_fact = bool(_FACT_SIGNAL.search(sentence))
+            if overlap == 0:
+                continue
+            if not has_fact and overlap < 2:
+                continue
+            sentences.append((int(has_fact), overlap, sentence))
+        sentences.sort(key=lambda item: (item[0], item[1]), reverse=True)
+        return [item[2] for item in sentences]
+
+    @classmethod
+    def _tool_candidates(
+        cls,
+        user_text: str,
+        outcomes: list[tuple[str, dict[str, Any]]],
+    ) -> list[tuple[str, str]]:
+        candidates: list[tuple[str, str]] = []
+        seen: set[tuple[str, str]] = set()
+        for name, content in outcomes:
+            if name == "web_search" and content.get("ok") is True:
+                results = content.get("results")
+                if not isinstance(results, list):
+                    continue
+                for item in results:
+                    if not isinstance(item, dict):
+                        continue
+                    url = str(item.get("url") or "").strip()
+                    title = str(item.get("title") or "").strip()
+                    snippet = str(item.get("snippet") or "").strip()
+                    for sentence in cls._candidate_sentences(
+                        user_text,
+                        title,
+                        snippet,
+                    )[:1]:
+                        key = (sentence, url)
+                        if url and key not in seen:
+                            seen.add(key)
+                            candidates.append(key)
+                continue
+            if name != "web_fetch" or content.get("ok") is not True:
+                continue
+            url = str(
+                content.get("final_url") or content.get("url") or ""
+            ).strip()
+            title = str(content.get("title") or "").strip()
+            body = str(content.get("content") or "").strip()
+            for sentence in cls._candidate_sentences(
+                user_text,
+                title,
+                body,
+            )[:1]:
+                key = (sentence, url)
+                if url and key not in seen:
+                    seen.add(key)
+                    candidates.append(key)
+        return candidates[:3]
+
+    @classmethod
+    def _repair_degree_wording(
+        cls,
+        user_text: str,
+        final_text: str,
+        outcomes: list[tuple[str, dict[str, Any]]],
+    ) -> str:
+        evidence = [str(user_text or "")]
+        for name, content in outcomes:
+            if name == "web_search" and content.get("ok") is True:
+                results = content.get("results")
+                if isinstance(results, list):
+                    evidence.extend(
+                        str(item.get("snippet") or "")
+                        for item in results
+                        if isinstance(item, dict)
+                    )
+            elif name == "web_fetch" and content.get("ok") is True:
+                evidence.append(str(content.get("content") or ""))
+        if not _DEGREE_EVIDENCE.search("\n".join(evidence)):
+            return final_text
+        return _DEGREE_ABSENCE.sub("本科在读（学士阶段）", final_text)
+
+    def _apply_answer_strategy(
+        self,
+        user_text: str,
+        final_text: str,
+        outcomes: list[tuple[str, dict[str, Any]]],
+        research: WebResearchState,
+        emit: Callable[..., None],
+    ) -> str:
+        final_text = self._repair_degree_wording(
+            user_text,
+            final_text,
+            outcomes,
+        )
+        if not _OVERCONSERVATIVE_ANSWER.search(final_text):
+            return final_text
+        candidates = self._tool_candidates(user_text, outcomes)
+        if not candidates:
+            return final_text
+
+        if len(candidates) == 1:
+            sentence, url = candidates[0]
+            answer = f"最可信候选：{sentence}（来源：{url}）"
+        else:
+            answer = "主要候选：\n" + "\n".join(
+                f"- {sentence}（来源：{url}）"
+                for sentence, url in candidates
+            )
+        boundary = self._evidence_boundary_note(research, outcomes)
+        emit(
+            EventKind.STATUS,
+            "检测到已有候选事实，已将候选答案置于首句。",
+            {"candidate_first": True, "candidate_count": len(candidates)},
+        )
+        return answer.rstrip() + "\n\n" + boundary
+
     def _remember_tool_urls(
         self,
         trace: tuple[Mapping[str, Any], ...],
@@ -1302,10 +1514,14 @@ class AgentEngine:
             "请只依据上面的工具结果生成最终回答，不要再调用任何工具。\n"
             "必须做到：\n"
             "1. 明确区分哪些结论来自已读取正文，哪些仅来自搜索摘要；\n"
-            "2. 若没有读到正文、正文不足或工具失败，直接说明证据边界，"
-            "不要用摘要冒充原文；\n"
-            "3. 保留真实来源 URL；如果已有结果不足以回答，就说明不足；\n"
-            "4. 不得编造出处、发布日期或新闻事实。"
+            "2. 如果工具结果中已有与问题直接相关的候选事实（数字、名称、日期、"
+            "身份、学历状态等），第一句先给出最可信候选，再用一句话说明证据"
+            "边界；不得因未读到正文、正文不足、抓取失败或没有精确到日的快照"
+            "而默认回答“无法确定”；\n"
+            "3. 候选值必须来自工具结果；多个候选冲突时列出主要候选及来源；\n"
+            "4. “大一在读”表述为“本科在读（学士阶段）”，不得写成没有学位；\n"
+            "5. 保留真实来源 URL；完全没有相关结果时才说明未找到；\n"
+            "6. 不得编造出处、发布日期或新闻事实。"
         )
 
     def _evidence_boundary_note(

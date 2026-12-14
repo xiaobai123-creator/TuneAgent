@@ -35,13 +35,17 @@ def _completion(
     )
 
 
-def _search_results(url: str) -> SearchResults:
+def _search_results(
+    url: str,
+    *,
+    snippet: str = "示例摘要",
+) -> SearchResults:
     return SearchResults(
         [
             {
                 "title": "示例来源",
                 "url": url,
-                "snippet": "示例摘要",
+                "snippet": snippet,
                 "published": "",
                 "source": "tavily",
                 "sources": ["tavily"],
@@ -237,6 +241,67 @@ class RuntimeGuardTests(unittest.TestCase):
 
         self.assertIn("工具返回的来源：", result.final_text)
         self.assertIn(source_url, result.final_text)
+        self.assertEqual(result.grounding_violations, ())
+
+    def test_search_candidate_number_survives_fetch_403(self) -> None:
+        source_url = "https://example.com/statistics"
+        candidate_snippet = "截至2025年，该地区登记数量为12,345。"
+
+        def handler(call_number, messages, tools):
+            del messages
+            if call_number == 1:
+                return _completion(
+                    "",
+                    _tool_call(
+                        "web_search",
+                        {"query": "最新登记数量"},
+                    ),
+                )
+            if call_number == 2:
+                return _completion(
+                    "",
+                    _tool_call(
+                        "web_fetch",
+                        {"url": source_url},
+                    ),
+                )
+            del tools
+            return _completion("无法确定确切数字，主页正文未能访问。")
+
+        llm = SequenceLLM(handler)
+        engine = self._engine(llm)
+        with patch(
+            "tuneagent.agent.tool_executor.search_web_safe",
+            return_value=(
+                _search_results(source_url, snippet=candidate_snippet),
+                "",
+            ),
+        ), patch(
+            "tuneagent.agent.tool_executor.fetch_web_safe",
+            return_value=(None, "HTTPError: 403 Forbidden"),
+        ):
+            result = engine.run_turn("请查询最新的登记数量是多少")
+
+        self.assertTrue(result.final_text.startswith("最可信候选："))
+        self.assertIn("12,345", result.final_text)
+        self.assertIn("证据边界", result.final_text)
+        self.assertIn(source_url, result.final_text)
+        self.assertNotIn("无法确定", result.final_text)
+        self.assertEqual(result.grounding_violations, ())
+        self.assertEqual(llm.calls, 3)
+
+    def test_undergraduate_status_does_not_become_no_degree(self) -> None:
+        llm = SequenceLLM(
+            lambda call_number, messages, tools: _completion(
+                "该人物没有学士学位。"
+            )
+        )
+        result = self._engine(llm).run_turn(
+            "该人物目前大一在读，应如何表述其学历状态？"
+        )
+
+        self.assertIn("本科在读（学士阶段）", result.final_text)
+        self.assertNotIn("没有学士学位", result.final_text)
         self.assertEqual(result.grounding_violations, ())
 
     def test_media_assets_are_traced_and_grounding_uses_all_candidates(
