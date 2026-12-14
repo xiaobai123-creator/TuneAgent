@@ -16,6 +16,7 @@ from unittest.mock import patch
 from tuneagent.harness import (
     HARNESS_AGENT_LIMITS,
     HARNESS_KEY_ENV,
+    HARNESS_TOOL_DEFINITIONS,
     HarnessTaskResult,
     HarnessToolExecutor,
     build_trace,
@@ -48,6 +49,26 @@ class HarnessArgumentTests(unittest.TestCase):
 
 
 class HarnessToolTests(unittest.TestCase):
+    def test_tool_definitions_are_limited_to_research_tools(self) -> None:
+        names = [
+            tool["function"]["name"]
+            for tool in HARNESS_TOOL_DEFINITIONS
+        ]
+
+        self.assertEqual(
+            names,
+            [
+                "read_file",
+                "write_file",
+                "list_files",
+                "web_search",
+                "web_fetch",
+            ],
+        )
+        self.assertNotIn("search_music", names)
+        self.assertNotIn("download_song", names)
+        self.assertNotIn("check_song_access", names)
+
     def test_file_tools_are_confined_to_workspace(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)

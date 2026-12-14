@@ -23,8 +23,9 @@ from tuneagent.agent.llm_client import (
 from tuneagent.agent.research import AgentLimits
 from tuneagent.agent.tool_executor import (
     MusicToolExecutor,
-    TOOL_DEFINITIONS,
     ToolExecutionResult,
+    WEB_FETCH_TOOL,
+    WEB_SEARCH_TOOL,
 )
 
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
@@ -111,7 +112,8 @@ HARNESS_TOOL_DEFINITIONS = [
     READ_FILE_TOOL,
     WRITE_FILE_TOOL,
     LIST_FILES_TOOL,
-    *TOOL_DEFINITIONS,
+    WEB_SEARCH_TOOL,
+    WEB_FETCH_TOOL,
 ]
 
 
