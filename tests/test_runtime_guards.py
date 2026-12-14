@@ -288,7 +288,7 @@ class RuntimeGuardTests(unittest.TestCase):
         ):
             result = engine.run_turn("请查询最新的登记数量是多少")
 
-        self.assertTrue(result.final_text.startswith("最可信候选："))
+        self.assertEqual(result.final_text.splitlines()[0], "12,345")
         self.assertIn("12,345", result.final_text)
         self.assertIn("证据边界", result.final_text)
         self.assertIn(source_url, result.final_text)

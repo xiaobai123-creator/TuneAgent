@@ -66,6 +66,10 @@ _FACT_SIGNAL = re.compile(
     r"\d|(?:[一二三四五六七八九十百千万亿]+)"
     r"(?:人|名|个|元|年|月|日|%|％)"
 )
+_CANDIDATE_NUMBER = re.compile(
+    r"(?<![\d.])(?:\d{1,3}(?:,\d{3})+|\d+(?:\.\d+)?)"
+    r"(?:\s?[%％])?(?![\d])"
+)
 _DEGREE_EVIDENCE = re.compile(
     r"(?:大一|本科|学士|大学)[^。！？\n]{0,8}在读"
     r"|在读[^。！？\n]{0,8}(?:本科|学士|大学)"
@@ -258,6 +262,8 @@ SYSTEM_PROMPT = """你是 TuneAgent，一个中文音乐搜索、下载与公开
      已有证据是否足以回答、还缺什么关键证据、下一次调用预期带来什么新信息；
    - 只有在存在明确未验证的高价值来源，或查询无结果/不相关需要调整查询时
      才继续；如果证据已足够，直接停止并回答；
+   - 如果搜索结果显示目标数据在特定 PDF、公告、统计表、调节表或其他具体
+     文档中，优先直接抓取该文档，不要先平均抓取多个新闻摘要页；
    - 同一规范化 URL 不重复抓取，完全相同查询不重复搜索；
    - 连续两次没有新增唯一来源或有效正文时系统会停止检索；达到调用次数、
      轮次或时间安全上限时系统也会停止，并要求你基于已有结果组织有限回答；
@@ -288,8 +294,9 @@ SYSTEM_PROMPT = """你是 TuneAgent，一个中文音乐搜索、下载与公开
     把不确定内容写成确定事实。
 12. 候选答案优先，不要把“证据不够硬”自动降级成“无法确定”：
     - 如果本轮工具结果中出现与问题直接相关的候选事实（数字、名称、日期、
-      身份、学历状态等），最终回答第一句先给出最可信候选值，再用一句话说明
-      证据边界；不要先写多段“无法确认”再给数字；
+      身份、学历状态等），最终回答第一句只写候选值本身（例如“21,477”），
+      第二句或末尾再说明证据边界；不要把“最可信候选：”或“无法确认”放在
+      第一句，也不要先写多段“无法确认”再给数字；
     - 候选值必须原样来自工具结果，不能自行补齐；引用 URL 必须是本轮工具
       返回的真实 URL；
     - 搜索摘要已有候选但正文抓取失败、正文不足或没有精确到日的快照，不代表
@@ -1492,6 +1499,23 @@ class AgentEngine:
             return final_text
         return _DEGREE_ABSENCE.sub("本科在读（学士阶段）", final_text)
 
+    @staticmethod
+    def _candidate_lead(sentence: str) -> str:
+        values = [
+            match.group(0).strip()
+            for match in _CANDIDATE_NUMBER.finditer(sentence)
+        ]
+        non_years = [
+            value
+            for value in values
+            if not re.fullmatch(r"(?:19|20)\d{2}", value)
+        ]
+        if non_years:
+            return non_years[-1]
+        if values:
+            return values[-1]
+        return sentence
+
     def _apply_answer_strategy(
         self,
         user_text: str,
@@ -1513,10 +1537,10 @@ class AgentEngine:
 
         if len(candidates) == 1:
             sentence, url = candidates[0]
-            answer = f"最可信候选：{sentence}（来源：{url}）"
+            answer = self._candidate_lead(sentence)
         else:
             answer = "主要候选：\n" + "\n".join(
-                f"- {sentence}（来源：{url}）"
+                f"- {self._candidate_lead(sentence)}（来源：{url}）"
                 for sentence, url in candidates
             )
         boundary = self._evidence_boundary_note(research, outcomes)
@@ -1566,9 +1590,10 @@ class AgentEngine:
             "必须做到：\n"
             "1. 明确区分哪些结论来自已读取正文，哪些仅来自搜索摘要；\n"
             "2. 如果工具结果中已有与问题直接相关的候选事实（数字、名称、日期、"
-            "身份、学历状态等），第一句先给出最可信候选，再用一句话说明证据"
-            "边界；不得因未读到正文、正文不足、抓取失败或没有精确到日的快照"
-            "而默认回答“无法确定”；\n"
+            "身份、学历状态等），第一句只写候选值本身，第二句或末尾再说明证据"
+            "边界；不得把“最可信候选：”或“无法确认”放在第一句，也不得因"
+            "未读到正文、正文不足、抓取失败或没有精确到日的快照而默认回答"
+            "“无法确定”；\n"
             "3. 候选值必须来自工具结果；多个候选冲突时列出主要候选及来源；\n"
             "4. “大一在读”表述为“本科在读（学士阶段）”，不得写成没有学位；\n"
             "5. 保留真实来源 URL；完全没有相关结果时才说明未找到；\n"

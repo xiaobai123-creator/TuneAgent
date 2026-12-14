@@ -442,7 +442,7 @@ class HarnessProtocolTests(unittest.TestCase):
         llm = BudgetLLM()
         self.assertEqual(HARNESS_AGENT_LIMITS.max_tool_rounds, 6)
         self.assertEqual(HARNESS_AGENT_LIMITS.max_web_searches, 3)
-        self.assertEqual(HARNESS_AGENT_LIMITS.max_web_fetches, 3)
+        self.assertEqual(HARNESS_AGENT_LIMITS.max_web_fetches, 4)
         self.assertTrue(HARNESS_AGENT_LIMITS.reserve_final_model_call)
 
         with tempfile.TemporaryDirectory() as tmp:
