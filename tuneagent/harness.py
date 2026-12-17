@@ -22,6 +22,7 @@ from tuneagent.agent.llm_client import (
 )
 from tuneagent.agent.research import AgentLimits
 from tuneagent.agent.tool_executor import (
+    INSPECT_IMAGE_TOOL,
     MusicToolExecutor,
     ToolExecutionResult,
     WEB_FETCH_TOOL,
@@ -47,6 +48,15 @@ HARNESS_AGENT_LIMITS = AgentLimits(
 
 _MARKDOWN_IMAGE = re.compile(r"!\[[^\]]*\]\((https?://[^)]+)\)")
 _MARKDOWN_LINK = re.compile(r"\[[^\]]*\]\((https?://[^)]+)\)")
+_EMBEDDED_IMAGE_DATA = re.compile(
+    r"(?i)data:image/[a-z0-9.+-]+;base64,[a-z0-9+/=]+"
+)
+_SENSITIVE_IMAGE_KEYS = {
+    "base64",
+    "data_uri",
+    "image_base64",
+    "image_data",
+}
 
 READ_FILE_TOOL = {
     "type": "function",
@@ -114,6 +124,7 @@ HARNESS_TOOL_DEFINITIONS = [
     LIST_FILES_TOOL,
     WEB_SEARCH_TOOL,
     WEB_FETCH_TOOL,
+    INSPECT_IMAGE_TOOL,
 ]
 
 
@@ -409,12 +420,19 @@ def _assert_harness_baseurl(client: Any, baseurl: str) -> None:
 
 def _trace_value(value: Any) -> Any:
     if isinstance(value, str):
-        return value[:MAX_TRACE_STRING]
+        return _EMBEDDED_IMAGE_DATA.sub(
+            "[REDACTED_IMAGE_DATA]",
+            value,
+        )[:MAX_TRACE_STRING]
     if isinstance(value, list):
         return [_trace_value(item) for item in value[:200]]
     if isinstance(value, Mapping):
         return {
-            str(key): _trace_value(item)
+            str(key): (
+                "[REDACTED_IMAGE_DATA]"
+                if str(key).casefold() in _SENSITIVE_IMAGE_KEYS
+                else _trace_value(item)
+            )
             for key, item in list(value.items())[:200]
         }
     return value
@@ -431,7 +449,11 @@ def _attachment_placeholder(value: str, counter: list[int]) -> str:
         counter[0] += 1
         return f"[附件 {counter[0]}]"
 
-    sanitized = _MARKDOWN_IMAGE.sub(image, value)
+    sanitized = _EMBEDDED_IMAGE_DATA.sub(
+        "[REDACTED_IMAGE_DATA]",
+        value,
+    )
+    sanitized = _MARKDOWN_IMAGE.sub(image, sanitized)
     return _MARKDOWN_LINK.sub(link, sanitized)
 
 
@@ -616,6 +638,10 @@ def main(argv: list[str] | None = None) -> int:
         return 0
     except Exception as error:
         message = f"{type(error).__name__}: {error}"
+        message = _EMBEDDED_IMAGE_DATA.sub(
+            "[REDACTED_IMAGE_DATA]",
+            message,
+        )
         try:
             if "args" in locals():
                 message = message.replace(str(args.key), "[REDACTED]")

@@ -30,6 +30,13 @@ _BLOCKED_LABELS = {
     "time_limit": "时间上限",
     "no_new_evidence": "连续无新增有效信息",
     "reserve_fetch": "为关键来源保留抓取",
+    "max_image_inspections": "图片读取次数上限",
+    "duplicate_image": "重复图片",
+    "image_not_relevant": "图片与问题无关",
+    "body_available": "正文已可回答",
+    "image_model_budget": "保留最终回答预算",
+    "invalid_image_url": "图片地址无效",
+    "invalid_question": "图片问题无效",
 }
 _MARKDOWN_LINK = re.compile(r"\[([^\]]+)\]\((?:https?://)?[^)]+\)")
 _MARKDOWN_CODE_FENCE = re.compile(r"```[^\n]*|```")
@@ -63,7 +70,7 @@ def _steps(trace: Iterable[Mapping[str, Any]] | None) -> list[Mapping[str, Any]]
 
 def has_web_research(trace: Iterable[Mapping[str, Any]] | None) -> bool:
     return any(
-        step.get("type") in {"web_search", "web_fetch"}
+        step.get("type") in {"web_search", "web_fetch", "inspect_image"}
         for step in _steps(trace)
     )
 
@@ -84,6 +91,21 @@ def _valid_content_count(trace: list[Mapping[str, Any]]) -> int:
         for step in trace
         if step.get("type") == "web_fetch"
         and step.get("valid_content") is True
+    )
+
+
+def _visual_evidence_count(trace: list[Mapping[str, Any]]) -> int:
+    stop = _stop_step(trace)
+    if stop is not None and isinstance(
+        stop.get("visual_evidence_count"),
+        int,
+    ):
+        return int(stop["visual_evidence_count"])
+    return sum(
+        1
+        for step in trace
+        if step.get("type") == "inspect_image"
+        and step.get("outcome") == "success"
     )
 
 
@@ -205,6 +227,20 @@ def compact_step_line(step: Mapping[str, Any]) -> str:
                 "失败",
             )
         return f"[{number}] 读取《{label}》 · {outcome}"
+    if step_type == "inspect_image":
+        url = _short(
+            step.get("final_url") or step.get("url"),
+            100,
+        )
+        label = url or "未命名图片"
+        if step.get("blocked"):
+            outcome = _blocked_label(step)
+        else:
+            outcome = _OUTCOME_LABELS.get(
+                str(step.get("outcome") or ""),
+                "失败",
+            )
+        return f"[{number}] 理解图片《{label}》 · {outcome}"
     return ""
 
 
@@ -217,9 +253,19 @@ def trace_summary(
     if not has_web_research(steps):
         return ""
     valid = _valid_content_count(steps)
+    visual = _visual_evidence_count(steps)
     elapsed = _elapsed_text(steps)
-    if valid:
+    if valid and visual:
+        summary = (
+            f"检索完成：阅读 {valid} 篇正文 · 理解 {visual} 张图片"
+            f" · 用时 {elapsed}。"
+        )
+    elif valid:
         summary = f"检索完成：阅读 {valid} 篇正文 · 用时 {elapsed}。"
+    elif visual:
+        summary = (
+            f"检索完成：理解 {visual} 张图片 · 用时 {elapsed}。"
+        )
     else:
         summary = f"检索完成：未获得有效正文 · 用时 {elapsed}。"
     if hint:
@@ -280,6 +326,34 @@ def trace_lines(trace: Iterable[Mapping[str, Any]] | None) -> list[str]:
             lines.append(detail)
             if url:
                 lines.append(f"    链接：{url}")
+        elif step_type == "inspect_image":
+            url = _short(
+                step.get("final_url") or step.get("url"),
+                120,
+            )
+            if step.get("blocked"):
+                lines.append(
+                    f"[{number}] 理解图片《{url or '未命名图片'}》 · "
+                    f"{_blocked_label(step)}"
+                )
+                continue
+            outcome = _OUTCOME_LABELS.get(
+                str(step.get("outcome") or ""),
+                "未知",
+            )
+            detail = (
+                f"[{number}] 理解图片《{url or '未命名图片'}》 · "
+                f"{outcome}"
+            )
+            confidence = step.get("confidence")
+            if isinstance(confidence, (int, float)):
+                detail += f" · 置信度 {float(confidence):.2f}"
+            error = str(step.get("error") or "").strip()
+            if error:
+                detail += f" · {_short(error, 100)}"
+            lines.append(detail)
+            if url:
+                lines.append(f"    图片：{url}")
         elif step_type == "stop":
             lines.append(
                 f"停止：{_short(step.get('message'), 120)}"
@@ -372,6 +446,29 @@ def trace_markdown(trace: Iterable[Mapping[str, Any]] | None) -> str:
             lines.append(detail)
             if url:
                 lines.append(f"   - 链接：{_short(url, 80)}")
+        elif step_type == "inspect_image":
+            url = _safe_url(
+                step.get("final_url") or step.get("url")
+            )
+            label = _short(url, 80) or "未命名图片"
+            if step.get("blocked"):
+                lines.append(
+                    f"{number}. **理解图片** {label} · "
+                    f"{_blocked_label(step)}"
+                )
+                continue
+            outcome = _OUTCOME_LABELS.get(
+                str(step.get("outcome") or ""),
+                "未知",
+            )
+            detail = f"{number}. **理解图片** {label} · {outcome}"
+            confidence = step.get("confidence")
+            if isinstance(confidence, (int, float)):
+                detail += f" · 置信度 {float(confidence):.2f}"
+            error = str(step.get("error") or "").strip()
+            if error:
+                detail += f" · {_markdown_text(_short(error, 100))}"
+            lines.append(detail)
         elif step_type == "stop":
             message = _markdown_text(step.get("message"))
             lines.append("")

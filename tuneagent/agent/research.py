@@ -22,6 +22,7 @@ class AgentLimits:
     max_web_searches: int = 6
     max_web_fetches: int = 6
     max_key_source_fetch_attempts: int = 3
+    max_image_inspections: int = 1
     reserve_final_model_call: bool = False
     max_turn_seconds: float = 90.0
     soft_search_budget: int = 2
@@ -334,6 +335,10 @@ class WebResearchState:
     attempted_urls: list[str] = field(default_factory=list)
     valid_content_count: int = 0
     valid_artifact_count: int = 0
+    visual_evidence_count: int = 0
+    image_inspection_calls: int = 0
+    main_model_calls: int = 0
+    vision_model_calls: int = 0
     search_result_count: int = 0
     search_no_result_count: int = 0
     search_failure_count: int = 0
@@ -343,12 +348,18 @@ class WebResearchState:
     stop_reason: str = ""
     known_url_sources: dict[str, set[str]] = field(default_factory=dict)
     key_source_urls: dict[str, str] = field(default_factory=dict)
+    image_candidate_urls: dict[str, str] = field(default_factory=dict)
+    visual_evidence_urls: list[str] = field(default_factory=list)
     last_search_outcome: str = ""
     last_fetch_outcome: str = ""
     last_navigation_kind: str = ""
     last_target_date_present: bool | None = None
     tool_rounds_remaining: int | None = None
     _fetch_succeeded: set[str] = field(default_factory=set, repr=False)
+    _inspected_image_urls: set[str] = field(
+        default_factory=set,
+        repr=False,
+    )
     _search_keys: set[str] = field(default_factory=set, repr=False)
     _fetch_attempts: dict[str, int] = field(default_factory=dict, repr=False)
     _finished: bool = field(default=False, repr=False)
@@ -414,6 +425,50 @@ class WebResearchState:
         normalized = normalize_research_url(url)
         if normalized:
             self._fetch_succeeded.add(normalized)
+
+    def register_model_call(self) -> None:
+        self.main_model_calls += 1
+
+    def register_vision_model_call(self) -> None:
+        self.vision_model_calls += 1
+
+    def total_model_calls(self) -> int:
+        return self.main_model_calls + self.vision_model_calls
+
+    def image_inspection_limit_reason(self, url: str) -> str:
+        if self.image_inspection_calls >= max(
+            1,
+            self.limits.max_image_inspections,
+        ):
+            return "max_image_inspections"
+        normalized = normalize_research_url(url) or str(url or "").strip()
+        if normalized and normalized in self._inspected_image_urls:
+            return "duplicate_image"
+        return ""
+
+    def observe_image_candidate(self, url: str, source: str) -> None:
+        normalized = normalize_research_url(url) or str(url or "").strip()
+        if normalized and normalized not in self.image_candidate_urls:
+            self.image_candidate_urls[normalized] = source
+
+    def register_image_inspection_attempt(self, url: str) -> None:
+        self.image_inspection_calls += 1
+        normalized = normalize_research_url(url) or str(url or "").strip()
+        if normalized:
+            self._inspected_image_urls.add(normalized)
+
+    def observe_image_inspection(
+        self,
+        *,
+        ok: bool,
+        url: str,
+    ) -> None:
+        if not ok:
+            return
+        self.visual_evidence_count += 1
+        normalized = normalize_research_url(url) or str(url or "").strip()
+        if normalized and normalized not in self.visual_evidence_urls:
+            self.visual_evidence_urls.append(normalized)
 
     def pending_key_source_urls(self) -> list[str]:
         """Return unread key sources that still have retry capacity."""
@@ -678,6 +733,13 @@ class WebResearchState:
             "fetch_calls": self.fetch_calls,
             "valid_content_count": self.valid_content_count,
             "valid_artifact_count": self.valid_artifact_count,
+            "visual_evidence_count": self.visual_evidence_count,
+            "image_inspection_calls": self.image_inspection_calls,
+            "main_model_calls": self.main_model_calls,
+            "vision_model_calls": self.vision_model_calls,
+            "total_model_calls": self.total_model_calls(),
+            "visual_evidence_urls": list(self.visual_evidence_urls[:3]),
+            "image_candidate_count": len(self.image_candidate_urls),
             "unique_result_urls": len(self.known_url_sources),
             "key_sources_remaining": pending_keys[:3],
             "last_search_outcome": self.last_search_outcome,
@@ -710,6 +772,9 @@ class WebResearchState:
                 "fetch_calls": self.fetch_calls,
                 "valid_content_count": self.valid_content_count,
                 "valid_artifact_count": self.valid_artifact_count,
+                "visual_evidence_count": self.visual_evidence_count,
+                "image_inspection_calls": self.image_inspection_calls,
+                "vision_model_calls": self.vision_model_calls,
                 "no_new_evidence_streak": self.no_new_evidence_streak,
                 "elapsed_ms": self.elapsed_ms(),
             }

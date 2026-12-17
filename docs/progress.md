@@ -19,12 +19,11 @@
 
 ## 当前阶段
 
-- 阶段：阶段 1“抓取与预算修复”已完成本地实现和回归测试，现行 Harness
-  模型调用上限保持不变；下一步待用户确认后提交，并结合平台评判/轨迹决定
-  是否重跑。
-- 本轮修复前代码基线：`a7eeed9`（fix: restrict harness to research tools）；
-  阶段 1 开始前全量测试为 **242 passed**；阶段 1 完成后全量测试为
-  **250 passed, 75 subtests passed**。
+- 阶段：在已提交的 `47e2e6d`（阶段 1“抓取与预算修复”）基础上，图片证据
+  理解能力 `inspect_image` 已完成本地实现、回归测试和真实 Harness 小图
+  预检；尚未提交。现有搜索、抓取和 Harness 提交协议未改。
+- 本轮开始前全量测试为 **250 passed, 75 subtests passed**；图片证据能力
+  完成后全量测试为 **269 passed, 90 subtests passed**。
 - 2026-12-14 已完成 Harness Bench 3072 新版协议适配，当前全量测试为
   **239 passed**。
 - 用户已在 3072 平台重新登录成功，参赛 ID 仍为 `HB-36FF1`，设备已绑定
@@ -137,6 +136,27 @@
 - 新增通用回归覆盖：官方页两次失败后第三次读通、关键来源抓取额度/末轮
   预留、当前页缺目标日期后转归档页、分页/日期导航不累计无新增、搜索无
   结果与有来源但抓取失败区分。当前全量测试为 **250 passed**。
+
+### 图片证据理解（`inspect_image`）
+
+- 新增受控 `inspect_image(url, question?)`：复用当前 `LLMClient`（Harness
+  中即 `--baseurl` 与临时 key），通过 OpenAI `image_url` 内容项做视觉读取；
+  `max_tokens >= 512`、`temperature=0`，只取
+  `choices[0].message.content`，忽略 `reasoning_content`。
+- 本地图片抓取复用现有 URL/DNS/私网/重定向校验；仅允许 PNG/JPEG/WebP/GIF，
+  限制原始图片 4 MiB 与 base64 data URI 6 MiB；base64 和 key 不进入工具
+  结果、trace、日志、`hb_result` 或最终答案。
+- 成功结果返回 `ok`、`image_url`、`answer`、`evidence_type=visual`、
+  `confidence`；不改变 `valid_content_count`，独立累计
+  `visual_evidence_count`。grounding 已放行成功图片 URL。
+- `inspect_image` 计入 Harness 现有 6 次模型请求总上限，每题默认最多 1 次；
+  非图片意图、无当前轮来源、正文已可回答或预算不足时会阻止视觉调用。
+- 2026-12-17 通过 Harness 预检以真实临时凭据执行公开小图测试
+  `https://placehold.co/600x200/png?text=VISION-7391`：实际模型调用
+  `inspect_image`，正确读到 `VISION-7391`，工具返回
+  `evidence_type=visual`、`visual_evidence_count=1`；trace 中无 base64、
+  PNG base64 前缀或临时 key。探测脚本完成后主动失败退出，**未创建正式
+  跑分**；现有 3072 正式成绩未受影响。
 
 3071 的 7 份正式轨迹目前仍未找到。已检查的范围里只看到两个
 `harness-smoke-*` 冒烟目录，不能把它们当作正式成绩证据。3072 第二轮

@@ -17,6 +17,16 @@ PROJECT_ROOT = Path(__file__).resolve().parents[2]
 DEFAULT_CONFIG_PATH = PROJECT_ROOT / "config" / "llm_models.toml"
 DEFAULT_TIMEOUT_SECONDS = 30.0
 ERROR_DETAIL_LIMIT = 4000
+VISION_MAX_TOKENS = 512
+MAX_VISION_IMAGE_REFERENCE_CHARS = 6 * 1024 * 1024
+VISION_SYSTEM_PROMPT = (
+    "你是图像证据读取器。只报告图片中实际可见的内容，不得补充图片里"
+    "没有提供的信息。遇到曲线图时，先准确读取图例、坐标轴名称、刻度和"
+    "单位，再比较整数点的位置或数值。无法辨认时必须明确写出“无法辨认”，"
+    "不得猜测或编造。只输出一个 JSON 对象，格式为"
+    ' {"answer":"图片中实际可见的答案","confidence":0.0}；'
+    "confidence 必须是 0 到 1 之间的数字。"
+)
 
 
 @dataclass(frozen=True, slots=True)
@@ -204,6 +214,11 @@ def _safe_error_detail(error: Exception, api_key: str = "") -> str:
     if api_key:
         detail = detail.replace(api_key, "[REDACTED]")
     detail = re.sub(
+        r"(?i)data:image/[a-z0-9.+-]+;base64,[a-z0-9+/=]+",
+        "[REDACTED_IMAGE_DATA]",
+        detail,
+    )
+    detail = re.sub(
         r"(?i)(authorization\s*:\s*)(?:bearer\s+)?[^\s,;]+",
         r"\1[REDACTED]",
         detail,
@@ -383,6 +398,123 @@ class LLMClient:
             failures,
             status_codes=tuple(dict.fromkeys(status_codes)),
         )
+
+    def complete_vision(
+        self,
+        image_reference: str,
+        question: str = "",
+        *,
+        max_tokens: int = VISION_MAX_TOKENS,
+        temperature: float = 0.0,
+    ) -> LLMCompletion:
+        """Read one image using the active model's OpenAI image_url format.
+
+        Only ``choices[0].message.content`` is used. Provider-specific
+        reasoning fields are intentionally ignored.
+        """
+
+        if not self.has_any_api_key():
+            raise LLMNoModelsError("没有配置可用的模型 API Key")
+        if not isinstance(image_reference, str) or not image_reference.strip():
+            raise LLMClientError("视觉输入图片地址不能为空")
+        if len(image_reference) > MAX_VISION_IMAGE_REFERENCE_CHARS:
+            raise LLMClientError(
+                "视觉输入内容超过大小上限："
+                f"{MAX_VISION_IMAGE_REFERENCE_CHARS} 字符"
+            )
+        question_text = (
+            question.strip()
+            if isinstance(question, str) and question.strip()
+            else "请读取图片中与当前问题直接相关的可见内容。"
+        )
+        messages = [
+            {"role": "system", "content": VISION_SYSTEM_PROMPT},
+            {
+                "role": "user",
+                "content": [
+                    {"type": "text", "text": question_text},
+                    {
+                        "type": "image_url",
+                        "image_url": {"url": image_reference.strip()},
+                    },
+                ],
+            },
+        ]
+
+        original = self.current_model
+        ordered = [
+            self.current_model,
+            *(
+                model
+                for model in self.models
+                if model.name != self.current_model.name
+            ),
+        ]
+        failures: list[str] = []
+        status_codes: list[int] = []
+
+        for model in ordered:
+            api_key = self._api_key(model)
+            if not api_key:
+                failures.append(f"{model.name}: 缺少 {model.api_key_env}")
+                continue
+            try:
+                client = self._clients.get(model.name)
+                if client is None:
+                    client = self.client_factory(model, api_key)
+                    self._clients[model.name] = client
+                response = client.chat.completions.create(
+                    model=model.model,
+                    messages=messages,
+                    max_tokens=max(VISION_MAX_TOKENS, int(max_tokens)),
+                    temperature=float(temperature),
+                )
+                content = self._parse_vision_content(response)
+            except Exception as error:
+                status_code = _error_status_code(error)
+                if status_code is not None:
+                    status_codes.append(status_code)
+                error_type = type(error).__name__
+                detail = _safe_error_detail(error, api_key)
+                status_text = f"HTTP {status_code} / " if status_code else ""
+                failures.append(
+                    f"{model.name} 视觉请求失败（{status_text}"
+                    f"{error_type}）：{detail}"
+                )
+                if not _is_failover_error(error):
+                    raise LLMClientError(
+                        failures[-1],
+                        status_code=status_code,
+                        error_type=error_type,
+                    ) from error
+                continue
+
+            selected_index = self.models.index(model)
+            if selected_index != self.active_index:
+                self.active_index = selected_index
+            return LLMCompletion(
+                content=content,
+                tool_calls=(),
+                model_name=model.name,
+            )
+
+        raise AllModelsFailedError(
+            failures or [f"{original.name}: 视觉请求失败"],
+            status_codes=tuple(dict.fromkeys(status_codes)),
+        )
+
+    @staticmethod
+    def _parse_vision_content(response: Any) -> str:
+        choices = getattr(response, "choices", None)
+        if not choices:
+            raise ValueError("视觉响应缺少 choices")
+        message = getattr(choices[0], "message", None)
+        if message is None:
+            raise ValueError("视觉响应缺少 message")
+        content = getattr(message, "content", "")
+        if not isinstance(content, str) or not content.strip():
+            raise ValueError("视觉响应缺少 choices[0].message.content")
+        return content.strip()
 
     @staticmethod
     def _parse_completion(response: Any, model: ModelConfig) -> LLMCompletion:

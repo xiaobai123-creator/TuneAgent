@@ -6,6 +6,34 @@ import re
 from dataclasses import dataclass
 
 _HTTP_URL = re.compile(r"https?://[^\s<>()]+", re.IGNORECASE)
+_IMAGE_URL_PATH = re.compile(
+    r"\.(?:png|jpe?g|webp|gif)(?:$|[?#])",
+    re.IGNORECASE,
+)
+_IMAGE_INTENT_TERMS = (
+    "图片",
+    "图像",
+    "截图",
+    "图表",
+    "曲线图",
+    "折线图",
+    "柱状图",
+    "条形图",
+    "饼图",
+    "榜单图",
+    "头像",
+    "海报",
+    "照片",
+    "这张图",
+    "这幅图",
+    "看图",
+    "图中的",
+    "图里",
+)
+_IMAGE_INTENT_EN = re.compile(
+    r"\b(?:gif|image|photo|screenshot|chart|graph|plot|diagram)\b",
+    re.IGNORECASE,
+)
 _PURE_CHAT = re.compile(
     r"^(?:你好|您好|嗨|hi|hello|谢谢|多谢|感谢|好的|收到|再见|bye)"
     r"[\s!！。,.，?？~～]*$",
@@ -73,6 +101,26 @@ def extract_user_urls(user_text: str) -> tuple[str, ...]:
         if url and url not in values:
             values.append(url)
     return tuple(values)
+
+
+def looks_like_image_url(value: str) -> bool:
+    """Return whether the URL path names one of the supported image types."""
+
+    return bool(_IMAGE_URL_PATH.search(str(value or "").strip()))
+
+
+def detect_image_intent(user_text: str) -> bool:
+    """Return whether the user explicitly asks for image-based evidence."""
+
+    text = " ".join(str(user_text or "").split())
+    if not text:
+        return False
+    folded = text.casefold()
+    if any(term.casefold() in folded for term in _IMAGE_INTENT_TERMS):
+        return True
+    if _IMAGE_INTENT_EN.search(text):
+        return True
+    return any(looks_like_image_url(url) for url in extract_user_urls(text))
 
 
 def detect_web_intent(user_text: str) -> WebIntent:

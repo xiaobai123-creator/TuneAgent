@@ -84,6 +84,13 @@ def _trace_urls(trace: Iterable[Mapping[str, Any]] | None) -> set[str]:
                 normalized = _normalize_url(value)
                 if normalized:
                     urls.add(normalized)
+        elif step_type == "inspect_image":
+            if step.get("outcome") != "success":
+                continue
+            for key in ("final_url", "url"):
+                normalized = _normalize_url(step.get(key))
+                if normalized:
+                    urls.add(normalized)
     return urls
 
 

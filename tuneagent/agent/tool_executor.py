@@ -148,6 +148,41 @@ WEB_FETCH_TOOL = {
     },
 }
 
+INSPECT_IMAGE_TOOL = {
+    "type": "function",
+    "function": {
+        "name": "inspect_image",
+        "description": (
+            "读取本轮问题直接相关的一张公开图片（PNG/JPEG/WebP/GIF），"
+            "提取图片中实际可见的证据。仅用于用户明确询问图片/GIF/图表/"
+            "截图，或网页正文缺少关键字段且该图片高度相关的情形；网页"
+            "正文已经能回答时不要调用。每题最多调用 1 次。返回内容不得"
+            "包含图片二进制或 base64。"
+        ),
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "url": {
+                    "type": "string",
+                    "description": (
+                        "与本轮问题直接相关的 http/https 图片地址；可来自"
+                        "用户消息、web_search 图片结果或 web_fetch 媒体候选。"
+                    ),
+                },
+                "question": {
+                    "type": "string",
+                    "description": (
+                        "希望从图片中核实的可见内容或关键字段；省略时使用"
+                        "当前用户问题。"
+                    ),
+                },
+            },
+            "required": ["url"],
+            "additionalProperties": False,
+        },
+    },
+}
+
 DOWNLOAD_TOOL = {
     "type": "function",
     "function": {
@@ -202,6 +237,7 @@ TOOL_DEFINITIONS = [
     CHECK_SONG_ACCESS_TOOL,
     WEB_SEARCH_TOOL,
     WEB_FETCH_TOOL,
+    INSPECT_IMAGE_TOOL,
     DOWNLOAD_TOOL,
 ]
 

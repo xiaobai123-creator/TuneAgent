@@ -64,13 +64,14 @@ TuneAgent 要解决两件事：
 
 | 模块 | 职责 |
 | --- | --- |
-| `tuneagent/agent/engine.py` | Agent 多轮循环：组织消息、调用模型、执行工具、发出事件；执行检索意图门与最终答案 grounding |
-| `tuneagent/agent/web_intent.py` | 确定性识别实时、新闻、梗、出处、图片/GIF、链接和显式 URL 请求 |
-| `tuneagent/agent/grounding.py` | 从回答提取 URL，核对当前轮和会话历史中的工具 URL，并检查无正文证据声明 |
-| `tuneagent/agent/research.py` | 单次请求隔离的 `WebResearchState`、集中安全限额、软预算提示、去重和结构化检索轨迹 |
+| `tuneagent/agent/engine.py` | Agent 多轮循环：组织消息、调用模型、执行工具、发出事件；执行检索意图门、视觉调用预算与最终答案 grounding |
+| `tuneagent/agent/image_inspect.py` | 受控图片抓取、类型/大小/base64 校验、视觉答案解析与错误脱敏 |
+| `tuneagent/agent/web_intent.py` | 确定性识别实时、新闻、梗、出处、图片/GIF/截图、链接和显式 URL 请求 |
+| `tuneagent/agent/grounding.py` | 从回答提取 URL，核对当前轮和会话历史中的工具 URL（含成功图片证据），并检查无正文证据声明 |
+| `tuneagent/agent/research.py` | 单次请求隔离的 `WebResearchState`、集中安全限额、软预算提示、去重、视觉证据计数和结构化检索轨迹 |
 | `tuneagent/agent/session_view.py` | 与 Rich 无关的 trace 摘要、中文步骤、Markdown 渲染、回答预览和 CLI 会话历史 |
-| `tuneagent/agent/llm_client.py` | OpenAI 兼容客户端，默认锁定 `deepseek-flash`，工具调用解析 |
-| `tuneagent/agent/tool_executor.py` | 工具定义、参数校验、音乐搜索/网页搜索/正文抓取/下载执行 |
+| `tuneagent/agent/llm_client.py` | OpenAI 兼容客户端，默认锁定 `deepseek-flash`，工具调用解析和 `image_url` 视觉请求 |
+| `tuneagent/agent/tool_executor.py` | 工具定义、参数校验、音乐搜索/网页搜索/正文抓取/图片理解/下载执行 |
 | `tuneagent/agent/events.py` | 与展示层无关的事件对象（文本、工具开始/结束、错误等） |
 | `tuneagent/harness.py` | Harness Bench 单题 headless 适配、文件工具、JSONL trace 和结果协议 |
 | `tuneagent/agent/intent_parser.py` | 离线规则解析，例如“国风 按热度 前15” |
@@ -186,6 +187,27 @@ TuneAgent 要解决两件事：
 仍返回 `tool_calls`，不再执行工具，直接使用已有结果摘要兜底。模型不可用时
 也直接使用结构化摘要。兜底与最终回答都会区分“已读正文节选”和“仅搜索
 摘要”，并保留真实来源链接。
+
+### 图片证据理解
+
+`inspect_image(url, question?)` 是受控视觉证据工具，使用当前 `LLMClient`
+已配置的模型、`base_url` 和 API key；在 Harness 中即平台下发的
+`--baseurl` 与临时 key。请求采用 OpenAI `image_url` 内容项，默认把本地
+抓取并校验后的图片编码为 data URI 发送，`max_tokens >= 512`、
+`temperature=0`，且只读取 `choices[0].message.content`，不把
+`reasoning_content` 带入工具结果或最终答案。
+
+- 图片 URL 复用 `web_fetch` 的 URL/DNS/私网/重定向校验；仅接受
+  PNG/JPEG/WebP/GIF，并校验响应类型与文件魔数。
+- 原始图片上限 4 MiB、base64 data URI 上限 6 MiB；错误详情、trace、
+  `hb_result` 和最终答案不保存 base64 或临时 key。
+- 成功结果返回 `ok`、`image_url`、`answer`、`evidence_type=visual` 和
+  `confidence`；`valid_content_count` 不变，另计
+  `visual_evidence_count` 与 `vision_model_calls`。
+- `inspect_image` 只在用户有图片/GIF/图表/截图意图，或网页正文缺少关键
+  字段且正文返回的媒体候选高度相关时触发；每题默认最多 1 次。视觉模型
+  请求也计入 Harness 现有 6 次模型请求总上限，不增加总预算。
+- 成功的图片 URL 被 grounding 放行，并可在回答中作为视觉证据来源引用。
 
 `web_fetch` 的边界：
 

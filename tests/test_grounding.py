@@ -151,6 +151,35 @@ class GroundingTests(unittest.TestCase):
             (),
         )
 
+    def test_grounding_allows_successful_image_evidence_url(self) -> None:
+        trace = [
+            {
+                "type": "inspect_image",
+                "step": 1,
+                "url": "https://example.com/chart.png",
+                "final_url": "https://example.com/chart.png",
+                "outcome": "success",
+                "evidence_type": "visual",
+            },
+            {
+                "type": "stop",
+                "step": 2,
+                "valid_content_count": 0,
+                "visual_evidence_count": 1,
+            },
+        ]
+
+        self.assertEqual(
+            check_grounded(
+                "图中文字为 VISION-7391。"
+                "来源：https://example.com/chart.png",
+                trace,
+                "读取这张图片",
+            ),
+            (),
+        )
+        self.assertEqual(valid_content_count_from_trace(trace), 0)
+
 
 if __name__ == "__main__":
     unittest.main()

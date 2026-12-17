@@ -77,6 +77,35 @@ class TraceViewTests(unittest.TestCase):
         self.assertNotIn("阅读 0 篇正文", summary)
         self.assertIn("/trace", summary)
 
+    def test_summary_and_trace_render_visual_evidence(self) -> None:
+        trace = [
+            {
+                "type": "inspect_image",
+                "step": 1,
+                "url": "https://example.com/chart.png",
+                "final_url": "https://example.com/chart.png",
+                "outcome": "success",
+                "confidence": 0.93,
+                "evidence_type": "visual",
+            },
+            {
+                "type": "stop",
+                "step": 2,
+                "valid_content_count": 0,
+                "visual_evidence_count": 1,
+                "elapsed_ms": 1000,
+            },
+        ]
+
+        summary = trace_summary(trace)
+        compact = compact_step_line(trace[0])
+        rendered = "\n".join(trace_lines(trace))
+
+        self.assertIn("理解 1 张图片", summary)
+        self.assertIn("理解图片", compact)
+        self.assertIn("置信度 0.93", rendered)
+        self.assertIn("https://example.com/chart.png", rendered)
+
     def test_summary_is_empty_without_web_steps(self) -> None:
         self.assertEqual(trace_summary([]), "")
         self.assertFalse(has_web_research([]))

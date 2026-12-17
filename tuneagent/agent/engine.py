@@ -15,6 +15,11 @@ from tuneagent.agent.grounding import (
     extract_urls,
 )
 from tuneagent.agent.intent_parser import IntentParseError, parse_intent
+from tuneagent.agent.image_inspect import (
+    DEFAULT_VISION_REQUEST_MODE,
+    SUPPORTED_IMAGE_CONTENT_TYPES,
+    inspect_image_evidence,
+)
 from tuneagent.agent.llm_client import (
     AllModelsFailedError,
     LLMClient,
@@ -34,7 +39,12 @@ from tuneagent.agent.tool_executor import (
     MusicToolExecutor,
     SearchToolResult,
 )
-from tuneagent.agent.web_intent import detect_web_intent
+from tuneagent.agent.web_intent import (
+    detect_image_intent,
+    detect_web_intent,
+    extract_user_urls,
+    looks_like_image_url,
+)
 
 EventSink = Callable[[AgentEvent], None]
 ConfirmationHandler = Callable[[int], bool]
@@ -48,6 +58,8 @@ _OFFLINE_WEB_PATTERN = re.compile(
     re.IGNORECASE,
 )
 _WEB_TOOL_NAMES = {"web_search", "web_fetch"}
+_IMAGE_TOOL_NAME = "inspect_image"
+_RESEARCH_TOOL_NAMES = _WEB_TOOL_NAMES | {_IMAGE_TOOL_NAME}
 _MAX_TRACE_CANDIDATES = 10
 _FINAL_EXCERPT_CHARS = 400
 _MAX_HISTORY_MESSAGES = 40
@@ -385,6 +397,18 @@ SYSTEM_PROMPT = """你是 TuneAgent，一个中文音乐搜索、下载与公开
     未验证候选写成“已确认可访问”或“已下载”。直接媒体 URL 请求返回
     artifact.verified=true 时可作为已验证交付物；没有验证成功的媒体时，
     如实说明只能提供候选页面。
+14. inspect_image 只用于读取与当前问题直接相关的一张公开图片
+    （PNG/JPEG/WebP/GIF），每题最多 1 次：
+    - 仅当用户明确询问图片/GIF/图表/截图，或网页正文缺少关键字段且该图片
+      高度相关时调用；网页正文已经能回答时不得调用；
+    - 图片 URL 必须来自用户消息或本轮 web_search/web_fetch 返回的候选，
+      不得猜测或编造；
+    - 只能依据工具返回的 answer 和 confidence 陈述图片实际可见内容，不得把
+      reasoning_content 或隐藏推理写进回答；
+    - 曲线图先读取图例、坐标轴、刻度和单位，再比较整数点；不能辨认时明确
+      说“无法辨认”，不得补图或编造；
+    - 引用图片证据时保留 image_url，并说明结论来自图片，不要把图片证据
+      冒充网页正文。
 """
 
 
@@ -480,10 +504,14 @@ class AgentEngine:
             return AgentTurnResult(final_text=result, events=tuple(events))
 
         self.messages.append({"role": "user", "content": normalized_text})
+        image_intent = detect_image_intent(normalized_text)
         research = WebResearchState(
             limits=self.limits,
             goal=normalized_text,
         )
+        for user_url in extract_user_urls(normalized_text):
+            if image_intent or looks_like_image_url(user_url):
+                research.observe_image_candidate(user_url, "user")
         tool_outcomes: list[tuple[str, dict[str, Any]]] = []
         web_intent = detect_web_intent(normalized_text)
         web_gate_triggered = False
@@ -495,13 +523,13 @@ class AgentEngine:
         )
 
         for _round in range(self.limits.max_tool_rounds):
-            research.tool_rounds_remaining = max(
-                0,
-                tool_round_budget - _round - 1,
-            )
             if (
                 self.limits.reserve_final_model_call
-                and _round >= self.limits.max_tool_rounds - 1
+                and (
+                    _round >= self.limits.max_tool_rounds - 1
+                    or research.total_model_calls()
+                    >= self.limits.max_tool_rounds - 1
+                )
             ):
                 text, grounding_violations = self._finalize_turn(
                     research,
@@ -540,6 +568,11 @@ class AgentEngine:
                     grounding_violations=grounding_violations,
                 )
 
+            research.register_model_call()
+            research.tool_rounds_remaining = max(
+                0,
+                tool_round_budget - research.total_model_calls(),
+            )
             try:
                 completion = self._complete_with_recovery(
                     self.tool_definitions,
@@ -599,7 +632,7 @@ class AgentEngine:
 
             if completion.tool_calls:
                 if any(
-                    call.name in _WEB_TOOL_NAMES
+                    call.name in _RESEARCH_TOOL_NAMES
                     for call in completion.tool_calls
                 ):
                     web_tool_called = True
@@ -639,6 +672,8 @@ class AgentEngine:
                         media_intent=(
                             "artifact" in web_intent.categories
                         ),
+                        user_text=normalized_text,
+                        image_intent=image_intent,
                     )
                     tool_outcomes.append((call.name, content))
                     self.messages.append(
@@ -815,6 +850,8 @@ class AgentEngine:
         continue_reason: str,
         *,
         media_intent: bool = False,
+        user_text: str = "",
+        image_intent: bool = False,
     ) -> dict[str, Any]:
         try:
             arguments = json.loads(call.arguments_json)
@@ -828,6 +865,16 @@ class AgentEngine:
             }
             emit(EventKind.ERROR, f"工具参数解析失败：{error}")
             return content
+
+        if call.name == _IMAGE_TOOL_NAME:
+            return self._execute_inspect_image(
+                arguments,
+                research,
+                emit,
+                continue_reason,
+                user_text=user_text,
+                image_intent=image_intent,
+            )
 
         blocked_reason, blocked_code = self._blocked_web_call(
             call.name,
@@ -946,6 +993,215 @@ class AgentEngine:
             )
         content["research"] = research.budget_context()
         return content
+
+    def _execute_inspect_image(
+        self,
+        arguments: Mapping[str, Any],
+        research: WebResearchState,
+        emit: Callable[..., None],
+        continue_reason: str,
+        *,
+        user_text: str,
+        image_intent: bool,
+    ) -> dict[str, Any]:
+        raw_url = arguments.get("url")
+        raw_question = arguments.get("question", "")
+        if not isinstance(raw_url, str) or not raw_url.strip():
+            reason = "inspect_image.url 必须是非空字符串"
+            return self._blocked_inspect_image_result(
+                "",
+                reason,
+                "invalid_image_url",
+                research,
+                emit,
+                continue_reason,
+            )
+        if raw_question is None:
+            raw_question = ""
+        if not isinstance(raw_question, str):
+            reason = "inspect_image.question 必须是字符串"
+            return self._blocked_inspect_image_result(
+                raw_url.strip(),
+                reason,
+                "invalid_question",
+                research,
+                emit,
+                continue_reason,
+            )
+        url = raw_url.strip()
+        question = raw_question.strip() or user_text.strip()
+        normalized = normalize_research_url(url)
+        if not normalized:
+            return self._blocked_inspect_image_result(
+                url,
+                "图片 URL 必须是合法的 http/https 地址",
+                "invalid_image_url",
+                research,
+                emit,
+                continue_reason,
+            )
+        if research.time_exceeded():
+            research.set_stop_reason("time_limit")
+            return self._blocked_inspect_image_result(
+                url,
+                "已达到本轮检索时间安全上限，停止继续调用工具",
+                "time_limit",
+                research,
+                emit,
+                continue_reason,
+            )
+        if research.stop_reason:
+            return self._blocked_inspect_image_result(
+                url,
+                "检索已停止："
+                + stop_reason_message(research.stop_reason),
+                research.stop_reason,
+                research,
+                emit,
+                continue_reason,
+            )
+        limit_reason = research.image_inspection_limit_reason(url)
+        if limit_reason:
+            message = (
+                "每题只允许调用 1 次 inspect_image"
+                if limit_reason == "max_image_inspections"
+                else "同一图片 URL 已读取过，未重复调用视觉模型"
+            )
+            return self._blocked_inspect_image_result(
+                url,
+                message,
+                limit_reason,
+                research,
+                emit,
+                continue_reason,
+            )
+        candidate = normalized in research.image_candidate_urls
+        image_search_candidate = (
+            image_intent and normalized in research.known_url_sources
+        )
+        if not candidate and not image_search_candidate:
+            return self._blocked_inspect_image_result(
+                url,
+                "只能读取用户消息或本轮搜索/抓取结果中与本问题相关的图片",
+                "image_not_relevant",
+                research,
+                emit,
+                continue_reason,
+            )
+        if (
+            not image_intent
+            and research.valid_content_count > 0
+            and not raw_question.strip()
+        ):
+            return self._blocked_inspect_image_result(
+                url,
+                "网页正文已可回答，且未说明正文缺少的关键字段，"
+                "不追加视觉调用",
+                "body_available",
+                research,
+                emit,
+                continue_reason,
+            )
+        if self.limits.reserve_final_model_call:
+            remaining_calls = (
+                self.limits.max_tool_rounds
+                - research.total_model_calls()
+            )
+            if remaining_calls < 2:
+                return self._blocked_inspect_image_result(
+                    url,
+                    "模型请求预算不足以同时保留视觉读取和最终回答，"
+                    "不追加视觉调用",
+                    "image_model_budget",
+                    research,
+                    emit,
+                    continue_reason,
+                )
+
+        research.register_image_inspection_attempt(url)
+        started = time.perf_counter()
+        result = inspect_image_evidence(
+            url=url,
+            question=question,
+            vision_client=self.llm_client,
+            request_mode=DEFAULT_VISION_REQUEST_MODE,
+            on_model_call=research.register_vision_model_call,
+        )
+        elapsed_ms = int((time.perf_counter() - started) * 1000)
+        ok = result.get("ok") is True
+        answer = str(result.get("answer") or "")
+        confidence = float(result.get("confidence") or 0.0)
+        error = str(result.get("error") or "")
+        research.observe_image_inspection(
+            ok=ok,
+            url=url,
+        )
+        if ok:
+            research.update_no_new_evidence(True)
+        step = research.append_step(
+            {
+                "type": "inspect_image",
+                "url": url,
+                "final_url": str(result.get("final_url") or url),
+                "question": question[:300],
+                "outcome": "success" if ok else "error",
+                "ok": ok,
+                "evidence_type": "visual",
+                "confidence": confidence,
+                "answer_chars": len(answer),
+                "error": error,
+                "request_mode": str(
+                    result.get("request_mode")
+                    or DEFAULT_VISION_REQUEST_MODE
+                ),
+                "elapsed_ms": elapsed_ms,
+                "reason": continue_reason,
+            }
+        )
+        if ok:
+            message = f"已读取图片视觉证据（置信度 {confidence:.2f}）"
+        else:
+            message = f"读取图片视觉证据失败：{error}"
+        emit(EventKind.STATUS, message, {"web_research": step})
+        result["research"] = research.budget_context()
+        return result
+
+    def _blocked_inspect_image_result(
+        self,
+        url: str,
+        reason: str,
+        code: str,
+        research: WebResearchState,
+        emit: Callable[..., None],
+        continue_reason: str,
+    ) -> dict[str, Any]:
+        step = research.append_step(
+            {
+                "type": "inspect_image",
+                "url": url,
+                "blocked": code,
+                "evidence_type": "visual",
+                "confidence": 0.0,
+                "message": reason,
+                "reason": continue_reason,
+                "elapsed_ms": 0,
+            }
+        )
+        emit(
+            EventKind.STATUS,
+            f"已跳过图片读取：{reason}",
+            {"web_research": step},
+        )
+        return {
+            "ok": False,
+            "image_url": url,
+            "answer": "",
+            "evidence_type": "visual",
+            "confidence": 0.0,
+            "error": reason,
+            "blocked": code,
+            "research": research.budget_context(),
+        }
 
     def _blocked_web_call(
         self,
@@ -1098,11 +1354,12 @@ class AgentEngine:
         for item in results:
             if not isinstance(item, Mapping):
                 continue
-            normalized = normalize_research_url(
-                str(item.get("url") or "")
-            )
+            raw_url = str(item.get("url") or "")
+            normalized = normalize_research_url(raw_url)
             if normalized and normalized not in result_urls:
                 result_urls.append(normalized)
+            if looks_like_image_url(raw_url):
+                research.observe_image_candidate(raw_url, "search")
         candidates = [
             {
                 "title": str(item.get("title") or ""),
@@ -1184,11 +1441,26 @@ class AgentEngine:
                 and url not in verified_asset_urls
             ):
                 verified_asset_urls.append(url)
+            media_type = str(asset.get("media_type") or "").casefold()
+            if (
+                media_type in SUPPORTED_IMAGE_CONTENT_TYPES
+                or looks_like_image_url(url)
+            ):
+                research.observe_image_candidate(url, "fetch_asset")
         artifact = content.get("artifact")
         artifact_valid = (
             isinstance(artifact, Mapping)
             and artifact.get("verified") is True
         )
+        content_type = str(content.get("content_type") or "").casefold()
+        if content_type in SUPPORTED_IMAGE_CONTENT_TYPES:
+            research.observe_image_candidate(requested_url, "fetch_image")
+            research.observe_image_candidate(final_url, "fetch_image")
+            if isinstance(artifact, Mapping):
+                research.observe_image_candidate(
+                    str(artifact.get("url") or ""),
+                    "fetch_image",
+                )
         valid_content, new_evidence, outcome = research.observe_fetch_result(
             body,
             ok=ok,
@@ -1278,9 +1550,20 @@ class AgentEngine:
         return "现有结果不足以核验，继续检索"
 
     def _model_finished_message(self, research: WebResearchState) -> str:
+        if research.valid_content_count and research.visual_evidence_count:
+            return (
+                f"已获得 {research.valid_content_count} 篇有效正文和"
+                f" {research.visual_evidence_count} 张图片视觉证据，"
+                "模型结束检索并整理回答"
+            )
         if research.valid_content_count:
             return (
                 f"已获得 {research.valid_content_count} 篇有效正文，"
+                "模型结束检索并整理回答"
+            )
+        if research.visual_evidence_count:
+            return (
+                f"已获得 {research.visual_evidence_count} 张图片视觉证据，"
                 "模型结束检索并整理回答"
             )
         return "未获得有效正文，模型结束检索并基于有限证据回答"
@@ -1459,10 +1742,19 @@ class AgentEngine:
     ) -> str:
         if extract_urls(final_text):
             return final_text
+        visual_urls: list[str] = []
         fetched_urls: list[str] = []
         search_urls: list[str] = []
         for step in trace:
-            if step.get("type") == "web_fetch":
+            if step.get("type") == "inspect_image":
+                if step.get("outcome") != "success":
+                    continue
+                url = str(
+                    step.get("final_url") or step.get("url") or ""
+                ).strip()
+                if url and url not in visual_urls:
+                    visual_urls.append(url)
+            elif step.get("type") == "web_fetch":
                 if step.get("outcome") not in {"success", "media"}:
                     continue
                 url = str(
@@ -1478,7 +1770,7 @@ class AgentEngine:
                         if url and url not in search_urls:
                             search_urls.append(url)
         urls: list[str] = []
-        for url in (*fetched_urls, *search_urls):
+        for url in (*visual_urls, *fetched_urls, *search_urls):
             if url in urls:
                 continue
             urls.append(url)
@@ -1612,6 +1904,14 @@ class AgentEngine:
                         items.append((title, url))
                     if snippet:
                         items.append((snippet, url))
+                continue
+            if name == "inspect_image":
+                if content.get("ok") is not True:
+                    continue
+                url = str(content.get("image_url") or "").strip()
+                answer = str(content.get("answer") or "").strip()
+                if url and answer:
+                    items.append((answer, url))
                 continue
             if name != "web_fetch" or content.get("ok") is not True:
                 continue
@@ -1964,7 +2264,10 @@ class AgentEngine:
             "3. 候选值必须来自工具结果；多个候选冲突时列出主要候选及来源；\n"
             "4. “大一在读”表述为“本科在读（学士阶段）”，不得写成没有学位；\n"
             "5. 保留真实来源 URL；完全没有相关结果时才说明未找到；\n"
-            "6. 不得编造出处、发布日期或新闻事实。"
+            "6. inspect_image 的 answer 属于图片视觉证据，不得冒充网页正文；"
+            "必须保留 image_url 并说明证据来自图片；不能辨认时保留低置信度"
+            "或明确无法辨认；\n"
+            "7. 不得编造出处、发布日期或新闻事实。"
         )
 
     def _evidence_boundary_note(
@@ -1977,6 +2280,7 @@ class AgentEngine:
         fetched_keys: set[str] = set()
         search_urls: list[str] = []
         failed_fetch_urls: list[str] = []
+        visual_urls: list[str] = []
         for name, content in tool_outcomes:
             if name == "web_search" and content.get("ok") is True:
                 results = content.get("results")
@@ -1987,6 +2291,16 @@ class AgentEngine:
                         url = str(item.get("url") or "").strip()
                         if url and url not in search_urls:
                             search_urls.append(url)
+                continue
+            if name == "inspect_image":
+                if content.get("ok") is True:
+                    url = str(
+                        content.get("final_url")
+                        or content.get("image_url")
+                        or ""
+                    ).strip()
+                    if url and url not in visual_urls:
+                        visual_urls.append(url)
                 continue
             if name != "web_fetch":
                 continue
@@ -2027,6 +2341,17 @@ class AgentEngine:
                 f"已读取正文 {fetched_pages} 篇"
                 f"（{'、'.join(fetched_display[:5])}）"
             )
+            if visual_urls:
+                parts.append(
+                    f"已读取图片视觉证据 {len(visual_urls)} 张"
+                    f"（{'、'.join(visual_urls[:5])}）"
+                )
+        elif visual_urls:
+            parts.append(
+                f"本轮未获得有效网页正文，但已读取图片视觉证据 "
+                f"{len(visual_urls)} 张（{'、'.join(visual_urls[:5])}）；"
+                "图片结论不能冒充网页正文"
+            )
         elif search_urls and failed_fetch_urls:
             parts.append(
                 "已找到候选来源，但正文抓取失败或为空，这不是搜索无结果"
@@ -2057,6 +2382,7 @@ class AgentEngine:
     ) -> str:
         search_items: dict[str, dict[str, Any]] = {}
         fetched_items: list[dict[str, Any]] = []
+        visual_items: list[dict[str, Any]] = []
         fetch_failed = False
         for name, content in outcomes:
             if name == "web_search" and content.get("ok") is True:
@@ -2074,6 +2400,8 @@ class AgentEngine:
                     fetched_items.append(content)
                 else:
                     fetch_failed = True
+            elif name == "inspect_image" and content.get("ok") is True:
+                visual_items.append(content)
 
         if reason in {"max_rounds", "max_searches", "max_fetches"}:
             first_line = (
@@ -2094,6 +2422,20 @@ class AgentEngine:
         ]
         if fetched_items and not valid_fetched:
             fetch_failed = True
+        if visual_items:
+            lines.append("来自图片视觉证据（非网页正文，需保留图片 URL）：")
+            for item in visual_items[:2]:
+                image_url = str(item.get("image_url") or "").strip()
+                answer = " ".join(
+                    str(item.get("answer") or "").split()
+                )[:_FINAL_EXCERPT_CHARS]
+                confidence = item.get("confidence")
+                detail = f"- 图片：{image_url or '未提供 URL'}"
+                if confidence is not None:
+                    detail += f"（视觉置信度 {confidence}）"
+                if answer:
+                    detail += f"\n  {answer}"
+                lines.append(detail)
         if valid_fetched:
             lines.append("来自已读正文（节选，不能等同于完整页面）：")
             for item in valid_fetched[:3]:
@@ -2154,7 +2496,7 @@ class AgentEngine:
                     detail += f"\n  {snippet}"
                 lines.append(detail)
 
-        if not valid_fetched and not unfetched:
+        if not valid_fetched and not unfetched and not visual_items:
             lines.append("没有获得可靠的网页结果，无法完成回答。")
         return "\n".join(lines)
 
