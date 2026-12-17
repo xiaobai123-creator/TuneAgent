@@ -17,6 +17,7 @@ from tuneagent.agent.llm_client import (
 from tuneagent.agent.research import AgentLimits
 from tuneagent.agent.session_view import trace_lines
 from tuneagent.agent.tool_executor import MusicToolExecutor
+from tuneagent.harness import HARNESS_AGENT_LIMITS
 from tuneagent.platforms.web_search import SearchResults
 
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
@@ -55,6 +56,7 @@ def _search_response(
     *,
     source: str = "tavily",
     sources_by_url: dict[str, list[str]] | None = None,
+    authority_tiers: dict[str, str] | None = None,
 ) -> tuple[SearchResults, str]:
     items = [
         {
@@ -67,6 +69,13 @@ def _search_response(
                 sources_by_url.get(url, [source])
                 if sources_by_url
                 else [source]
+            ),
+            **(
+                {
+                    "authority_tier": authority_tiers[url],
+                }
+                if authority_tiers and url in authority_tiers
+                else {}
             ),
         }
         for index, url in enumerate(urls, start=1)
@@ -397,6 +406,17 @@ class AdaptiveResearchTests(unittest.TestCase):
             result.research_trace[-1]["stop_reason"],
             "no_new_evidence",
         )
+        last_research = json.loads(
+            next(
+                message["content"]
+                for message in reversed(llm.snapshots[-1])
+                if message["role"] == "tool"
+            )
+        )["research"]
+        self.assertEqual(last_research["last_search_outcome"], "no_results")
+        self.assertEqual(last_research["search_no_result_count"], 2)
+        self.assertEqual(last_research["fetch_failure_count"], 0)
+        self.assertIn("没有结果", last_research["guidance"])
         self.assertFalse(
             any(event.kind == EventKind.SEARCH_RESULT for event in events)
         )
@@ -447,6 +467,501 @@ class AdaptiveResearchTests(unittest.TestCase):
         self.assertEqual(
             result.research_trace[-1]["valid_content_count"],
             0,
+        )
+
+    def test_key_official_source_can_retry_after_two_failures(self) -> None:
+        official_url = "https://agency.gov.cn/notices/record"
+        fetch_attempts = 0
+
+        def fetch(url, max_chars):
+            nonlocal fetch_attempts
+            del max_chars
+            fetch_attempts += 1
+            if fetch_attempts <= 2:
+                return None, "TimeoutError: timed out"
+            return (
+                _fetch_response(
+                    url,
+                    content=VALID_BODY + " 官方页面正文已成功读取。",
+                ),
+                "",
+            )
+
+        def handler(call_number, messages, tools):
+            del messages, tools
+            if call_number == 1:
+                return _completion(
+                    _tool_call(
+                        "search-1",
+                        "web_search",
+                        {"query": "agency official record"},
+                    )
+                )
+            if call_number <= 4:
+                return _completion(
+                    _tool_call(
+                        f"fetch-{call_number}",
+                        "web_fetch",
+                        {"url": official_url},
+                    )
+                )
+            return _completion(
+                content=f"官方记录已读取。来源：{official_url}"
+            )
+
+        result, llm, _events, search_mock, fetch_mock = self._run(
+            handler,
+            search_side_effect=lambda query, max_results: _search_response(
+                [official_url],
+                authority_tiers={official_url: "official"},
+            ),
+            fetch_side_effect=fetch,
+            limits=HARNESS_AGENT_LIMITS,
+        )
+
+        self.assertEqual(search_mock.call_count, 1)
+        self.assertEqual(fetch_mock.call_count, 3)
+        self.assertEqual(llm.calls, 5)
+        self.assertLessEqual(llm.calls, HARNESS_AGENT_LIMITS.max_tool_rounds)
+        fetch_steps = [
+            step
+            for step in result.research_trace
+            if step["type"] == "web_fetch"
+        ]
+        self.assertEqual(
+            [step["outcome"] for step in fetch_steps],
+            ["timeout", "timeout", "success"],
+        )
+        self.assertTrue(fetch_steps[-1]["valid_content"])
+        self.assertEqual(
+            result.research_trace[-1]["stop_reason"],
+            "model_finished",
+        )
+
+    def test_key_source_keeps_reserved_fetch_slot_over_other_pages(self) -> None:
+        official_url = "https://agency.gov.cn/notices/key-record"
+        other_url = "https://example.com/other"
+        unrelated_url = "https://example.com/unrelated"
+
+        def handler(call_number, messages, tools):
+            del messages, tools
+            if call_number == 1:
+                return _completion(
+                    _tool_call(
+                        "search-1",
+                        "web_search",
+                        {"query": "key official record"},
+                    )
+                )
+            if call_number == 2:
+                return _completion(
+                    _tool_call(
+                        "fetch-other",
+                        "web_fetch",
+                        {"url": other_url},
+                    )
+                )
+            if call_number == 3:
+                return _completion(
+                    _tool_call(
+                        "fetch-unrelated",
+                        "web_fetch",
+                        {"url": unrelated_url},
+                    )
+                )
+            if call_number == 4:
+                return _completion(
+                    _tool_call(
+                        "fetch-key",
+                        "web_fetch",
+                        {"url": official_url},
+                    )
+                )
+            return _completion(
+                content=f"已读取关键来源。来源：{official_url}"
+            )
+
+        result, llm, _events, search_mock, fetch_mock = self._run(
+            handler,
+            search_side_effect=lambda query, max_results: _search_response(
+                [official_url, other_url],
+                authority_tiers={official_url: "official"},
+            ),
+            limits=HARNESS_AGENT_LIMITS,
+        )
+
+        self.assertEqual(search_mock.call_count, 1)
+        self.assertEqual(fetch_mock.call_count, 2)
+        self.assertEqual(llm.calls, 5)
+        executed_urls = [
+            call.args[0] for call in fetch_mock.call_args_list
+        ]
+        self.assertEqual(executed_urls, [other_url, official_url])
+        self.assertNotIn(unrelated_url, executed_urls)
+        blocked = [
+            step
+            for step in result.research_trace
+            if step.get("blocked") == "reserve_fetch"
+        ]
+        self.assertEqual(len(blocked), 1)
+        self.assertIn(official_url, blocked[0]["message"])
+
+    def test_reserved_fetch_round_still_stays_within_harness_model_cap(
+        self,
+    ) -> None:
+        official_url = "https://agency.gov.cn/notices/reserved"
+
+        def search(query, max_results):
+            del max_results
+            return _search_response(
+                [official_url, f"https://example.com/{query}"],
+                authority_tiers={official_url: "official"},
+            )
+
+        def handler(call_number, messages, tools):
+            del messages
+            if not tools:
+                return _completion(content="使用已读关键来源回答。")
+            if call_number <= 5:
+                if call_number == 5:
+                    return _completion(
+                        _tool_call(
+                            "fetch-key",
+                            "web_fetch",
+                            {"url": official_url},
+                        )
+                    )
+                return _completion(
+                    _tool_call(
+                        f"search-{call_number}",
+                        "web_search",
+                        {"query": f"q{call_number}"},
+                    )
+                )
+            return _completion(content="不应创建额外模型调用。")
+
+        result, llm, _events, search_mock, fetch_mock = self._run(
+            handler,
+            search_side_effect=search,
+            limits=HARNESS_AGENT_LIMITS,
+        )
+
+        self.assertEqual(search_mock.call_count, 3)
+        self.assertEqual(fetch_mock.call_count, 1)
+        self.assertEqual(llm.calls, 6)
+        self.assertEqual(llm.tools_seen[-1], [])
+        self.assertTrue(
+            any(
+                step.get("blocked") == "reserve_fetch"
+                for step in result.research_trace
+            )
+        )
+        self.assertIn("使用已读关键来源回答", result.final_text)
+
+    def test_page_without_target_date_can_move_to_archive_page(self) -> None:
+        current_url = "https://agency.gov.cn/notices/current"
+        archive_url = "https://agency.gov.cn/archive/2021/05"
+        archive_body = VALID_BODY + " 该归档页记录 2021年5月 的公告。"
+
+        def fetch(url, max_chars):
+            del max_chars
+            return _fetch_response(
+                url,
+                content=archive_body if url == archive_url else VALID_BODY,
+            ), ""
+
+        def handler(call_number, messages, tools):
+            del messages, tools
+            if call_number == 1:
+                return _completion(
+                    _tool_call(
+                        "search-current",
+                        "web_search",
+                        {"query": "agency official notices"},
+                    )
+                )
+            if call_number == 2:
+                return _completion(
+                    _tool_call(
+                        "fetch-current",
+                        "web_fetch",
+                        {"url": current_url},
+                    )
+                )
+            if call_number == 3:
+                return _completion(
+                    _tool_call(
+                        "search-archive",
+                        "web_search",
+                        {
+                            "query": (
+                                "site:agency.gov.cn 2021年5月 归档"
+                            )
+                        },
+                    )
+                )
+            if call_number == 4:
+                return _completion(
+                    _tool_call(
+                        "fetch-archive",
+                        "web_fetch",
+                        {"url": archive_url},
+                    )
+                )
+            return _completion(
+                content=(
+                    "2021年5月公告已从归档页核实。"
+                    f"来源：{archive_url}"
+                )
+            )
+
+        result, llm, _events, search_mock, fetch_mock = self._run(
+            handler,
+            search_side_effect=lambda query, max_results: _search_response(
+                [current_url],
+                authority_tiers={current_url: "official"},
+            ),
+            fetch_side_effect=fetch,
+            limits=HARNESS_AGENT_LIMITS,
+            user_text="请核实 2021年5月 的官方公告",
+        )
+
+        self.assertEqual(search_mock.call_count, 2)
+        self.assertEqual(fetch_mock.call_count, 2)
+        self.assertEqual(llm.calls, 5)
+        self.assertIn(
+            '"target_date_present": false',
+            "\n".join(
+                message["content"]
+                for message in llm.snapshots[2]
+                if message["role"] == "tool"
+            ),
+        )
+        fetch_steps = [
+            step
+            for step in result.research_trace
+            if step["type"] == "web_fetch"
+        ]
+        self.assertFalse(fetch_steps[0]["target_date_present"])
+        self.assertTrue(fetch_steps[1]["target_date_present"])
+        archive_search = next(
+            step
+            for step in result.research_trace
+            if step["type"] == "web_search"
+            and step.get("navigation_kind")
+        )
+        self.assertEqual(archive_search["new_unique_urls"], 0)
+        self.assertEqual(archive_search["navigation_kind"], "archive")
+        self.assertEqual(archive_search["no_new_evidence_streak"], 0)
+        self.assertEqual(
+            result.research_trace[-1]["stop_reason"],
+            "model_finished",
+        )
+
+    def test_pagination_searches_do_not_increment_no_new_evidence(self) -> None:
+        repeated_url = "https://example.com/listing"
+
+        def handler(call_number, messages, tools):
+            del messages, tools
+            if call_number <= 3:
+                return _completion(
+                    _tool_call(
+                        f"search-{call_number}",
+                        "web_search",
+                        {"query": f"公告 第{call_number}页"},
+                    )
+                )
+            return _completion(content="已完成分页检索。")
+
+        result, llm, _events, search_mock, _fetch_mock = self._run(
+            handler,
+            search_side_effect=lambda query, max_results: _search_response(
+                [repeated_url]
+            ),
+        )
+
+        self.assertEqual(search_mock.call_count, 3)
+        self.assertEqual(llm.calls, 4)
+        self.assertEqual(
+            result.research_trace[-1]["stop_reason"],
+            "model_finished",
+        )
+        pagination_steps = [
+            step
+            for step in result.research_trace
+            if step.get("navigation_kind") == "pagination"
+        ]
+        self.assertEqual(len(pagination_steps), 3)
+        self.assertTrue(
+            all(
+                step["no_new_evidence_streak"] == 0
+                for step in pagination_steps
+            )
+        )
+
+    def test_navigation_fetches_do_not_increment_no_new_evidence(self) -> None:
+        page_two = "https://example.com/list/page/2"
+        page_three = "https://example.com/list/page/3"
+
+        def handler(call_number, messages, tools):
+            del messages, tools
+            if call_number == 1:
+                return _completion(
+                    _tool_call(
+                        "fetch-page-2",
+                        "web_fetch",
+                        {"url": page_two},
+                    )
+                )
+            if call_number == 2:
+                return _completion(
+                    _tool_call(
+                        "fetch-page-3",
+                        "web_fetch",
+                        {"url": page_three},
+                    )
+                )
+            return _completion(content="分页页面没有新增正文。")
+
+        result, llm, _events, _search_mock, fetch_mock = self._run(
+            handler,
+            search_side_effect=lambda query, max_results: _search_response(
+                []
+            ),
+            fetch_side_effect=lambda url, max_chars: (
+                _fetch_response(url, content=""),
+                "",
+            ),
+        )
+
+        self.assertEqual(fetch_mock.call_count, 2)
+        self.assertEqual(llm.calls, 3)
+        self.assertEqual(
+            result.research_trace[-1]["stop_reason"],
+            "model_finished",
+        )
+        fetch_steps = [
+            step
+            for step in result.research_trace
+            if step["type"] == "web_fetch"
+        ]
+        self.assertEqual(
+            [step["navigation_kind"] for step in fetch_steps],
+            ["pagination", "pagination"],
+        )
+        self.assertTrue(
+            all(step["no_new_evidence_streak"] == 0 for step in fetch_steps)
+        )
+
+    def test_date_navigation_search_does_not_increment_no_new_evidence(
+        self,
+    ) -> None:
+        repeated_url = "https://example.com/notices"
+
+        def handler(call_number, messages, tools):
+            del messages, tools
+            if call_number == 1:
+                return _completion(
+                    _tool_call(
+                        "search-current",
+                        "web_search",
+                        {"query": "公开公告"},
+                    )
+                )
+            if call_number == 2:
+                return _completion(
+                    _tool_call(
+                        "search-date",
+                        "web_search",
+                        {"query": "site:example.com 2021年5月"},
+                    )
+                )
+            return _completion(content="日期导航没有新增来源。")
+
+        result, llm, _events, search_mock, _fetch_mock = self._run(
+            handler,
+            search_side_effect=lambda query, max_results: _search_response(
+                [repeated_url]
+            ),
+        )
+
+        self.assertEqual(search_mock.call_count, 2)
+        self.assertEqual(llm.calls, 3)
+        self.assertEqual(
+            result.research_trace[-1]["stop_reason"],
+            "model_finished",
+        )
+        date_step = next(
+            step
+            for step in result.research_trace
+            if step["type"] == "web_search"
+            and step.get("navigation_kind") == "date"
+        )
+        self.assertEqual(date_step["new_unique_urls"], 0)
+        self.assertEqual(date_step["no_new_evidence_streak"], 0)
+
+    def test_sources_found_but_fetch_failed_is_not_search_no_result(
+        self,
+    ) -> None:
+        source_url = "https://example.com/source"
+        blocked_url = "https://example.com/second"
+
+        def handler(call_number, messages, tools):
+            del messages
+            if not tools:
+                return _completion(content="已找到来源，但正文抓取失败。")
+            if call_number == 1:
+                return _completion(
+                    _tool_call(
+                        "search-1",
+                        "web_search",
+                        {"query": "public source"},
+                    )
+                )
+            if call_number == 2:
+                return _completion(
+                    _tool_call(
+                        "fetch-1",
+                        "web_fetch",
+                        {"url": source_url},
+                    )
+                )
+            return _completion(
+                _tool_call(
+                    "fetch-2",
+                    "web_fetch",
+                    {"url": blocked_url},
+                )
+            )
+
+        result, llm, _events, _search_mock, fetch_mock = self._run(
+            handler,
+            search_side_effect=lambda query, max_results: _search_response(
+                [source_url]
+            ),
+            fetch_side_effect=lambda url, max_chars: (
+                None,
+                "HTTPError: 503 Service Unavailable",
+            ),
+            limits=AgentLimits(max_web_fetches=1),
+        )
+
+        self.assertEqual(fetch_mock.call_count, 1)
+        self.assertEqual(llm.calls, 4)
+        tool_messages = [
+            message["content"]
+            for message in llm.snapshots[2]
+            if message["role"] == "tool"
+        ]
+        research = json.loads(tool_messages[-1])["research"]
+        self.assertEqual(research["last_search_outcome"], "results")
+        self.assertEqual(research["last_fetch_outcome"], "error")
+        self.assertEqual(research["search_no_result_count"], 0)
+        self.assertEqual(research["fetch_failure_count"], 1)
+        self.assertIn("不是搜索无结果", research["guidance"])
+        self.assertIn(
+            "已找到候选来源，但正文抓取失败或为空，这不是搜索无结果",
+            result.final_text,
         )
 
     def test_search_hard_limit_calls_model_once_then_answers(self) -> None:

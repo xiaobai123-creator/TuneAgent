@@ -29,6 +29,7 @@ _BLOCKED_LABELS = {
     "max_rounds": "工具轮次上限",
     "time_limit": "时间上限",
     "no_new_evidence": "连续无新增有效信息",
+    "reserve_fetch": "为关键来源保留抓取",
 }
 _MARKDOWN_LINK = re.compile(r"\[([^\]]+)\]\((?:https?://)?[^)]+\)")
 _MARKDOWN_CODE_FENCE = re.compile(r"```[^\n]*|```")

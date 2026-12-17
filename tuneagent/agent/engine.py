@@ -25,6 +25,7 @@ from tuneagent.agent.llm_client import (
 from tuneagent.agent.research import (
     AgentLimits,
     WebResearchState,
+    detect_navigation,
     normalize_research_url,
     stop_reason_message,
 )
@@ -329,8 +330,16 @@ SYSTEM_PROMPT = """你是 TuneAgent，一个中文音乐搜索、下载与公开
      才继续；如果证据已足够，直接停止并回答；
    - 如果搜索结果显示目标数据在特定 PDF、公告、统计表、调节表或其他具体
      文档中，优先直接抓取该文档，不要先平均抓取多个新闻摘要页；
-   - 同一规范化 URL 不重复抓取，完全相同查询不重复搜索；
-   - 连续两次没有新增唯一来源或有效正文时系统会停止检索；达到调用次数、
+   - 官方公告、发布说明、文档页等高价值结果属于关键来源，应优先读取；
+     系统会为尚未读取的关键来源保留抓取额度和末轮工具调用；
+   - 关键来源抓取失败时最多重试 3 次，不要因前两次失败就当成“搜索无结果”
+     或停止读取；搜索正常返回但无结果，与已有来源但抓取失败必须区分；
+   - 当前页没有用户要求的日期时，可转向历史页、归档页或按日期限定搜索；
+     分页、历史页和日期导航不计入连续无新增证据；
+   - 已成功读取的规范化 URL 不重复抓取，完全相同查询不重复搜索；
+     关键来源抓取失败时可重试，但不超过 3 次；
+   - 连续两次没有新增唯一来源或有效正文时系统会停止检索（不含导航页和
+     抓取失败）；达到调用次数、
      轮次或时间安全上限时系统也会停止，并要求你基于已有结果组织有限回答；
    - 继续检索时请在 assistant 内容里写一句简短理由；不要输出内部推理过程。
    - 最终回答必须区分“来自已读正文”和“仅为搜索摘要”，保留真实来源链接。
@@ -471,15 +480,25 @@ class AgentEngine:
             return AgentTurnResult(final_text=result, events=tuple(events))
 
         self.messages.append({"role": "user", "content": normalized_text})
-        research = WebResearchState(limits=self.limits)
+        research = WebResearchState(
+            limits=self.limits,
+            goal=normalized_text,
+        )
         tool_outcomes: list[tuple[str, dict[str, Any]]] = []
         web_intent = detect_web_intent(normalized_text)
         web_gate_triggered = False
         gate_defied = False
         web_tool_called = False
         grounding_violations: tuple[str, ...] = ()
+        tool_round_budget = self.limits.max_tool_rounds - (
+            1 if self.limits.reserve_final_model_call else 0
+        )
 
         for _round in range(self.limits.max_tool_rounds):
+            research.tool_rounds_remaining = max(
+                0,
+                tool_round_budget - _round - 1,
+            )
             if (
                 self.limits.reserve_final_model_call
                 and _round >= self.limits.max_tool_rounds - 1
@@ -950,13 +969,6 @@ class AgentEngine:
                 research.stop_reason,
             )
         if name == "web_search":
-            limit_reason = research.search_limit_reason()
-            if limit_reason:
-                research.set_stop_reason(limit_reason)
-                return (
-                    "已达到本轮搜索调用安全上限，请使用已有结果",
-                    limit_reason,
-                )
             query = arguments.get("query")
             if isinstance(query, str) and research.is_duplicate_query(query):
                 return (
@@ -965,15 +977,22 @@ class AgentEngine:
                     "duplicate_query",
                 )
             if isinstance(query, str):
-                research.register_search(query)
-        elif name == "web_fetch":
-            limit_reason = research.fetch_limit_reason()
+                reservation = research.search_reservation_reason(
+                    query,
+                    tool_rounds_remaining=research.tool_rounds_remaining,
+                )
+                if reservation:
+                    return reservation, "reserve_fetch"
+            limit_reason = research.search_limit_reason()
             if limit_reason:
                 research.set_stop_reason(limit_reason)
                 return (
-                    "已达到本轮抓取调用安全上限，请使用已有结果",
+                    "已达到本轮搜索调用安全上限，请使用已有结果",
                     limit_reason,
                 )
+            if isinstance(query, str):
+                research.register_search(query)
+        elif name == "web_fetch":
             raw_url = arguments.get("url")
             if isinstance(raw_url, str) and research.is_duplicate_url(raw_url):
                 return (
@@ -981,6 +1000,17 @@ class AgentEngine:
                     f"{normalize_research_url(raw_url) or raw_url.strip()}",
                     "duplicate_url",
                 )
+            limit_reason = research.fetch_limit_reason()
+            if limit_reason:
+                research.set_stop_reason(limit_reason)
+                return (
+                    "已达到本轮抓取调用安全上限，请使用已有结果",
+                    limit_reason,
+                )
+            if isinstance(raw_url, str):
+                reservation = research.fetch_reservation_reason(raw_url)
+                if reservation:
+                    return reservation, "reserve_fetch"
             if isinstance(raw_url, str):
                 research.register_fetch(raw_url)
         return "", ""
@@ -1031,15 +1061,28 @@ class AgentEngine:
         continue_reason: str,
     ) -> None:
         query = str(content.get("query") or requested_query)
+        ok = content.get("ok") is True
         results = (
             content.get("results")
-            if content.get("ok") is True
+            if ok
             and isinstance(content.get("results"), list)
             else []
         )
-        new_urls, source_changed = research.observe_search_results(results)
+        navigation_kind = detect_navigation(query)
+        search_outcome = research.observe_search_outcome(
+            ok=ok,
+            result_count=len(results),
+            navigation_kind=navigation_kind,
+        )
+        new_urls, source_changed = research.observe_search_results(
+            results,
+            query=query,
+        )
         new_evidence = bool(new_urls or source_changed)
-        streak = research.update_no_new_evidence(new_evidence)
+        streak = research.update_no_new_evidence(
+            new_evidence,
+            navigation_kind=navigation_kind,
+        )
         if streak >= 2:
             research.set_stop_reason("no_new_evidence")
 
@@ -1075,6 +1118,8 @@ class AgentEngine:
             {
                 "type": "web_search",
                 "query": query,
+                "outcome": search_outcome,
+                "navigation_kind": navigation_kind,
                 "provider_status": provider_status,
                 "returned_counts": returned_counts,
                 "deduped_count": int(content.get("count") or len(results)),
@@ -1111,6 +1156,11 @@ class AgentEngine:
         ok = content.get("ok") is True
         body = str(content.get("content") or "")
         error = str(content.get("error") or "")
+        final_url = str(content.get("final_url") or content.get("url") or "")
+        navigation_kind = (
+            detect_navigation(requested_url)
+            or detect_navigation(final_url)
+        )
         raw_assets = content.get("assets")
         assets = (
             [
@@ -1144,13 +1194,25 @@ class AgentEngine:
             ok=ok,
             error=error,
             artifact_valid=artifact_valid or bool(verified_asset_urls),
+            navigation_kind=navigation_kind,
         )
-        streak = research.update_no_new_evidence(new_evidence)
+        if outcome in {"success", "media"}:
+            research.mark_fetch_succeeded(requested_url)
+            if content.get("final_url"):
+                research.mark_fetch_succeeded(final_url)
+        target_date_present = research.observe_target_date(
+            body,
+            readable=ok and bool(body.strip()),
+        )
+        streak = research.update_no_new_evidence(
+            new_evidence,
+            navigation_kind=navigation_kind,
+            countable=outcome in {"empty", "insufficient_body"},
+        )
         if streak >= 2:
             research.set_stop_reason("no_new_evidence")
 
         title = str(content.get("title") or "")
-        final_url = str(content.get("final_url") or content.get("url") or "")
         metadata = content.get("metadata")
         renderer_error = (
             str(metadata.get("renderer_error") or "")
@@ -1164,8 +1226,10 @@ class AgentEngine:
                 "final_url": final_url,
                 "title": title,
                 "outcome": outcome,
+                "navigation_kind": navigation_kind,
                 "valid_content": valid_content,
                 "content_chars": len(body.strip()),
+                "target_date_present": target_date_present,
                 "truncated": bool(content.get("truncated")),
                 "renderer": str(content.get("renderer") or "static"),
                 "renderer_error": renderer_error,
@@ -1912,6 +1976,7 @@ class AgentEngine:
         fetched_display: list[str] = []
         fetched_keys: set[str] = set()
         search_urls: list[str] = []
+        failed_fetch_urls: list[str] = []
         for name, content in tool_outcomes:
             if name == "web_search" and content.get("ok") is True:
                 results = content.get("results")
@@ -1923,10 +1988,22 @@ class AgentEngine:
                         if url and url not in search_urls:
                             search_urls.append(url)
                 continue
-            if name != "web_fetch" or content.get("ok") is not True:
+            if name != "web_fetch":
+                continue
+            if content.get("ok") is not True:
+                url = str(
+                    content.get("final_url") or content.get("url") or ""
+                ).strip()
+                if url and url not in failed_fetch_urls:
+                    failed_fetch_urls.append(url)
                 continue
             body = str(content.get("content") or "").strip()
             if len(body) < research.limits.min_valid_content_chars:
+                url = str(
+                    content.get("final_url") or content.get("url") or ""
+                ).strip()
+                if url and url not in failed_fetch_urls:
+                    failed_fetch_urls.append(url)
                 continue
             fetched_pages += 1
             final_url = str(
@@ -1949,6 +2026,12 @@ class AgentEngine:
             parts.append(
                 f"已读取正文 {fetched_pages} 篇"
                 f"（{'、'.join(fetched_display[:5])}）"
+            )
+        elif search_urls and failed_fetch_urls:
+            parts.append(
+                "已找到候选来源，但正文抓取失败或为空，这不是搜索无结果"
+                f"（{'、'.join(failed_fetch_urls[:5])}）；"
+                "以下回答不能视为已核验的原文结论"
             )
         else:
             parts.append(
@@ -1974,6 +2057,7 @@ class AgentEngine:
     ) -> str:
         search_items: dict[str, dict[str, Any]] = {}
         fetched_items: list[dict[str, Any]] = []
+        fetch_failed = False
         for name, content in outcomes:
             if name == "web_search" and content.get("ok") is True:
                 results = content.get("results")
@@ -1985,8 +2069,11 @@ class AgentEngine:
                     url = str(item.get("url") or "").strip()
                     if url and url not in search_items:
                         search_items[url] = item
-            elif name == "web_fetch" and content.get("ok") is True:
-                fetched_items.append(content)
+            elif name == "web_fetch":
+                if content.get("ok") is True:
+                    fetched_items.append(content)
+                else:
+                    fetch_failed = True
 
         if reason in {"max_rounds", "max_searches", "max_fetches"}:
             first_line = (
@@ -2005,6 +2092,8 @@ class AgentEngine:
             if len(str(item.get("content") or "").strip())
             >= research.limits.min_valid_content_chars
         ]
+        if fetched_items and not valid_fetched:
+            fetch_failed = True
         if valid_fetched:
             lines.append("来自已读正文（节选，不能等同于完整页面）：")
             for item in valid_fetched[:3]:
@@ -2045,7 +2134,13 @@ class AgentEngine:
         ]
         if unfetched:
             if not valid_fetched:
-                lines.append("未读取正文，以下仅为搜索摘要：")
+                if fetch_failed:
+                    lines.append(
+                        "已找到候选来源，但正文抓取失败或为空；"
+                        "这不是搜索无结果。以下仅为搜索摘要："
+                    )
+                else:
+                    lines.append("未读取正文，以下仅为搜索摘要：")
             else:
                 lines.append("以下候选未读取正文，仅能作为搜索摘要：")
             for item in unfetched[:5]:
