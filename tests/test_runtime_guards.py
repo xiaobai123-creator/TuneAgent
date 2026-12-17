@@ -69,6 +69,33 @@ def _search_results(
     )
 
 
+def _structured_search_results(
+    items: list[tuple[str, str, str]],
+) -> SearchResults:
+    return SearchResults(
+        [
+            {
+                "title": title,
+                "url": url,
+                "snippet": snippet,
+                "published": "",
+                "source": "tavily",
+                "sources": ["tavily"],
+            }
+            for title, url, snippet in items
+        ],
+        {
+            "tavily": {
+                "label": "Tavily",
+                "status": "success",
+                "count": len(items),
+                "error": "",
+                "error_type": "",
+            }
+        },
+    )
+
+
 class SequenceLLM:
     def __init__(self, handler) -> None:
         self.handler = handler
@@ -295,6 +322,134 @@ class RuntimeGuardTests(unittest.TestCase):
         self.assertNotIn("无法确定", result.final_text)
         self.assertEqual(result.grounding_violations, ())
         self.assertEqual(llm.calls, 3)
+
+    def test_supported_candidate_answer_survives_date_caveat(self) -> None:
+        profile_url = "https://example.com/profile"
+        stats_url = "https://example.com/answer-stats"
+        dictionary_url = "https://example.com/dictionary"
+        model_answer = (
+            "21,477（另有 21,526、21,532 等候选）。\n\n"
+            "无法核实精确日期，无法确认 2017-08-19 的快照。"
+        )
+        search_results = _structured_search_results(
+            [
+                (
+                    "示例账号资料",
+                    profile_url,
+                    "示例账号累计回答数为 21,477；页面标注日期 "
+                    "2017-08-19；粉丝数 90.4 万。",
+                ),
+                (
+                    "示例账号候选统计",
+                    stats_url,
+                    "示例账号的回答数为 21,526；另一处资料给出 21,532。",
+                ),
+                (
+                    "字（汉语文字）_汉语字典",
+                    dictionary_url,
+                    "赵（zhào）字释义：相关条目编号 19，"
+                    "关注者 90.4 万。",
+                ),
+            ]
+        )
+
+        def handler(call_number, messages, tools):
+            del messages, tools
+            if call_number == 1:
+                return _completion(
+                    "",
+                    _tool_call(
+                        "web_search",
+                        {"query": "示例账号 回答数"},
+                    ),
+                )
+            return _completion(model_answer)
+
+        llm = SequenceLLM(handler)
+        with patch(
+            "tuneagent.agent.tool_executor.search_web_safe",
+            return_value=(search_results, ""),
+        ):
+            result = self._engine(llm).run_turn(
+                "请核查示例账号的回答数"
+            )
+
+        first_line = result.final_text.splitlines()[0]
+        self.assertEqual(
+            first_line,
+            "21,477（另有 21,526、21,532 等候选）。",
+        )
+        self.assertIn("无法核实精确日期", result.final_text)
+        self.assertNotIn("主要候选：", result.final_text)
+        self.assertNotIn("19", first_line)
+        self.assertNotIn("90.4", first_line)
+        self.assertNotIn("汉语字典", first_line)
+        self.assertIn(profile_url, result.final_text)
+        self.assertEqual(result.grounding_violations, ())
+        self.assertEqual(llm.calls, 2)
+
+    def test_complete_refusal_without_candidate_still_gets_fallback(
+        self,
+    ) -> None:
+        profile_url = "https://example.com/profile"
+        stats_url = "https://example.com/answer-stats"
+        dictionary_url = "https://example.com/dictionary"
+        search_results = _structured_search_results(
+            [
+                (
+                    "示例账号资料",
+                    profile_url,
+                    "示例账号累计回答数为 21,477；页面标注日期 "
+                    "2017-08-19；粉丝数 90.4 万。",
+                ),
+                (
+                    "示例账号候选统计",
+                    stats_url,
+                    "示例账号的回答数为 21,526；另一处资料给出 21,532。",
+                ),
+                (
+                    "字（汉语文字）_汉语字典",
+                    dictionary_url,
+                    "赵（zhào）字释义：相关条目编号 19，"
+                    "关注者 90.4 万。",
+                ),
+            ]
+        )
+
+        def handler(call_number, messages, tools):
+            del messages, tools
+            if call_number == 1:
+                return _completion(
+                    "",
+                    _tool_call(
+                        "web_search",
+                        {"query": "示例账号 回答数"},
+                    ),
+                )
+            return _completion(
+                "无法确认确切回答数，现有资料不足以给出答案。"
+            )
+
+        llm = SequenceLLM(handler)
+        with patch(
+            "tuneagent.agent.tool_executor.search_web_safe",
+            return_value=(search_results, ""),
+        ):
+            result = self._engine(llm).run_turn(
+                "请核查示例账号的回答数"
+            )
+
+        candidate_block = result.final_text.split(
+            "证据边界：",
+            maxsplit=1,
+        )[0]
+        self.assertIn("21,477", candidate_block)
+        self.assertNotIn("19", candidate_block)
+        self.assertNotIn("90.4", candidate_block)
+        self.assertNotIn("汉语字典", candidate_block)
+        self.assertIn("证据边界", result.final_text)
+        self.assertEqual(result.grounding_violations, ())
+        self.assertEqual(llm.calls, 2)
 
     def test_undergraduate_status_does_not_become_no_degree(self) -> None:
         llm = SequenceLLM(

@@ -62,13 +62,91 @@ _OVERCONSERVATIVE_ANSWER = re.compile(
     r"(?:来)?(?:确定|确认|给出|判断)"
     r"|未找到(?:确切|明确|可靠)(?:数字|数值|答案|结果)"
 )
-_FACT_SIGNAL = re.compile(
-    r"\d|(?:[一二三四五六七八九十百千万亿]+)"
-    r"(?:人|名|个|元|年|月|日|%|％)"
+_URL_SPAN = re.compile(
+    r"https?://[^\s<>\[\]()（）`*、，。；：！？“”‘’\"']+",
+    re.IGNORECASE,
 )
-_CANDIDATE_NUMBER = re.compile(
+_DATE_VALUE = re.compile(
+    r"(?<!\d)(?:19|20)\d{2}(?:"
+    r"\s*年(?:\s*\d{1,2}\s*月(?:\s*\d{1,2}\s*日)?)?"
+    r"|[-/.]\d{1,2}(?:[-/.]\d{1,2})?"
+    r")(?!\d)"
+)
+_TIME_VALUE = re.compile(
+    r"(?<!\d)(?:[01]?\d|2[0-3]):[0-5]\d(?::[0-5]\d)?(?!\d)"
+)
+_BARE_YEAR = re.compile(r"(?<!\d)(?:19|20)\d{2}(?!\d)")
+_CITATION = re.compile(r"\[\d+\]")
+_NUMBER_VALUE = re.compile(
     r"(?<![\d.])(?:\d{1,3}(?:,\d{3})+|\d+(?:\.\d+)?)"
-    r"(?:\s?[%％])?(?![\d])"
+    r"(?:\s*(?:%|％|万|亿))?(?![\d.])"
+)
+_QUOTED_VALUE = re.compile(r"[“\"《]([^”\"》\n]{1,60})[”\"》]")
+_DATE_REQUEST = re.compile(
+    r"(?:日期|哪天|哪一天|何时|什么时候|哪一年|年份|时间(?:是|为|点|戳)?|"
+    r"生日|出生(?:日期|时间)?|发布(?:日期|时间)|"
+    r"成立(?:日期|时间)|上线(?:日期|时间)|更新(?:日期|时间))"
+)
+_QUANTITY_REQUEST = re.compile(
+    r"(?:多少|几个|几次|几位|几名|几条|几篇|几项|几首|几部|几台|"
+    r"数量|数目|总数|个数|次数|人数|金额|价格|比例|占比|百分比|"
+    r"排名|第几|第[0-9一二三四五六七八九十]+|[\u4e00-\u9fff]{1,6}数)"
+)
+_QUERY_FILLER = re.compile(
+    r"(?:\b(?:please|what|which|who|whom|whose|when|where|"
+    r"how\s+many|how\s+much|is|are|was|were|the|a|an|of|for|in|on|to|"
+    r"latest|current)\b"
+    r"|请查询|请检索|请搜索|请核查|请核对|请核实|请帮我|请问|麻烦|"
+    r"帮我|帮忙|告诉我|想知道|了解一下|查一下|查查|看看|"
+    r"一共有多少(?:个|名|人|次|首|条|篇|位|项|万|亿)?|"
+    r"总共有多少(?:个|名|人|次|首|条|篇|位|项|万|亿)?|"
+    r"共有多少(?:个|名|人|次|首|条|篇|位|项|万|亿)?|"
+    r"有多少(?:个|名|人|次|首|条|篇|位|项|万|亿)?|"
+    r"是多少(?:个|名|人|次|首|条|篇|位|项|万|亿)?|"
+    r"为多少|多少个|多少名|多少人|多少次|多少首|多少条|多少篇|"
+    r"多少位|多少项|多少|几个|几次|几位|"
+    r"是什么|是谁|什么|哪些|哪个|哪里|哪儿|谁|何时|什么时候|"
+    r"哪一年|哪一天|怎么样|怎么|如何|是否|能否|可以|是不是|有没有|"
+    r"最新的?|最近的?|当前的?|目前的?|现在的?|截至|截止|"
+    r"这个|那个|该用户|该人物|该地区|该页面|该条目|该|其|的|了|"
+    r"吗|呢|吧|一共|总共|合计|究竟|到底|查询|检索|搜索|查找)",
+    re.IGNORECASE,
+)
+_QUERY_ANCHOR_STOP_TERMS = {
+    "信息",
+    "资料",
+    "内容",
+    "结果",
+    "答案",
+    "情况",
+    "问题",
+    "链接",
+    "网页",
+    "页面",
+    "搜索",
+    "查询",
+    "数据",
+    "数字",
+    "数值",
+    "人物",
+    "用户",
+    "网友",
+    "账号",
+    "账户",
+    "主页",
+    "年份",
+    "时间",
+    "日期",
+}
+_VALUE_GAP_FILLER = re.compile(
+    r"(?:共有|共计|合计|达到|显示为|记录为|约为|大约|已经|"
+    r"已|有|为|是|达|约|共|计|的|了|个|名|人|次|首|条|篇|位|项|部|台)"
+)
+_EXPLICIT_RELATION_VALUE = re.compile(
+    r"(?:名为|叫做|昵称(?:是|为)?|姓名(?:是|为)?|作者(?:是|为)?|"
+    r"提出者(?:是|为)?|创作者(?:是|为)?|博主(?:是|为)?|"
+    r"学历(?:是|为)?|身份(?:是|为)?)[：:\s]*"
+    r"([^\s，,。；;、]{2,24})"
 )
 _DEGREE_EVIDENCE = re.compile(
     r"(?:大一|本科|学士|大学)[^。！？\n]{0,8}在读"
@@ -77,20 +155,7 @@ _DEGREE_EVIDENCE = re.compile(
 _DEGREE_ABSENCE = re.compile(
     r"(?:尚未|没有|未获得|未取得|无)(?:学士)?学位"
 )
-_CANDIDATE_STOP_TERMS = {
-    "什么",
-    "多少",
-    "怎么",
-    "是否",
-    "请问",
-    "查询",
-    "截至",
-    "截止",
-    "当前",
-    "最新",
-    "这个",
-    "那个",
-}
+_MAX_CANDIDATE_GAP = 18
 
 
 def _tool_call_ids(message: Mapping[str, Any]) -> tuple[str, ...]:
@@ -1382,61 +1447,90 @@ class AgentEngine:
         )
 
     @staticmethod
-    def _candidate_terms(value: str) -> set[str]:
-        folded = str(value or "").casefold()
-        terms = {
-            term
-            for term in re.findall(r"[a-z0-9]{2,}", folded)
-            if term not in _CANDIDATE_STOP_TERMS
+    def _blank_matches(pattern: re.Pattern[str], value: str) -> str:
+        return pattern.sub(
+            lambda match: " " * len(match.group(0)),
+            value,
+        )
+
+    @classmethod
+    def _mask_non_candidate_spans(
+        cls,
+        value: str,
+        *,
+        mask_bare_years: bool = True,
+    ) -> str:
+        masked = cls._blank_matches(_URL_SPAN, str(value or ""))
+        masked = cls._blank_matches(_CITATION, masked)
+        masked = cls._blank_matches(_DATE_VALUE, masked)
+        masked = cls._blank_matches(_TIME_VALUE, masked)
+        if mask_bare_years:
+            masked = cls._blank_matches(_BARE_YEAR, masked)
+        return masked
+
+    @classmethod
+    def _date_tokens(cls, value: str) -> set[str]:
+        base = cls._blank_matches(_URL_SPAN, str(value or ""))
+        base = cls._blank_matches(_CITATION, base)
+        tokens = {
+            cls._normalize_date_token(match.group(0))
+            for match in _DATE_VALUE.finditer(base)
         }
-        for run in re.findall(r"[\u4e00-\u9fff]{2,}", folded):
-            if run not in _CANDIDATE_STOP_TERMS:
-                terms.add(run)
-            for size in (2, 3):
-                terms.update(
-                    run[index : index + size]
-                    for index in range(len(run) - size + 1)
-                    if run[index : index + size] not in _CANDIDATE_STOP_TERMS
-                )
-        return terms
+        without_dates = cls._blank_matches(_DATE_VALUE, base)
+        tokens.update(
+            cls._normalize_date_token(match.group(0))
+            for match in _BARE_YEAR.finditer(without_dates)
+        )
+        return {token for token in tokens if token}
 
-    @classmethod
-    def _candidate_sentences(
-        cls,
-        user_text: str,
-        title: str,
-        text: str,
-    ) -> list[str]:
-        query_terms = cls._candidate_terms(user_text + " " + title)
-        sentences: list[tuple[int, int, str]] = []
-        for raw in re.split(
-            r"(?<=[。！？!?；;])\s*",
-            str(text or ""),
-        ):
-            sentence = " ".join(raw.split()).strip()
-            if len(sentence) < 4:
-                continue
-            overlap = len(
-                query_terms
-                & cls._candidate_terms(title + " " + sentence)
+    @staticmethod
+    def _normalize_number_token(value: str) -> str:
+        return (
+            re.sub(r"[\s,]", "", str(value or ""))
+            .casefold()
+            .replace("％", "%")
+        )
+
+    @staticmethod
+    def _normalize_date_token(value: str) -> str:
+        parts = re.findall(r"\d+", str(value or ""))
+        if len(parts) >= 3:
+            return (
+                f"{int(parts[0]):04d}"
+                f"{int(parts[1]):02d}{int(parts[2]):02d}"
             )
-            has_fact = bool(_FACT_SIGNAL.search(sentence))
-            if overlap == 0:
-                continue
-            if not has_fact and overlap < 2:
-                continue
-            sentences.append((int(has_fact), overlap, sentence))
-        sentences.sort(key=lambda item: (item[0], item[1]), reverse=True)
-        return [item[2] for item in sentences]
+        if len(parts) == 2:
+            return f"{int(parts[0]):04d}{int(parts[1]):02d}"
+        if parts:
+            return f"{int(parts[0]):04d}"
+        return ""
 
     @classmethod
-    def _tool_candidates(
-        cls,
-        user_text: str,
+    def _query_anchors(cls, user_text: str) -> tuple[str, ...]:
+        cleaned = _QUERY_FILLER.sub(" | ", str(user_text or ""))
+        anchors: list[str] = []
+        for raw in re.split(r"[|，,。！？!?：:；;、/\s]+", cleaned):
+            anchor = raw.strip(" \"'“”‘’()（）[]【】")
+            folded = anchor.casefold()
+            if len(anchor) < 2 or folded in _QUERY_ANCHOR_STOP_TERMS:
+                continue
+            if (
+                _DATE_VALUE.fullmatch(anchor)
+                or _BARE_YEAR.fullmatch(anchor)
+            ):
+                continue
+            if not re.search(r"[\u4e00-\u9fffA-Za-z]", anchor):
+                continue
+            if folded not in anchors:
+                anchors.append(folded)
+        anchors.sort(key=len, reverse=True)
+        return tuple(anchors)
+
+    @staticmethod
+    def _evidence_items(
         outcomes: list[tuple[str, dict[str, Any]]],
     ) -> list[tuple[str, str]]:
-        candidates: list[tuple[str, str]] = []
-        seen: set[tuple[str, str]] = set()
+        items: list[tuple[str, str]] = []
         for name, content in outcomes:
             if name == "web_search" and content.get("ok") is True:
                 results = content.get("results")
@@ -1446,35 +1540,256 @@ class AgentEngine:
                     if not isinstance(item, dict):
                         continue
                     url = str(item.get("url") or "").strip()
+                    if not url:
+                        continue
                     title = str(item.get("title") or "").strip()
                     snippet = str(item.get("snippet") or "").strip()
-                    for sentence in cls._candidate_sentences(
-                        user_text,
-                        title,
-                        snippet,
-                    )[:1]:
-                        key = (sentence, url)
-                        if url and key not in seen:
-                            seen.add(key)
-                            candidates.append(key)
+                    if title:
+                        items.append((title, url))
+                    if snippet:
+                        items.append((snippet, url))
                 continue
             if name != "web_fetch" or content.get("ok") is not True:
                 continue
             url = str(
                 content.get("final_url") or content.get("url") or ""
             ).strip()
-            title = str(content.get("title") or "").strip()
             body = str(content.get("content") or "").strip()
-            for sentence in cls._candidate_sentences(
-                user_text,
-                title,
-                body,
-            )[:1]:
-                key = (sentence, url)
-                if url and key not in seen:
-                    seen.add(key)
-                    candidates.append(key)
-        return candidates[:3]
+            if url and body:
+                items.append((body, url))
+        return items
+
+    @staticmethod
+    def _split_evidence_sentences(value: str) -> list[str]:
+        return [
+            " ".join(part.split()).strip()
+            for part in re.split(r"[。！？!?\n；;]+", str(value or ""))
+            if part.strip()
+        ]
+
+    @staticmethod
+    def _candidate_gap(
+        sentence: str,
+        value_span: tuple[int, int],
+        anchor_span: tuple[int, int],
+    ) -> int:
+        value_start, value_end = value_span
+        anchor_start, anchor_end = anchor_span
+        if value_end <= anchor_start:
+            gap = sentence[value_end:anchor_start]
+        elif anchor_end <= value_start:
+            gap = sentence[anchor_end:value_start]
+        else:
+            return 0
+        gap = _VALUE_GAP_FILLER.sub("", gap)
+        gap = re.sub(r"[\s，,。；;：:、()（）\[\]【】]+", "", gap)
+        return len(gap)
+
+    @classmethod
+    def _sentence_candidates(
+        cls,
+        sentence: str,
+        anchors: tuple[str, ...],
+        *,
+        date_requested: bool,
+        quantity_requested: bool,
+    ) -> list[tuple[tuple[int, int, int], str]]:
+        base = cls._blank_matches(_URL_SPAN, sentence)
+        base = cls._blank_matches(_CITATION, base)
+        if _OVERCONSERVATIVE_ANSWER.search(base):
+            return []
+        folded = base.casefold()
+        anchor_hits: list[tuple[int, int, int, str]] = []
+        for anchor in anchors:
+            for match in re.finditer(re.escape(anchor), folded):
+                anchor_hits.append(
+                    (match.start(), match.end(), len(anchor), anchor)
+                )
+        if not anchor_hits:
+            return []
+
+        values: list[tuple[int, int, str]] = []
+        if date_requested:
+            for match in _DATE_VALUE.finditer(base):
+                values.append(
+                    (
+                        match.start(),
+                        match.end(),
+                        sentence[match.start() : match.end()],
+                    )
+                )
+            date_free = cls._blank_matches(_DATE_VALUE, base)
+            for match in _BARE_YEAR.finditer(date_free):
+                values.append(
+                    (
+                        match.start(),
+                        match.end(),
+                        sentence[match.start() : match.end()],
+                    )
+                )
+        else:
+            date_free = cls._blank_matches(_DATE_VALUE, base)
+
+        if quantity_requested:
+            number_source = cls._blank_matches(_TIME_VALUE, date_free)
+            number_source = cls._blank_matches(_BARE_YEAR, number_source)
+            for match in _NUMBER_VALUE.finditer(number_source):
+                values.append(
+                    (
+                        match.start(),
+                        match.end(),
+                        sentence[match.start() : match.end()],
+                    )
+                )
+
+        ranked: list[tuple[tuple[int, int, int], str]] = []
+        matched_anchors = len({hit[3] for hit in anchor_hits})
+        for start, end, raw_value in values:
+            raw_value = raw_value.strip()
+            if not raw_value:
+                continue
+            nearest = min(
+                anchor_hits,
+                key=lambda hit: (
+                    cls._candidate_gap(
+                        sentence,
+                        (start, end),
+                        (hit[0], hit[1]),
+                    ),
+                    -hit[2],
+                ),
+            )
+            gap = cls._candidate_gap(
+                sentence,
+                (start, end),
+                (nearest[0], nearest[1]),
+            )
+            if gap > _MAX_CANDIDATE_GAP:
+                continue
+            ranked.append(
+                ((matched_anchors, -gap, nearest[2]), raw_value)
+            )
+        return ranked
+
+    @classmethod
+    def _tool_candidates(
+        cls,
+        user_text: str,
+        outcomes: list[tuple[str, dict[str, Any]]],
+    ) -> list[tuple[str, str]]:
+        anchors = cls._query_anchors(user_text)
+        if not anchors:
+            return []
+        date_requested = bool(_DATE_REQUEST.search(user_text))
+        quantity_requested = bool(_QUANTITY_REQUEST.search(user_text))
+        ranked: list[tuple[tuple[int, int, int], str, str]] = []
+        for text, url in cls._evidence_items(outcomes):
+            for sentence in cls._split_evidence_sentences(text):
+                for rank, value in cls._sentence_candidates(
+                    sentence,
+                    anchors,
+                    date_requested=date_requested,
+                    quantity_requested=quantity_requested,
+                ):
+                    ranked.append((rank, value, url))
+        if not ranked:
+            return []
+
+        ranked.sort(key=lambda item: item[0], reverse=True)
+        best_rank = ranked[0][0]
+        min_gap = -best_rank[1]
+        candidates: list[tuple[str, str]] = []
+        seen_values: set[str] = set()
+        for rank, value, url in ranked:
+            if rank[0] != best_rank[0] or -rank[1] > min_gap + 1:
+                continue
+            key = cls._normalize_number_token(value)
+            if not key or key in seen_values:
+                continue
+            seen_values.add(key)
+            candidates.append((value, url))
+            if len(candidates) == 3:
+                break
+        return candidates
+
+    @classmethod
+    def _answer_has_tool_candidate(
+        cls,
+        user_text: str,
+        final_text: str,
+        outcomes: list[tuple[str, dict[str, Any]]],
+    ) -> bool:
+        evidence = "\n".join(
+            text for text, _url in cls._evidence_items(outcomes)
+        )
+        if not evidence.strip():
+            return False
+        answer = str(final_text or "")
+        date_requested = bool(_DATE_REQUEST.search(user_text))
+
+        answer_numbers = {
+            cls._normalize_number_token(match.group(0))
+            for match in _NUMBER_VALUE.finditer(
+                cls._mask_non_candidate_spans(answer)
+            )
+        }
+        evidence_numbers = {
+            cls._normalize_number_token(match.group(0))
+            for match in _NUMBER_VALUE.finditer(
+                cls._mask_non_candidate_spans(evidence)
+            )
+        }
+        if (answer_numbers & evidence_numbers) - {""}:
+            return True
+
+        if date_requested:
+            evidence_dates = cls._date_tokens(evidence)
+            for answer_date in cls._date_tokens(answer):
+                if any(
+                    evidence_date.startswith(answer_date)
+                    or answer_date.startswith(evidence_date)
+                    for evidence_date in evidence_dates
+                ):
+                    return True
+
+        evidence_without_urls = cls._blank_matches(_URL_SPAN, evidence)
+        for match in _QUOTED_VALUE.finditer(answer):
+            value = match.group(1).strip()
+            if (
+                len(value) >= 2
+                and "http" not in value.casefold()
+                and not _OVERCONSERVATIVE_ANSWER.search(value)
+                and value.casefold() in evidence_without_urls.casefold()
+            ):
+                return True
+
+        evidence_latin = {
+            token
+            for token in re.findall(
+                r"[a-z][a-z0-9_.-]{1,}",
+                evidence_without_urls.casefold(),
+            )
+        }
+        answer_without_urls = cls._blank_matches(_URL_SPAN, answer)
+        for token in re.findall(
+            r"[a-z][a-z0-9_.-]{1,}",
+            answer_without_urls.casefold(),
+        ):
+            if token in evidence_latin:
+                return True
+
+        folded_answer = answer_without_urls.casefold()
+        for match in _EXPLICIT_RELATION_VALUE.finditer(
+            evidence_without_urls
+        ):
+            value = match.group(1).strip("“”\"'《》()（）")
+            if (
+                len(value) >= 2
+                and not _OVERCONSERVATIVE_ANSWER.search(value)
+                and value.casefold() in folded_answer
+            ):
+                return True
+        return False
 
     @classmethod
     def _repair_degree_wording(
@@ -1499,23 +1814,6 @@ class AgentEngine:
             return final_text
         return _DEGREE_ABSENCE.sub("本科在读（学士阶段）", final_text)
 
-    @staticmethod
-    def _candidate_lead(sentence: str) -> str:
-        values = [
-            match.group(0).strip()
-            for match in _CANDIDATE_NUMBER.finditer(sentence)
-        ]
-        non_years = [
-            value
-            for value in values
-            if not re.fullmatch(r"(?:19|20)\d{2}", value)
-        ]
-        if non_years:
-            return non_years[-1]
-        if values:
-            return values[-1]
-        return sentence
-
     def _apply_answer_strategy(
         self,
         user_text: str,
@@ -1531,17 +1829,22 @@ class AgentEngine:
         )
         if not _OVERCONSERVATIVE_ANSWER.search(final_text):
             return final_text
+        if self._answer_has_tool_candidate(
+            user_text,
+            final_text,
+            outcomes,
+        ):
+            return final_text
         candidates = self._tool_candidates(user_text, outcomes)
         if not candidates:
             return final_text
 
         if len(candidates) == 1:
-            sentence, url = candidates[0]
-            answer = self._candidate_lead(sentence)
+            answer = candidates[0][0]
         else:
             answer = "主要候选：\n" + "\n".join(
-                f"- {self._candidate_lead(sentence)}（来源：{url}）"
-                for sentence, url in candidates
+                f"- {value}（来源：{url}）"
+                for value, url in candidates
             )
         boundary = self._evidence_boundary_note(research, outcomes)
         emit(
