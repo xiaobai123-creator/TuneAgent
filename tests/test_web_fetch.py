@@ -6,6 +6,7 @@ import socket
 import unittest
 from email.message import Message
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import patch
 from urllib.error import HTTPError
 from urllib.request import Request
@@ -18,9 +19,11 @@ from tuneagent.platforms.web_fetch import (
     MAX_RESPONSE_BYTES,
     _SafeRedirectHandler,
     _head_media,
+    _render_with_playwright,
     _validate_remote_url,
     _verify_media_assets,
     fetch_web_safe,
+    harness_trusted_proxy_context,
     is_spa_shell,
 )
 
@@ -57,8 +60,14 @@ class FakeResponse:
 
 
 class FakePlaywrightPage:
-    def __init__(self, html: str) -> None:
+    def __init__(
+        self,
+        html: str,
+        route_urls: list[str] | None = None,
+    ) -> None:
         self.html = html
+        self.route_urls = list(route_urls or ())
+        self.routes: list[FakePlaywrightRoute] = []
         self.route_handler = None
         self.goto_url = ""
 
@@ -69,14 +78,36 @@ class FakePlaywrightPage:
     def goto(self, url: str, **kwargs) -> None:
         del kwargs
         self.goto_url = url
+        for route_url in self.route_urls:
+            route = FakePlaywrightRoute(route_url)
+            self.routes.append(route)
+            if self.route_handler is not None:
+                self.route_handler(route)
 
     def content(self) -> str:
         return self.html
 
 
+class FakePlaywrightRoute:
+    def __init__(self, url: str) -> None:
+        self.request = SimpleNamespace(url=url)
+        self.aborted = False
+        self.continued = False
+
+    def abort(self) -> None:
+        self.aborted = True
+
+    def continue_(self) -> None:
+        self.continued = True
+
+
 class FakePlaywrightContext:
-    def __init__(self, html: str) -> None:
-        self.page = FakePlaywrightPage(html)
+    def __init__(
+        self,
+        html: str,
+        route_urls: list[str] | None = None,
+    ) -> None:
+        self.page = FakePlaywrightPage(html, route_urls)
         self.closed = False
 
     def new_page(self) -> FakePlaywrightPage:
@@ -87,8 +118,12 @@ class FakePlaywrightContext:
 
 
 class FakePlaywrightBrowser:
-    def __init__(self, html: str) -> None:
-        self.context = FakePlaywrightContext(html)
+    def __init__(
+        self,
+        html: str,
+        route_urls: list[str] | None = None,
+    ) -> None:
+        self.context = FakePlaywrightContext(html, route_urls)
         self.closed = False
 
     def new_context(self) -> FakePlaywrightContext:
@@ -109,14 +144,22 @@ class FakeChromium:
 
 
 class FakePlaywright:
-    def __init__(self, html: str) -> None:
-        self.browser = FakePlaywrightBrowser(html)
+    def __init__(
+        self,
+        html: str,
+        route_urls: list[str] | None = None,
+    ) -> None:
+        self.browser = FakePlaywrightBrowser(html, route_urls)
         self.chromium = FakeChromium(self.browser)
 
 
 class FakePlaywrightFactory:
-    def __init__(self, html: str) -> None:
-        self.playwright = FakePlaywright(html)
+    def __init__(
+        self,
+        html: str,
+        route_urls: list[str] | None = None,
+    ) -> None:
+        self.playwright = FakePlaywright(html, route_urls)
 
     def __enter__(self) -> FakePlaywright:
         return self.playwright
@@ -696,7 +739,7 @@ class WebFetchTests(unittest.TestCase):
                         "https://public-ipv6.example/article"
                     )
 
-    def test_proxy_skips_domain_dns_precheck_but_keeps_hard_blocks(
+    def test_proxy_environment_does_not_skip_dns_precheck(
         self,
     ) -> None:
         proxy_env = {
@@ -709,6 +752,28 @@ class WebFetchTests(unittest.TestCase):
                 "tuneagent.platforms.web_fetch.socket.getaddrinfo",
                 return_value=_getaddrinfo("127.0.0.1"),
             ) as getaddrinfo,
+            self.assertRaisesRegex(ValueError, "私网"),
+        ):
+            _validate_remote_url(
+                "https://www.youtube.com/@NGCTaiwan/videos"
+            )
+
+        getaddrinfo.assert_called_once()
+
+    def test_harness_trusted_proxy_context_skips_domain_dns_but_keeps_hard_blocks(
+        self,
+    ) -> None:
+        proxy_env = {
+            "HTTP_PROXY": "http://127.0.0.1:9",
+            "HTTPS_PROXY": "http://127.0.0.1:9",
+        }
+        with (
+            patch.dict(os.environ, proxy_env, clear=True),
+            harness_trusted_proxy_context(enabled=True),
+            patch(
+                "tuneagent.platforms.web_fetch.socket.getaddrinfo",
+                return_value=_getaddrinfo("127.0.0.1"),
+            ) as getaddrinfo,
         ):
             parsed = _validate_remote_url(
                 "https://www.youtube.com/@NGCTaiwan/videos"
@@ -717,7 +782,7 @@ class WebFetchTests(unittest.TestCase):
         self.assertEqual(parsed.hostname, "www.youtube.com")
         getaddrinfo.assert_not_called()
 
-        with patch.dict(os.environ, proxy_env, clear=True):
+        with harness_trusted_proxy_context(enabled=True):
             for url in (
                 "https://127.0.0.1/",
                 "https://169.254.169.254/latest/meta-data/",
@@ -729,6 +794,67 @@ class WebFetchTests(unittest.TestCase):
                 _validate_remote_url(
                     "https://metadata.google.internal/latest/meta-data/"
                 )
+
+    def test_public_redirect_to_private_resolving_domain_is_blocked(
+        self,
+    ) -> None:
+        def resolve(hostname: str, port: int, *, type: int):
+            del port, type
+            if hostname == "internal.example":
+                return _getaddrinfo("127.0.0.1")
+            return _getaddrinfo("93.184.216.34")
+
+        handler = _SafeRedirectHandler()
+        request = Request("https://public.example/start")
+        with (
+            patch(
+                "tuneagent.platforms.web_fetch.socket.getaddrinfo",
+                side_effect=resolve,
+            ),
+            self.assertRaisesRegex(ValueError, "私网"),
+        ):
+            handler.redirect_request(
+                request,
+                None,
+                302,
+                "Found",
+                {},
+                "https://internal.example/private",
+            )
+
+    def test_playwright_subresources_use_unified_security_policy(
+        self,
+    ) -> None:
+        factory = FakePlaywrightFactory(
+            "<html><body>rendered</body></html>",
+            route_urls=[
+                "https://public.example/app.js",
+                "http://127.0.0.1/private.js",
+            ],
+        )
+
+        def resolve(hostname: str, port: int, *, type: int):
+            del port, type
+            if hostname == "public.example":
+                return _getaddrinfo("93.184.216.34")
+            return _getaddrinfo(hostname)
+
+        with patch(
+            "tuneagent.platforms.web_fetch.socket.getaddrinfo",
+            side_effect=resolve,
+        ):
+            rendered = _render_with_playwright(
+                "https://public.example/spa",
+                playwright_factory=lambda: factory,
+            )
+
+        self.assertIn("rendered", rendered)
+        routes = factory.playwright.browser.context.page.routes
+        self.assertEqual(len(routes), 2)
+        self.assertTrue(routes[0].continued)
+        self.assertFalse(routes[0].aborted)
+        self.assertTrue(routes[1].aborted)
+        self.assertFalse(routes[1].continued)
 
     def test_redirect_target_is_revalidated(self) -> None:
         handler = _SafeRedirectHandler()

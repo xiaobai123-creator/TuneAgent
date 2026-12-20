@@ -195,10 +195,12 @@ Harness 模型调用次数。
 `inspect_image(url, question?)` 是受控视觉证据工具，使用当前 `LLMClient`
 已配置的模型、`base_url` 和 API key；在 Harness 中即平台下发的
 `--baseurl` 与临时 key。请求采用 OpenAI `image_url` 内容项，默认把本地
-抓取并校验后的图片编码为 data URI 发送，`max_tokens >= 512`、
+抓取并校验后的图片编码为 data URI 发送，`max_tokens >= 2048`、
 `temperature=0`；优先读取 `choices[0].message.content`，仅当 content 为空时
 从 `reasoning_content` 中提取包含 `answer`/`confidence` 的合法 JSON，
-`reasoning_content` 原文不进入工具结果、trace 或最终答案。
+`reasoning_content` 原文不进入工具结果、trace 或最终答案。解析失败时保留
+`finish_reason` 与请求的 `max_tokens` 诊断，`finish_reason=length` 不误报为
+“图片无法辨认”，且视觉请求不自动重试、不增加每题模型调用次数。
 
 - 图片 URL 复用 `web_fetch` 的 URL/DNS/私网/重定向校验；仅接受
   PNG/JPEG/WebP/GIF，并校验响应类型与文件魔数。
@@ -216,10 +218,14 @@ Harness 模型调用次数。
 `web_fetch` 的边界：
 
 - 只接受 `http/https`，不接受 URL 内嵌用户名或密码；
-- 请求前及每次重定向前校验地址：无代理时解析 DNS，拒绝回环、私网、链路
+- 普通域名、重定向目标、媒体 HEAD 和 Playwright 子资源统一经过
+  `_validate_remote_url`：无受信代理模式时解析 DNS，拒绝回环、私网、链路
   本地、组播、保留地址和云元数据地址；IPv6 按 `2000::/3` 全局单播范围
-  校验并额外排除文档、基准测试、ORCHID、6to4 等特殊网段。配置代理时跳过
-  域名本地 DNS 预检，但仍硬拦截显式私网/回环/元数据 IP 与本机/内部主机名；
+  校验并额外排除文档、基准测试、ORCHID、6to4 等特殊网段。
+- 仅 Harness 入口可显式启用受信代理上下文，前提是“Harness 平台代理负责
+  出网隔离”；该模式允许域名 DNS 交由代理端解析，但普通环境变量代理不会
+  全局跳过校验。显式私网/回环/元数据 IP、localhost 和元数据主机在两种
+  模式下都硬拦截；若 `NO_PROXY` 绕过代理，仍回退到本地 DNS 校验；
 - 限制重定向次数、请求超时、响应字节数和最终正文长度；
 - 接受文本、HTML、JSON、XML 和常见图片/视频媒体；不把 PDF 或未知二进制当作正文；
 - 用标准库 `HTMLParser` 去除 `script/style/noscript`，不执行网页中的命令；

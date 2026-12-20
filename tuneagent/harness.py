@@ -28,6 +28,7 @@ from tuneagent.agent.tool_executor import (
     WEB_FETCH_TOOL,
     WEB_SEARCH_TOOL,
 )
+from tuneagent.platforms.web_fetch import harness_trusted_proxy_context
 
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
 HARNESS_KEY_ENV = "TUNEAGENT_HARNESS_TEMP_KEY"
@@ -573,7 +574,11 @@ def run_harness_prompt(
             limits=HARNESS_AGENT_LIMITS,
         )
         events: list[Any] = []
-        result = engine.run_turn(prompt, event_sink=events.append)
+        # Only the Harness platform proxy is trusted for egress isolation;
+        # ordinary CLI/environment proxy variables never enable this mode.
+        trusted_proxy_enabled = bool(_harness_proxy_url(baseurl))
+        with harness_trusted_proxy_context(enabled=trusted_proxy_enabled):
+            result = engine.run_turn(prompt, event_sink=events.append)
     finally:
         os.environ.pop(HARNESS_KEY_ENV, None)
 

@@ -27,6 +27,7 @@ from tuneagent.harness import (
 )
 from tuneagent.agent.events import AgentEvent, AgentTurnResult, EventKind
 from tuneagent.agent.llm_client import LLMCompletion, ToolCall
+from tuneagent.platforms.web_fetch import _trusted_proxy_policy
 
 
 class HarnessArgumentTests(unittest.TestCase):
@@ -251,6 +252,49 @@ class HarnessTraceTests(unittest.TestCase):
 
 
 class HarnessProtocolTests(unittest.TestCase):
+    def test_run_enables_trusted_proxy_only_with_harness_proxy(self) -> None:
+        seen_policy: list[bool] = []
+
+        class PolicyEngine:
+            def __init__(self, *args, **kwargs) -> None:
+                del args, kwargs
+                self.messages = [{"role": "system", "content": "system"}]
+
+            def run_turn(self, prompt, *, event_sink=None):
+                del prompt, event_sink
+                seen_policy.append(_trusted_proxy_policy() is not None)
+                return AgentTurnResult(final_text="answer", events=())
+
+        llm = SimpleNamespace(
+            models=(
+                SimpleNamespace(base_url="https://bench.example/v1"),
+            )
+        )
+        for proxy_env, expected in (
+            (
+                {"HTTPS_PROXY": "http://127.0.0.1:9"},
+                True,
+            ),
+            ({}, False),
+        ):
+            with tempfile.TemporaryDirectory() as tmp:
+                with (
+                    patch.dict(os.environ, proxy_env, clear=True),
+                    patch(
+                        "tuneagent.harness.AgentEngine",
+                        PolicyEngine,
+                    ),
+                ):
+                    result = run_harness_prompt(
+                        baseurl="https://bench.example/v1",
+                        key="secret",
+                        prompt="问题",
+                        workspace=tmp,
+                        llm_client=llm,  # type: ignore[arg-type]
+                    )
+            self.assertEqual(result.answer, "answer")
+            self.assertEqual(seen_policy[-1], expected)
+
     def test_chat_request_uses_explicit_proxy_and_ca_bundle(self) -> None:
         requests_seen: list[tuple[str, str, str]] = []
 

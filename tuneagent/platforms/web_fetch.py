@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import concurrent.futures
+import contextlib
+import contextvars
 import ipaddress
 import json
 import os
@@ -35,6 +37,10 @@ BLOCKED_HOSTNAMES = {
     "metadata.google.internal",
 }
 BLOCKED_HOST_SUFFIXES = (".internal", ".local", ".localhost")
+TRUSTED_PROXY_EGRESS_PREMISE = (
+    "Harness 平台代理负责出网隔离；仅在 Harness 显式受信执行上下文中，"
+    "域名 DNS 交由代理端解析，显式私网 IP、localhost 和云元数据主机仍硬拦截。"
+)
 _CGNAT_NETWORK = ipaddress.ip_network("100.64.0.0/10")
 _IPV6_GLOBAL_UNICAST_NETWORK = ipaddress.ip_network("2000::/3")
 _IPV6_BLOCKED_NETWORKS = (
@@ -69,6 +75,40 @@ _VIDEO_EXTENSIONS = {
 
 class WebFetchError(ValueError):
     """A safe, user-facing web fetch failure."""
+
+
+@dataclass(frozen=True, slots=True)
+class _TrustedProxyPolicy:
+    source: str
+    premise: str = TRUSTED_PROXY_EGRESS_PREMISE
+
+
+_TRUSTED_PROXY_POLICY: contextvars.ContextVar[
+    _TrustedProxyPolicy | None
+] = contextvars.ContextVar(
+    "tuneagent_trusted_proxy_policy",
+    default=None,
+)
+
+
+@contextlib.contextmanager
+def harness_trusted_proxy_context(*, enabled: bool):
+    """Explicit Harness-only proxy egress-isolation mode."""
+
+    if not enabled:
+        yield
+        return
+    token = _TRUSTED_PROXY_POLICY.set(
+        _TrustedProxyPolicy(source="harness-platform")
+    )
+    try:
+        yield
+    finally:
+        _TRUSTED_PROXY_POLICY.reset(token)
+
+
+def _trusted_proxy_policy() -> _TrustedProxyPolicy | None:
+    return _TRUSTED_PROXY_POLICY.get()
 
 
 @dataclass(frozen=True, slots=True)
@@ -581,20 +621,6 @@ def _parse_ip_literal(
         return None
 
 
-def _proxy_configured_for_url(parsed: urllib.parse.SplitResult) -> bool:
-    hostname = (parsed.hostname or "").rstrip(".").casefold()
-    if not hostname:
-        return False
-    try:
-        if urllib.request.proxy_bypass(hostname):
-            return False
-    except OSError:
-        pass
-    proxies = urllib.request.getproxies()
-    scheme = parsed.scheme.casefold()
-    return bool(proxies.get(scheme) or proxies.get("all"))
-
-
 def _validate_remote_url(url: str) -> urllib.parse.SplitResult:
     if not isinstance(url, str) or not url.strip():
         raise WebFetchError("url 必须是非空字符串")
@@ -620,7 +646,14 @@ def _validate_remote_url(url: str) -> urllib.parse.SplitResult:
     except ValueError as error:
         raise WebFetchError("网页地址端口无效") from error
 
-    if _proxy_configured_for_url(parsed):
+    trusted_proxy = _trusted_proxy_policy()
+    bypass_proxy = False
+    if trusted_proxy is not None:
+        try:
+            bypass_proxy = urllib.request.proxy_bypass(normalized_host)
+        except OSError:
+            bypass_proxy = False
+    if trusted_proxy is not None and not bypass_proxy:
         literal = _parse_ip_literal(normalized_host)
         if literal is not None:
             _validate_public_address(str(literal))
@@ -778,7 +811,12 @@ def _verify_media_assets(
         max_workers=len(targets),
         thread_name_prefix="tuneagent-media-head",
     ) as executor:
-        futures = [executor.submit(_head_media, asset) for asset in targets]
+        futures = []
+        for asset in targets:
+            request_context = contextvars.copy_context()
+            futures.append(
+                executor.submit(request_context.run, _head_media, asset)
+            )
         for index, future in enumerate(futures):
             try:
                 result[index] = future.result()
@@ -813,10 +851,14 @@ def _render_with_playwright(
             context = browser.new_context()
             try:
                 page = context.new_page()
+                route_context = contextvars.copy_context()
 
                 def route_handler(route: Any) -> None:
                     try:
-                        _validate_remote_url(route.request.url)
+                        route_context.run(
+                            _validate_remote_url,
+                            route.request.url,
+                        )
                     except Exception:
                         route.abort()
                     else:

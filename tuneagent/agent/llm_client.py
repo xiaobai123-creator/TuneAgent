@@ -18,7 +18,7 @@ PROJECT_ROOT = Path(__file__).resolve().parents[2]
 DEFAULT_CONFIG_PATH = PROJECT_ROOT / "config" / "llm_models.toml"
 DEFAULT_TIMEOUT_SECONDS = 30.0
 ERROR_DETAIL_LIMIT = 4000
-VISION_MAX_TOKENS = 512
+VISION_MAX_TOKENS = 2048
 MAX_VISION_IMAGE_REFERENCE_CHARS = 6 * 1024 * 1024
 VISION_SYSTEM_PROMPT = (
     "你是图像证据读取器。只报告图片中实际可见的内容，不得补充图片里"
@@ -452,6 +452,7 @@ class LLMClient:
                 if model.name != self.current_model.name
             ),
         ]
+        requested_max_tokens = max(VISION_MAX_TOKENS, int(max_tokens))
         failures: list[str] = []
         status_codes: list[int] = []
 
@@ -468,16 +469,25 @@ class LLMClient:
                 response = client.chat.completions.create(
                     model=model.model,
                     messages=messages,
-                    max_tokens=max(VISION_MAX_TOKENS, int(max_tokens)),
+                    max_tokens=requested_max_tokens,
                     temperature=float(temperature),
                 )
-                content = self._parse_vision_content(response)
+                content = self._parse_vision_content(
+                    response,
+                    max_tokens=requested_max_tokens,
+                )
             except Exception as error:
                 status_code = _error_status_code(error)
                 if status_code is not None:
                     status_codes.append(status_code)
                 error_type = type(error).__name__
                 detail = _safe_error_detail(error, api_key)
+                parameter_note = self._vision_parameter_note(
+                    error,
+                    requested_max_tokens,
+                )
+                if parameter_note:
+                    detail = f"{detail}{parameter_note}"
                 status_text = f"HTTP {status_code} / " if status_code else ""
                 failures.append(
                     f"{model.name} 视觉请求失败（{status_text}"
@@ -506,13 +516,25 @@ class LLMClient:
         )
 
     @staticmethod
-    def _parse_vision_content(response: Any) -> str:
+    def _parse_vision_content(
+        response: Any,
+        *,
+        max_tokens: int | None = None,
+    ) -> str:
         choices = getattr(response, "choices", None)
         if not choices:
             raise ValueError("视觉响应缺少 choices")
-        message = getattr(choices[0], "message", None)
+        choice = choices[0]
+        message = getattr(choice, "message", None)
         if message is None:
             raise ValueError("视觉响应缺少 message")
+        finish_reason = str(
+            getattr(choice, "finish_reason", "") or ""
+        ).strip()
+        diagnostic = LLMClient._vision_diagnostic(
+            finish_reason=finish_reason,
+            max_tokens=max_tokens,
+        )
         content = getattr(message, "content", "")
         if isinstance(content, str) and content.strip():
             return content.strip()
@@ -522,8 +544,44 @@ class LLMClient:
             raise ValueError(
                 "视觉响应缺少 choices[0].message.content，"
                 "且 reasoning_content 中没有可提取的 JSON"
+                + diagnostic
             )
-        return LLMClient._extract_vision_json_from_reasoning(reasoning)
+        try:
+            return LLMClient._extract_vision_json_from_reasoning(reasoning)
+        except ValueError as error:
+            raise ValueError(f"{error}{diagnostic}") from error
+
+    @staticmethod
+    def _vision_diagnostic(
+        *,
+        finish_reason: str = "",
+        max_tokens: int | None = None,
+    ) -> str:
+        parts: list[str] = []
+        if finish_reason:
+            parts.append(f"finish_reason={finish_reason}")
+        if max_tokens is not None:
+            parts.append(f"max_tokens={max_tokens}")
+        return f"（{'，'.join(parts)}）" if parts else ""
+
+    @staticmethod
+    def _vision_parameter_note(error: Exception, max_tokens: int) -> str:
+        detail = str(error).casefold()
+        if "max_tokens" not in detail:
+            return ""
+        unsupported_markers = (
+            "unsupported",
+            "not supported",
+            "unknown parameter",
+            "unrecognized",
+            "invalid",
+        )
+        if not any(marker in detail for marker in unsupported_markers):
+            return ""
+        return (
+            f"（视觉参数探测：max_tokens={max_tokens} 不受当前平台支持，"
+            "未自动重试）"
+        )
 
     @staticmethod
     def _extract_vision_json_from_reasoning(reasoning: str) -> str:

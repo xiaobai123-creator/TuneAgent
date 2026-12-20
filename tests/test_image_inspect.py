@@ -26,6 +26,7 @@ from tuneagent.agent.llm_client import (
     LLMCompletion,
     ModelConfig,
     ToolCall,
+    VISION_MAX_TOKENS,
 )
 from tuneagent.agent.tool_executor import MusicToolExecutor
 from tuneagent.harness import (
@@ -272,7 +273,10 @@ class LLMVisionRequestTests(unittest.TestCase):
 
         self.assertEqual(len(requests), 2)
         for request, reference in zip(requests, references):
-            self.assertGreaterEqual(int(request["max_tokens"]), 512)
+            self.assertGreaterEqual(
+                int(request["max_tokens"]),
+                VISION_MAX_TOKENS,
+            )
             self.assertEqual(request["temperature"], 0.0)
             messages = request["messages"]
             self.assertIn("图例", messages[0]["content"])
@@ -304,7 +308,8 @@ class LLMVisionRequestTests(unittest.TestCase):
                                 '{"answer":"VISION-7391","confidence":0.84,'
                                 '"scratch":"SECRET-JSON-FIELD"} trailing'
                             ),
-                        )
+                        ),
+                        finish_reason="length",
                     )
                 ]
             )
@@ -336,6 +341,95 @@ class LLMVisionRequestTests(unittest.TestCase):
         )
         self.assertNotIn(secret, completion.content)
         self.assertNotIn("SECRET-JSON-FIELD", completion.content)
+
+    def test_complete_vision_reports_length_without_unreadable_misreport(
+        self,
+    ) -> None:
+        create_calls = 0
+        secret = "SECRET-REASONING-WITHOUT-JSON"
+
+        def create(**kwargs: object):
+            nonlocal create_calls
+            create_calls += 1
+            del kwargs
+            return SimpleNamespace(
+                choices=[
+                    SimpleNamespace(
+                        finish_reason="length",
+                        message=SimpleNamespace(
+                            content="",
+                            reasoning_content=f"{secret} still reasoning",
+                        ),
+                    )
+                ]
+            )
+
+        config = ModelConfig(
+            name="vision-model",
+            model="deepseek-v4.1-flash",
+            base_url="https://bench.example/v1",
+            api_key_env="VISION_PROBE_KEY",
+        )
+        client = LLMClient(
+            [config],
+            client_factory=lambda _config, _key: SimpleNamespace(
+                chat=SimpleNamespace(
+                    completions=SimpleNamespace(create=create)
+                )
+            ),
+        )
+        with patch.dict(
+            os.environ,
+            {"VISION_PROBE_KEY": "sk-secret-vision-key"},
+            clear=True,
+        ):
+            with self.assertRaises(LLMClientError) as raised:
+                client.complete_vision(IMAGE_URL, "读取图表")
+
+        message = str(raised.exception)
+        self.assertEqual(create_calls, 1)
+        self.assertIn("finish_reason=length", message)
+        self.assertIn(f"max_tokens={VISION_MAX_TOKENS}", message)
+        self.assertNotIn("无法辨认", message)
+        self.assertNotIn(secret, message)
+
+    def test_complete_vision_records_unsupported_max_tokens_without_retry(
+        self,
+    ) -> None:
+        create_calls = 0
+
+        def create(**kwargs: object):
+            nonlocal create_calls
+            create_calls += 1
+            del kwargs
+            raise ValueError("Unsupported parameter: max_tokens")
+
+        config = ModelConfig(
+            name="vision-model",
+            model="deepseek-v4.1-flash",
+            base_url="https://bench.example/v1",
+            api_key_env="VISION_PROBE_KEY",
+        )
+        client = LLMClient(
+            [config],
+            client_factory=lambda _config, _key: SimpleNamespace(
+                chat=SimpleNamespace(
+                    completions=SimpleNamespace(create=create)
+                )
+            ),
+        )
+        with patch.dict(
+            os.environ,
+            {"VISION_PROBE_KEY": "sk-secret-vision-key"},
+            clear=True,
+        ):
+            with self.assertRaises(LLMClientError) as raised:
+                client.complete_vision(IMAGE_URL, "读取图表")
+
+        message = str(raised.exception)
+        self.assertEqual(create_calls, 1)
+        self.assertIn(f"max_tokens={VISION_MAX_TOKENS}", message)
+        self.assertIn("未自动重试", message)
 
     def test_complete_vision_rejects_reasoning_without_valid_json(
         self,
@@ -425,6 +519,60 @@ class LLMVisionRequestTests(unittest.TestCase):
 
 
 class ImageInspectionTests(unittest.TestCase):
+    def test_length_truncation_is_not_reported_as_unreadable(self) -> None:
+        def create(**kwargs: object):
+            del kwargs
+            return SimpleNamespace(
+                choices=[
+                    SimpleNamespace(
+                        finish_reason="length",
+                        message=SimpleNamespace(
+                            content="",
+                            reasoning_content="reasoning without final JSON",
+                        ),
+                    )
+                ]
+            )
+
+        config = ModelConfig(
+            name="vision-model",
+            model="deepseek-v4.1-flash",
+            base_url="https://bench.example/v1",
+            api_key_env="VISION_PROBE_KEY",
+        )
+        vision_client = LLMClient(
+            [config],
+            client_factory=lambda _config, _key: SimpleNamespace(
+                chat=SimpleNamespace(
+                    completions=SimpleNamespace(create=create)
+                )
+            ),
+        )
+        with (
+            patch(
+                "tuneagent.platforms.web_fetch._validate_remote_url"
+            ),
+            patch(
+                "tuneagent.platforms.web_fetch._open_url",
+                return_value=FakeHTTPResponse(PNG_BYTES),
+            ),
+            patch.dict(
+                os.environ,
+                {"VISION_PROBE_KEY": "sk-secret-vision-key"},
+                clear=True,
+            ),
+        ):
+            result = inspect_image_evidence(
+                url=IMAGE_URL,
+                question="读取图表",
+                vision_client=vision_client,
+            )
+
+        self.assertFalse(result["ok"])
+        self.assertIn("finish_reason=length", result["error"])
+        self.assertIn(f"max_tokens={VISION_MAX_TOKENS}", result["error"])
+        self.assertNotIn("无法辨认", result["error"])
+
     def test_supports_url_and_base64_request_modes(self) -> None:
         for mode in ("url", "base64"):
             with self.subTest(mode=mode):

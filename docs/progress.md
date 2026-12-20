@@ -19,12 +19,14 @@
 
 ## 当前阶段
 
-- 阶段：当前已提交 HEAD 为 `f9323c0`（受控图片证据理解 `inspect_image`）。
-  在该提交之上完成了六项通用修复（视觉空 content 回退、关键来源相关性
-  门控、grounding 双向 URL 匹配与候选保留、Harness 每轮搜索调度、YouTube
-  IPv6/代理校验、榜单图片证据触发），本地实现与验收完成，**尚未提交**。
-- 本轮基线为 **269 passed, 90 subtests passed**；六项修复完成后全量测试为
-  **282 passed, 98 subtests passed**。
+- 阶段：六项通用修复已提交并推送为 `a1525da`（视觉空 content 回退、关键
+  来源相关性门控、grounding 双向 URL 匹配与候选保留、Harness 每轮搜索
+  调度、YouTube IPv6/代理校验、榜单图片证据触发）。在该提交之上完成的
+  视觉 `max_tokens=2048`、截断诊断和受信代理网络策略收紧，随本轮提交
+  一并纳入。
+- 本轮基线为 **269 passed, 90 subtests passed**；六项修复后为
+  **282 passed, 98 subtests passed**；视觉预算与网络策略收紧后全量测试为
+  **289 passed, 98 subtests passed**。
 - 2026-12-14 已完成 Harness Bench 3072 新版协议适配，当前全量测试为
   **239 passed**。
 - 用户已在 3072 平台重新登录成功，参赛 ID 仍为 `HB-36FF1`，设备已绑定
@@ -47,8 +49,9 @@
   或第三方模型端点问题，更可能是 Agent 工具循环消耗了单题模型调用预算。
 - 完成 Harness 专属调用预算、429 收尾和候选答案首句优化后，用户已确认
   第三轮全部题目执行通过，没有再报告 429、超时、格式错误或执行失败。
-  用户尚未提供第三轮 run ID、最终正确率、排名或逐题结果，因此不能把
-  “执行通过”写成“答案全对”。
+  用户已提供第三轮执行结果确认和 v2 错题证据（见下节）；仓库仍未记录
+  第三轮 run ID、最终正确率、排名和完整逐题列表，因此不能把“执行通过”
+  写成“答案全对”。
 - 历史正式首跑成绩（3071）：
 
   | 项目 | 结果 |
@@ -65,11 +68,12 @@
 
 ## 进行中的任务
 
-当前目标是对六项通用修复做用户侧审阅后决定提交/推送，并在拿到 Harness
-临时凭据后做平台内小图与抓取复核；3072 第三轮评判结果和逐题轨迹仍待
-用户提供，3071 的 7 题错题定位作为历史问题保留。
+当前目标是提交并推送视觉预算与网络策略收紧，随后等待用户侧审查；在拿到
+Harness 临时凭据后用平台模型复核公开折线图。用户已提供 3072 第三轮执行
+通过确认和 v2 错题证据；第三轮 run ID、最终正确率、排名和完整逐题列表
+仍无仓库记录。3071 的 7 题错题定位作为历史问题保留。
 
-### 2026-12-20 六项通用修复（未提交）
+### 2026-12-20 六项通用修复（已提交 `a1525da`）
 
 - **视觉空 content 回退**：`_parse_vision_content` 优先读取
   `choices[0].message.content`；仅当 content 为空时，从
@@ -94,8 +98,8 @@
 - **web_fetch 地址校验**：真实服务器复现发现 YouTube 域名 DNS 会返回
   IPv6 `2001::1`，旧逻辑因 `is_global/is_private` 将其拒绝。现已按
   `2000::/3` IPv6 全局单播范围校验，并显式拦截私网、回环、链路本地、
-  组播、文档、基准测试、ORCHID、6to4 等网段；同时保留代理场景下跳过域名
-  DNS 预检、但对显式私网/回环/元数据 IP 和本机/内部主机名硬拦截。
+  组播、文档、基准测试、ORCHID、6to4 等网段。代理相关策略随后进一步收紧，
+  见下节。
 - **榜单图片证据触发**：目标命中互动榜/榜单/排行/前五名/排名第一等模式且
   已有微博/小红书/公众号帖子 URL 时，research guidance 提示先 `web_fetch`
   取图片候选再 `inspect_image`；若已抓取帖子正文且未检出名单文字，允许
@@ -104,7 +108,7 @@
 
 本轮验收结果：
 
-- 全量离线测试：`282 passed, 98 subtests passed`。
+- 六项修复阶段全量离线测试：`282 passed, 98 subtests passed`。
 - 30 题内部评测（锁定 `deepseek-flash`，输出在忽略目录
   `data/evals/20261220-repair-regression/`）：30/30 无执行错误，
   `valid_fetch_rate=0.933`，`gate_defied_cases=0`；1 题
@@ -123,6 +127,72 @@
   `--baseurl/--key`，因此未在正式 Harness 平台进程内重复该探测；空
   content + reasoning JSON 回退路径另有 provider 形态回归测试覆盖。
 
+### 2026-12-20 视觉预算与网络策略收紧
+
+- **视觉请求预算**：`VISION_MAX_TOKENS` 从 `512` 提高到 `2048`，默认请求
+  至少使用 2048 tokens，使 reasoning 模型有空间在推理后输出完整 JSON。
+  `inspect_image` 仍每题最多 1 次，Harness 模型总调用次数未增加；视觉解析
+  不自动重试。平台若不支持 `max_tokens`，错误详情记录参数探测结果
+  （`max_tokens=...`、未自动重试），避免盲目重发模型请求。
+- **截断诊断**：`_parse_vision_content` 读取 `choices[0].finish_reason`；
+  当 `finish_reason="length"`、content 为空且 reasoning 无合法 JSON 时，
+  返回带 `finish_reason=length` 与 `max_tokens=2048` 的诊断错误，不误报为
+  “图片无法辨认”。空 content + reasoning 合法 JSON 的回退逻辑保持不变。
+- **网络策略统一**：移除了“只要存在代理环境变量就全局跳过域名 DNS 预检”
+  的逻辑。普通抓取、重定向目标、媒体 HEAD 和 Playwright 子资源统一调用
+  `_validate_remote_url`。仅在 Harness 入口显式进入
+  `harness_trusted_proxy_context` 时才启用受信代理模式，并记录前提：
+  **“Harness 平台代理负责出网隔离”**；该模式不会因普通 CLI 环境变量代理
+  自动开启。显式私网/回环/元数据 IP、localhost 和元数据主机始终硬拦截；
+  若 `NO_PROXY` 绕过代理，仍回退到本地 DNS 校验。
+
+追加验收结果：
+
+- 全量离线测试：`289 passed, 98 subtests passed`。
+- 真实公开折线图参数探测：使用锁定 `deepseek-flash` 对
+  `https://www.fast.ai/images/compare_acc.png` 调用
+  `inspect_image_evidence`，`max_tokens=2048` 被接受，返回 `ok=true`、
+  `confidence=0.82`，并识别出前 10 个 epoch 中橙色曲线高于蓝色曲线的
+  epoch 为 2 和 6（epoch 1 标为无法确认）。随后在同一折线图上受控将真实
+  模型文本搬入 `reasoning_content`、清空 content 并设
+  `finish_reason=length`；由于该次模型原文不是 `answer/confidence` JSON，
+  回退按设计返回 `finish_reason=length`、`max_tokens=2048` 诊断，没有误报
+  “无法辨认”。合法 reasoning JSON 回退由回归测试覆盖。当前 shell 没有
+  Harness 临时 `--baseurl/--key`，因此未在正式 Harness 平台进程内重复该
+  折线图探测，也未创建正式跑分。
+- 新增回归覆盖：`finish_reason="length"` 诊断且不误报“无法辨认”、平台
+  不支持 `max_tokens` 时只请求一次并记录、普通代理环境不跳过 DNS 校验、
+  Harness 受信代理上下文保留硬拦截、公开 URL 重定向到私网域名被拒绝、
+  Playwright 子资源统一走安全校验。
+
+### 3072 第三轮 / v2 错题证据（用户提供）
+
+- 用户已确认 3072 第三轮全部题目执行通过，没有再报告 429、超时、格式
+  错误或执行失败；本轮未记录第三轮 run ID、最终正确率、排名或完整逐题
+  列表，不能把“执行通过”写成“答案全对”。
+- `ws-71EE20`：视觉模型把读图结果写入 `reasoning_content` 而 `content`
+  为空，旧 `_parse_vision_content` 报缺少 content，导致图片证据读取失败。
+- `ws-010D1C`：无关的 `github.com/.../DOVE`（视频超分模型）和
+  `dovee.net` 因 `authority_tier` 被登记为关键来源，真正的
+  `dove.cccbr.org.uk` 未抓取；对应修复为 goal 命名实体锚点相关性门控。
+- `ws-5387D7`：2026 年转专业方案页被锁定为关键来源后，列表翻页被
+  `reserve_fetch` 拦截；对应修复为关键来源失败耗尽后放行匹配 goal 锚点
+  的其它 URL。
+- `ws-E696E1` / `ws-A12F44`：无关的官方/trusted 来源被锁定，且模型剥掉
+  百科导航参数后写成裸 URL，触发 `ungrounded_url`；二次修正又删除了候选
+  答案。对应修复为相关性门控、导航参数剥离和候选保留约束。
+- `ws-695267`：同类百科导航参数导致裸 URL 被误判为 `ungrounded_url`；
+  对应修复为 grounding 的带参/去参双向匹配。
+- `ws-F7E369` / `ws-693D0F`：微博互动榜前五名名单位于图片中，但未先抓取
+  帖子图片候选，导致 `inspect_image` 未触发；对应修复为榜单帖子图片引导
+  和正文缺名单时的视觉触发放宽。
+- v2 YouTube：`https://www.youtube.com/@NGCTaiwan/videos` 与
+  `@ourislandTAIWAN` 被误报为私网/回环/云元数据地址；对应修复为 IPv6
+  全局单播处理、受信代理模式和统一 URL 安全策略。
+
+上述证据由用户提供；对应修复已随 `a1525da` 或本轮提交纳入，线上收益仍需
+下一轮 Harness 跑分和正式轨迹核验。
+
 ### Harness Bench 3072 协议适配
 
 - 平台新版要求 HTTP 客户端和子进程继承带认证的代理与临时 CA。Harness
@@ -131,6 +201,9 @@
   client 的 `http_client`。
 - `/models` 模型发现和 `/chat/completions` 正式请求都走同一套显式代理
   配置；本地回环代理测试已确认请求实际到达代理。
+- 网页抓取仅在 Harness 执行上下文中显式启用受信代理模式，前提是
+  “Harness 平台代理负责出网隔离”；普通环境变量代理不会全局跳过 DNS
+  安全校验。
 - Harness 启动时会校验所有 LLM 的 `base_url` 等于 `--baseurl`，不一致时
   在启动 Agent 前失败。`DEEPSEEK_API_KEY` 仍只用于允许的 DeepSeek Search
   API，不进入 Harness 模型配置。
@@ -198,10 +271,12 @@
 
 - 新增受控 `inspect_image(url, question?)`：复用当前 `LLMClient`（Harness
   中即 `--baseurl` 与临时 key），通过 OpenAI `image_url` 内容项做视觉读取；
-  `max_tokens >= 512`、`temperature=0`；优先读取
+  `max_tokens >= 2048`、`temperature=0`；优先读取
   `choices[0].message.content`，仅当 content 为空时从
   `reasoning_content` 中提取包含 `answer`/`confidence` 的合法 JSON，
-  `reasoning_content` 原文不进入工具结果、trace 或最终答案。
+  `reasoning_content` 原文不进入工具结果、trace 或最终答案。解析失败时
+  记录 `finish_reason` 和请求的 `max_tokens`；`length` 截断不误报为
+  “图片无法辨认”，且不会自动重试模型请求。
 - 本地图片抓取复用现有 URL/DNS/私网/重定向校验；仅允许 PNG/JPEG/WebP/GIF，
   限制原始图片 4 MiB 与 base64 data URI 6 MiB；base64 和 key 不进入工具
   结果、trace、日志、`hb_result` 或最终答案。
@@ -221,18 +296,19 @@
 3071 的 7 份正式轨迹目前仍未找到。已检查的范围里只看到两个
 `harness-smoke-*` 冒烟目录，不能把它们当作正式成绩证据。3072 第二轮
 `run_gw3myltdet4s4pxdo5rvaq4jy6` 的轨迹目录尚未检查和归档；第三轮
-run ID 尚未记录。
+执行通过确认和 v2 错题证据已记录，但第三轮 run ID 与正式轨迹尚未归档。
 
 ### 下一步顺序
 
-1. 等待用户审阅本轮六项修复；按协作流程确认后再提交并推送，不擅自推送。
-2. 在获得 Harness 临时凭据后，对公开小图做一次平台模型真实视觉探测，重点
-   记录 provider 是否返回空 `content` 以及是否成功回退；同时用平台代理环境
-   复核 YouTube 抓取。不要为探测创建正式跑分。
-3. 等待 3072 第三轮平台评判完成，在“个人主页 → 榜单成绩”记录 run ID、
-   最终正确率、排名
-   和逐题结果。
-4. 找到第三轮及 `run_gw3myltdet4s4pxdo5rvaq4jy6` 的正式轨迹目录。优先检查
+1. 等待用户审查本轮提交；如有调整继续修复，不重复推送。
+2. 在获得 Harness 临时凭据后，用真实 Harness 平台模型重跑
+   `https://www.fast.ai/images/compare_acc.png`，记录 `max_tokens=2048`
+   是否被平台接受以及是否触发空 `content` 回退；同时用平台代理环境复核
+   YouTube 抓取。不要为探测创建正式跑分。
+3. 如用户补充 3072 第三轮 run ID、最终正确率、排名和完整逐题结果，补入
+   本文件；当前只记录已确认的执行通过与 v2 错题证据。
+4. 如可取得第三轮及 `run_gw3myltdet4s4pxdo5rvaq4jy6` 的正式轨迹目录，
+   优先检查
    `~/bench`、
    `harness-bench --help`、`~/.harness-bench`，再围绕明确的 bench 数据目录
    查找 `.harness-bench/trace.jsonl`；避免无边界扫描整个磁盘。
@@ -247,10 +323,15 @@ run ID 尚未记录。
 ### 已确认的边界
 
 - v1“赵泠”题已确认错误来自旧候选后处理覆盖，不是检索缺失或随机波动。
+- 3072 第三轮执行通过与 v2 错题证据来自用户提供；正式轨迹尚未归档，不能
+  声称已从仓库轨迹独立复核，也不能把执行通过写成答案全对。
 - 不能声称已定位错题；正式轨迹尚未找到。
 - 冒烟运行不等于正式跑分，不能混用。
 - 当前服务器到 YouTube 的真实连接会被对端重置；这已与 SSRF 校验问题区分，
   不能把连接重置误记为校验修复失败，也不能宣称抓取成功。
+- 普通环境变量代理不会触发 DNS 跳过；只有 Harness 显式进入受信代理上下文
+  时才把域名解析交给代理，前提是“Harness 平台代理负责出网隔离”。显式私网/
+  回环/元数据 IP、localhost 和元数据主机始终硬拦截。
 - 当前分析器是只读工具；分析本身不改变成绩。
 - 重跑会刷新正式成绩，应在修复和测试完成后再执行，不宜反复试跑。
 - `scripts/tuneagent-harness` 是本机 shebang 启动包装器。用户已明确要求
