@@ -24,18 +24,40 @@ _BODY_CLAIM = re.compile(
 
 
 def _normalize_url(value: Any) -> str:
+    variants = _normalize_url_variants(value)
+    return variants[0] if variants else ""
+
+
+def _normalize_url_variants(value: Any) -> tuple[str, ...]:
     text = str(value or "").strip().rstrip(
         ".,;:!?，。；：！？）)]}`*\"'“”‘’"
     )
-    return normalize_research_url(text)
+    if not text:
+        return ()
+    stripped = normalize_research_url(text)
+    if not stripped:
+        return ()
+    raw_query = normalize_research_url(text, strip_tracking=False)
+    return tuple(
+        dict.fromkeys(
+            candidate
+            for candidate in (stripped, raw_query)
+            if candidate
+        )
+    )
 
 
-def extract_urls(final_text: str) -> tuple[str, ...]:
-    """Extract unique normalized HTTP(S) URLs from a model answer."""
+def _add_url_variants(target: set[str], value: Any) -> None:
+    target.update(_normalize_url_variants(value))
 
+
+def _extract_url_groups(
+    final_text: str,
+) -> tuple[tuple[str, set[str]], ...]:
     if not isinstance(final_text, str) or not final_text:
         return ()
-    urls: list[str] = []
+    groups: list[tuple[str, set[str]]] = []
+    seen: set[str] = set()
     for pattern in (_MARKDOWN_URL, _ANGLE_URL, _BARE_URL):
         for match in pattern.finditer(final_text):
             value = (
@@ -43,10 +65,21 @@ def extract_urls(final_text: str) -> tuple[str, ...]:
                 if match.lastindex is not None
                 else match.group(0)
             )
-            normalized = _normalize_url(value)
-            if normalized and normalized not in urls:
-                urls.append(normalized)
-    return tuple(urls)
+            variants = _normalize_url_variants(value)
+            if not variants:
+                continue
+            display = variants[0]
+            if display in seen:
+                continue
+            seen.add(display)
+            groups.append((display, set(variants)))
+    return tuple(groups)
+
+
+def extract_urls(final_text: str) -> tuple[str, ...]:
+    """Extract unique normalized HTTP(S) URLs from a model answer."""
+
+    return tuple(display for display, _variants in _extract_url_groups(final_text))
 
 
 def _trace_urls(trace: Iterable[Mapping[str, Any]] | None) -> set[str]:
@@ -59,9 +92,7 @@ def _trace_urls(trace: Iterable[Mapping[str, Any]] | None) -> set[str]:
         step_type = step.get("type")
         if step_type == "web_search":
             for value in step.get("result_urls") or ():
-                normalized = _normalize_url(value)
-                if normalized:
-                    urls.add(normalized)
+                _add_url_variants(urls, value)
             diagnostics = step.get("diagnostics")
             candidates = (
                 diagnostics.get("candidates")
@@ -72,25 +103,17 @@ def _trace_urls(trace: Iterable[Mapping[str, Any]] | None) -> set[str]:
                 for item in candidates:
                     if not isinstance(item, Mapping):
                         continue
-                    normalized = _normalize_url(item.get("url"))
-                    if normalized:
-                        urls.add(normalized)
+                    _add_url_variants(urls, item.get("url"))
         elif step_type == "web_fetch":
             for key in ("final_url", "url"):
-                normalized = _normalize_url(step.get(key))
-                if normalized:
-                    urls.add(normalized)
+                _add_url_variants(urls, step.get(key))
             for value in step.get("asset_urls") or ():
-                normalized = _normalize_url(value)
-                if normalized:
-                    urls.add(normalized)
+                _add_url_variants(urls, value)
         elif step_type == "inspect_image":
             if step.get("outcome") != "success":
                 continue
             for key in ("final_url", "url"):
-                normalized = _normalize_url(step.get(key))
-                if normalized:
-                    urls.add(normalized)
+                _add_url_variants(urls, step.get(key))
     return urls
 
 
@@ -103,14 +126,10 @@ def collect_tool_urls(
 
     urls = _trace_urls(trace)
     for value in previous_urls:
-        normalized = _normalize_url(value)
-        if normalized:
-            urls.add(normalized)
+        _add_url_variants(urls, value)
     if isinstance(user_text, str):
         for match in _BARE_URL.finditer(user_text):
-            normalized = _normalize_url(match.group(0))
-            if normalized:
-                urls.add(normalized)
+            _add_url_variants(urls, match.group(0))
     return urls
 
 
@@ -147,9 +166,9 @@ def check_grounded(
 
     allowed = collect_tool_urls(trace, user_text, previous_urls)
     violations: list[str] = []
-    for url in extract_urls(final_text):
-        if url not in allowed:
-            violations.append(f"ungrounded_url: {url}")
+    for display, variants in _extract_url_groups(final_text):
+        if variants.isdisjoint(allowed):
+            violations.append(f"ungrounded_url: {display}")
     valid_count = (
         valid_content_count
         if isinstance(valid_content_count, int)

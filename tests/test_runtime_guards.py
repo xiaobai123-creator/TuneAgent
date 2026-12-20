@@ -205,6 +205,40 @@ class RuntimeGuardTests(unittest.TestCase):
         self.assertEqual(result.final_text, "没有可核验来源。")
         self.assertEqual(result.grounding_violations, ())
 
+    def test_grounding_repair_prompt_requires_preserving_candidates(
+        self,
+    ) -> None:
+        source_url = "https://example.com/source"
+
+        def handler(call_number, messages, tools):
+            if call_number == 1:
+                return _completion(
+                    "",
+                    _tool_call("web_search", {"query": "城市候选资料"}),
+                )
+            if call_number == 2:
+                return _completion(
+                    "成都。来源：https://evil.example/source"
+                )
+            self.assertEqual(tools, [])
+            prompt = str(messages[-1]["content"])
+            self.assertIn("保留候选", prompt)
+            self.assertIn("必须原样保留，不得删除", prompt)
+            self.assertIn("等价 URL 替换", prompt)
+            self.assertIn("成都", prompt)
+            return _completion(f"成都。来源：{source_url}")
+
+        llm = SequenceLLM(handler)
+        with patch(
+            "tuneagent.agent.tool_executor.search_web_safe",
+            return_value=(_search_results(source_url), ""),
+        ):
+            result = self._engine(llm).run_turn("查一下城市候选")
+
+        self.assertEqual(llm.calls, 3)
+        self.assertEqual(result.final_text, f"成都。来源：{source_url}")
+        self.assertEqual(result.grounding_violations, ())
+
     def test_grounding_warns_when_repair_still_invalid(self) -> None:
         llm = SequenceLLM(
             lambda call_number, messages, tools: _completion(

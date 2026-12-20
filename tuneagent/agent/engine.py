@@ -401,6 +401,9 @@ SYSTEM_PROMPT = """你是 TuneAgent，一个中文音乐搜索、下载与公开
     （PNG/JPEG/WebP/GIF），每题最多 1 次：
     - 仅当用户明确询问图片/GIF/图表/截图，或网页正文缺少关键字段且该图片
       高度相关时调用；网页正文已经能回答时不得调用；
+    - 若目标涉及互动榜/榜单/排行/前五名/排名第一，且已读取微博/小红书/
+      公众号类帖子正文但正文未含名单文字，则属于正文缺少关键字段；先通过
+      web_fetch 取得该帖图片候选，再调用 inspect_image；
     - 图片 URL 必须来自用户消息或本轮 web_search/web_fetch 返回的候选，
       不得猜测或编造；
     - 只能依据工具返回的 answer 和 confidence 陈述图片实际可见内容，不得把
@@ -434,8 +437,15 @@ class AgentEngine:
             )
         self.max_tool_rounds = self.limits.max_tool_rounds
         self.tool_definitions = list(tool_definitions or TOOL_DEFINITIONS)
+        system_prompt = SYSTEM_PROMPT
+        if self.limits.max_web_searches_per_round is not None:
+            system_prompt += (
+                "\n\nHarness 搜索调度策略：同一条 assistant 消息每轮最多新增 "
+                f"{self.limits.max_web_searches_per_round} 个 web_search；"
+                "同轮后续搜索直接复用已有结果并跳过，不消耗搜索额度。"
+            )
         self.messages: list[dict[str, Any]] = [
-            {"role": "system", "content": SYSTEM_PROMPT}
+            {"role": "system", "content": system_prompt}
         ]
         self.session_tool_urls: set[str] = set()
 
@@ -510,6 +520,7 @@ class AgentEngine:
             goal=normalized_text,
         )
         for user_url in extract_user_urls(normalized_text):
+            research.observe_social_post_url(user_url)
             if image_intent or looks_like_image_url(user_url):
                 research.observe_image_candidate(user_url, "user")
         tool_outcomes: list[tuple[str, dict[str, Any]]] = []
@@ -657,12 +668,14 @@ class AgentEngine:
                     completion.content,
                     research,
                 )
+                new_searches_in_round = 0
                 for call in completion.tool_calls:
                     emit(
                         EventKind.TOOL_STARTED,
                         f"调用工具：{call.name}",
                         {"tool": call.name},
                     )
+                    searches_before_call = research.search_calls
                     content = self._execute_tool_call(
                         call,
                         research,
@@ -674,7 +687,10 @@ class AgentEngine:
                         ),
                         user_text=normalized_text,
                         image_intent=image_intent,
+                        new_searches_in_round=new_searches_in_round,
                     )
+                    if research.search_calls > searches_before_call:
+                        new_searches_in_round += 1
                     tool_outcomes.append((call.name, content))
                     self.messages.append(
                         {
@@ -852,6 +868,7 @@ class AgentEngine:
         media_intent: bool = False,
         user_text: str = "",
         image_intent: bool = False,
+        new_searches_in_round: int = 0,
     ) -> dict[str, Any]:
         try:
             arguments = json.loads(call.arguments_json)
@@ -880,6 +897,7 @@ class AgentEngine:
             call.name,
             arguments,
             research,
+            new_searches_in_round=new_searches_in_round,
         )
         if blocked_reason:
             content = {
@@ -1079,7 +1097,8 @@ class AgentEngine:
         image_search_candidate = (
             image_intent and normalized in research.known_url_sources
         )
-        if not candidate and not image_search_candidate:
+        ranking_image_ready = research.ranking_post_image_ready(normalized)
+        if not candidate and not image_search_candidate and not ranking_image_ready:
             return self._blocked_inspect_image_result(
                 url,
                 "只能读取用户消息或本轮搜索/抓取结果中与本问题相关的图片",
@@ -1092,6 +1111,7 @@ class AgentEngine:
             not image_intent
             and research.valid_content_count > 0
             and not raw_question.strip()
+            and not ranking_image_ready
         ):
             return self._blocked_inspect_image_result(
                 url,
@@ -1208,6 +1228,8 @@ class AgentEngine:
         name: str,
         arguments: Mapping[str, Any],
         research: WebResearchState,
+        *,
+        new_searches_in_round: int = 0,
     ) -> tuple[str, str]:
         # Web research state must never block music or download tools.
         if name not in _WEB_TOOL_NAMES:
@@ -1228,7 +1250,7 @@ class AgentEngine:
             query = arguments.get("query")
             if isinstance(query, str) and research.is_duplicate_query(query):
                 return (
-                    "相同查询已执行，未重复搜索："
+                    "已有结果，未重复搜索相同或语义重复查询："
                     f"{' '.join(query.split())}",
                     "duplicate_query",
                 )
@@ -1245,6 +1267,17 @@ class AgentEngine:
                 return (
                     "已达到本轮搜索调用安全上限，请使用已有结果",
                     limit_reason,
+                )
+            per_round_limit = research.limits.max_web_searches_per_round
+            if (
+                per_round_limit is not None
+                and new_searches_in_round >= max(1, per_round_limit)
+            ):
+                return (
+                    "本轮已有结果；每轮最多新增 "
+                    f"{max(1, per_round_limit)} 个 web_search，"
+                    "后续搜索已跳过且未消耗额度",
+                    "round_search_limit",
                 )
             if isinstance(query, str):
                 research.register_search(query)
@@ -1429,6 +1462,12 @@ class AgentEngine:
             if isinstance(raw_assets, list)
             else []
         )
+        social_post = research.observe_social_post_fetch(
+            requested_url=requested_url,
+            final_url=final_url,
+            content=body,
+            ok=ok,
+        )
         asset_urls: list[str] = []
         verified_asset_urls: list[str] = []
         for asset in assets:
@@ -1447,6 +1486,8 @@ class AgentEngine:
                 or looks_like_image_url(url)
             ):
                 research.observe_image_candidate(url, "fetch_asset")
+                if social_post:
+                    research.observe_ranking_post_image(url, social_post)
         artifact = content.get("artifact")
         artifact_valid = (
             isinstance(artifact, Mapping)
@@ -1685,11 +1726,18 @@ class AgentEngine:
         )
         instruction = (
             "[系统证据校验]\n"
+            "待修正回答：\n"
+            f"{final_text}\n\n"
             "当前回答存在以下引用或证据表述问题：\n"
             + "\n".join(f"- {item}" for item in violations)
-            + "\n请只修正引用和证据表述，保留已有结论；只输出修正后的最终回答，"
-            "不要调用任何工具。引用只能使用本轮工具结果、用户消息自带 URL "
-            "或当前会话之前轮次已经获得的工具 URL。"
+            + "\n硬约束：\n"
+            "1. 只修改引用 URL 与证据表述；必须保留候选答案，已写出的"
+            "候选数值/名称必须原样保留，不得删除。\n"
+            "2. 若 URL ungrounded，必须用工具结果中出现过的等价 URL 替换，"
+            "而不是删除候选答案。\n"
+            "3. 引用只能使用本轮工具结果、用户消息自带 URL 或当前会话之前"
+            "轮次已经获得的工具 URL。\n"
+            "只输出修正后的最终回答，不要调用任何工具。"
         )
         self.messages.append({"role": "user", "content": instruction})
         try:

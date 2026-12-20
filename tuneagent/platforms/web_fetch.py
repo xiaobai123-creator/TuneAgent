@@ -26,8 +26,24 @@ MAX_AUTO_VERIFIED_ASSETS = 3
 MAX_ASSETS = 20
 PLAYWRIGHT_TIMEOUT_MS = 12000
 ALLOWED_SCHEMES = {"http", "https"}
-BLOCKED_HOSTNAMES = {"localhost", "localhost.localdomain"}
+BLOCKED_HOSTNAMES = {
+    "instance-data",
+    "instance-data.ec2.internal",
+    "localhost",
+    "localhost.localdomain",
+    "metadata",
+    "metadata.google.internal",
+}
+BLOCKED_HOST_SUFFIXES = (".internal", ".local", ".localhost")
 _CGNAT_NETWORK = ipaddress.ip_network("100.64.0.0/10")
+_IPV6_GLOBAL_UNICAST_NETWORK = ipaddress.ip_network("2000::/3")
+_IPV6_BLOCKED_NETWORKS = (
+    ipaddress.ip_network("2001:2::/48"),  # benchmarking
+    ipaddress.ip_network("2001:10::/28"),  # ORCHID
+    ipaddress.ip_network("2001:20::/28"),  # ORCHIDv2
+    ipaddress.ip_network("2001:db8::/32"),  # documentation
+    ipaddress.ip_network("2002::/16"),  # 6to4 can embed private IPv4
+)
 _APP_CONTAINER_TOKENS = {
     "root",
     "app",
@@ -529,20 +545,54 @@ def _validate_public_address(raw_address: str) -> None:
     except ValueError as error:
         raise WebFetchError("DNS 返回了无效地址") from error
 
-    if isinstance(address, ipaddress.IPv4Address) and (
-        address in _CGNAT_NETWORK
-    ):
-        raise WebFetchError("拒绝访问私网、回环或云元数据地址")
+    if isinstance(address, ipaddress.IPv4Address):
+        if (
+            address in _CGNAT_NETWORK
+            or not address.is_global
+            or address.is_private
+            or address.is_loopback
+            or address.is_link_local
+            or address.is_multicast
+            or address.is_reserved
+            or address.is_unspecified
+        ):
+            raise WebFetchError("拒绝访问私网、回环或云元数据地址")
+        return
+
     if (
-        not address.is_global
-        or address.is_private
+        address not in _IPV6_GLOBAL_UNICAST_NETWORK
+        or any(address in network for network in _IPV6_BLOCKED_NETWORKS)
         or address.is_loopback
         or address.is_link_local
         or address.is_multicast
         or address.is_reserved
         or address.is_unspecified
+        or address.is_site_local
     ):
         raise WebFetchError("拒绝访问私网、回环或云元数据地址")
+
+
+def _parse_ip_literal(
+    hostname: str,
+) -> ipaddress.IPv4Address | ipaddress.IPv6Address | None:
+    try:
+        return ipaddress.ip_address(hostname.split("%", 1)[0])
+    except ValueError:
+        return None
+
+
+def _proxy_configured_for_url(parsed: urllib.parse.SplitResult) -> bool:
+    hostname = (parsed.hostname or "").rstrip(".").casefold()
+    if not hostname:
+        return False
+    try:
+        if urllib.request.proxy_bypass(hostname):
+            return False
+    except OSError:
+        pass
+    proxies = urllib.request.getproxies()
+    scheme = parsed.scheme.casefold()
+    return bool(proxies.get(scheme) or proxies.get("all"))
 
 
 def _validate_remote_url(url: str) -> urllib.parse.SplitResult:
@@ -561,14 +611,20 @@ def _validate_remote_url(url: str) -> urllib.parse.SplitResult:
     normalized_host = hostname.rstrip(".").lower()
     if (
         normalized_host in BLOCKED_HOSTNAMES
-        or normalized_host.endswith(".localhost")
+        or normalized_host.endswith(BLOCKED_HOST_SUFFIXES)
     ):
-        raise WebFetchError("拒绝访问本机地址")
+        raise WebFetchError("拒绝访问本机或云元数据地址")
 
     try:
         port = parsed.port or (443 if parsed.scheme.lower() == "https" else 80)
     except ValueError as error:
         raise WebFetchError("网页地址端口无效") from error
+
+    if _proxy_configured_for_url(parsed):
+        literal = _parse_ip_literal(normalized_host)
+        if literal is not None:
+            _validate_public_address(str(literal))
+        return parsed
 
     try:
         resolved = socket.getaddrinfo(

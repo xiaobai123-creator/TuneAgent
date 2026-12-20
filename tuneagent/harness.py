@@ -42,6 +42,7 @@ HARNESS_REQUEST_TIMEOUT_SECONDS = 30.0
 HARNESS_AGENT_LIMITS = AgentLimits(
     max_tool_rounds=6,
     max_web_searches=3,
+    max_web_searches_per_round=1,
     max_web_fetches=4,
     reserve_final_model_call=True,
 )

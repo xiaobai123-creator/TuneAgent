@@ -24,6 +24,7 @@ _OUTCOME_LABELS = {
 _BLOCKED_LABELS = {
     "duplicate_query": "重复查询",
     "duplicate_url": "重复链接",
+    "round_search_limit": "本轮搜索上限",
     "max_searches": "搜索次数上限",
     "max_fetches": "抓取次数上限",
     "max_rounds": "工具轮次上限",

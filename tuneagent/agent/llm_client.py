@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import os
 import re
 from dataclasses import dataclass
@@ -409,8 +410,9 @@ class LLMClient:
     ) -> LLMCompletion:
         """Read one image using the active model's OpenAI image_url format.
 
-        Only ``choices[0].message.content`` is used. Provider-specific
-        reasoning fields are intentionally ignored.
+        ``choices[0].message.content`` is preferred. When it is empty, only
+        the required ``answer``/``confidence`` JSON object may be extracted
+        from ``message.reasoning_content``; raw reasoning is never returned.
         """
 
         if not self.has_any_api_key():
@@ -512,9 +514,54 @@ class LLMClient:
         if message is None:
             raise ValueError("视觉响应缺少 message")
         content = getattr(message, "content", "")
-        if not isinstance(content, str) or not content.strip():
-            raise ValueError("视觉响应缺少 choices[0].message.content")
-        return content.strip()
+        if isinstance(content, str) and content.strip():
+            return content.strip()
+
+        reasoning = getattr(message, "reasoning_content", "")
+        if not isinstance(reasoning, str) or not reasoning.strip():
+            raise ValueError(
+                "视觉响应缺少 choices[0].message.content，"
+                "且 reasoning_content 中没有可提取的 JSON"
+            )
+        return LLMClient._extract_vision_json_from_reasoning(reasoning)
+
+    @staticmethod
+    def _extract_vision_json_from_reasoning(reasoning: str) -> str:
+        """Extract only answer/confidence from reasoning-embedded JSON."""
+
+        decoder = json.JSONDecoder()
+        for match in re.finditer(r"\{", reasoning):
+            try:
+                payload, _end = decoder.raw_decode(reasoning[match.start() :])
+            except json.JSONDecodeError:
+                continue
+            if not isinstance(payload, dict):
+                continue
+            answer = payload.get("answer")
+            raw_confidence = payload.get("confidence")
+            if not isinstance(answer, str) or not answer.strip():
+                continue
+            if isinstance(raw_confidence, bool):
+                continue
+            try:
+                confidence = float(raw_confidence)
+            except (TypeError, ValueError):
+                continue
+            if confidence != confidence:
+                continue
+            confidence = max(0.0, min(1.0, confidence))
+            return json.dumps(
+                {
+                    "answer": answer.strip(),
+                    "confidence": confidence,
+                },
+                ensure_ascii=False,
+                separators=(",", ":"),
+            )
+        raise ValueError(
+            "视觉响应 content 为空，且 reasoning_content 中未找到"
+            "包含 answer/confidence 的合法 JSON"
+        )
 
     @staticmethod
     def _parse_completion(response: Any, model: ModelConfig) -> LLMCompletion:

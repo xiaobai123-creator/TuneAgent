@@ -116,6 +116,58 @@ class GroundingTests(unittest.TestCase):
             ("ungrounded_url: https://evil.example/source",),
         )
 
+    def test_trace_navigation_query_matches_bare_answer_url(self) -> None:
+        trace = [
+            {
+                "type": "web_search",
+                "step": 1,
+                "result_urls": [
+                    "https://baike.baidu.com/item/示例词条?"
+                    "fromtitle=旧标题&fromid=123456&fromModule=lemma_inlink"
+                ],
+            },
+            {
+                "type": "stop",
+                "step": 2,
+                "valid_content_count": 0,
+            },
+        ]
+
+        self.assertEqual(
+            check_grounded(
+                "参考 https://baike.baidu.com/item/示例词条",
+                trace,
+                "问题",
+            ),
+            (),
+        )
+
+    def test_trace_bare_url_matches_answer_with_navigation_query(self) -> None:
+        trace = [
+            {
+                "type": "web_search",
+                "step": 1,
+                "result_urls": [
+                    "https://baike.baidu.com/item/示例词条"
+                ],
+            },
+            {
+                "type": "stop",
+                "step": 2,
+                "valid_content_count": 0,
+            },
+        ]
+
+        self.assertEqual(
+            check_grounded(
+                "参考 https://baike.baidu.com/item/示例词条?"
+                "fromtitle=旧标题&fromid=123456&froms=page",
+                trace,
+                "问题",
+            ),
+            (),
+        )
+
     def test_body_claim_without_valid_content_is_reported(self) -> None:
         trace = [
             {

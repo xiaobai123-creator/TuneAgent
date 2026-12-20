@@ -14,7 +14,7 @@ from tuneagent.agent.llm_client import (
     LLMCompletion,
     ToolCall,
 )
-from tuneagent.agent.research import AgentLimits
+from tuneagent.agent.research import AgentLimits, WebResearchState
 from tuneagent.agent.session_view import trace_lines
 from tuneagent.agent.tool_executor import MusicToolExecutor
 from tuneagent.harness import HARNESS_AGENT_LIMITS
@@ -351,6 +351,100 @@ class AdaptiveResearchTests(unittest.TestCase):
             {"duplicate_query", "duplicate_url"},
         )
 
+    def test_semantically_duplicate_parallel_searches_do_not_consume_budget(
+        self,
+    ) -> None:
+        def handler(call_number, messages, tools):
+            del messages, tools
+            if call_number == 1:
+                return _completion(
+                    _tool_call(
+                        "search-a",
+                        "web_search",
+                        {"query": "Dove's Guide Arundel Castle"},
+                    ),
+                    _tool_call(
+                        "search-b",
+                        "web_search",
+                        {"query": "Arundel Castle Dove's Guide"},
+                    ),
+                )
+            return _completion(content="已使用第一轮结果。")
+
+        result, llm, _events, search_mock, _fetch_mock = self._run(
+            handler,
+            search_side_effect=lambda query, max_results: _search_response(
+                ["https://example.com/guide"]
+            ),
+            limits=AgentLimits(max_web_searches=2),
+        )
+
+        self.assertEqual(search_mock.call_count, 1)
+        self.assertEqual(llm.calls, 2)
+        self.assertEqual(result.research_trace[-1]["search_calls"], 1)
+        tool_messages = {
+            message["tool_call_id"]: message["content"]
+            for message in llm.snapshots[1]
+            if message["role"] == "tool"
+        }
+        self.assertIn("已有结果", tool_messages["search-b"])
+        self.assertIn(
+            '"blocked": "duplicate_query"',
+            tool_messages["search-b"],
+        )
+
+    def test_harness_limits_new_parallel_searches_per_round(self) -> None:
+        def handler(call_number, messages, tools):
+            del messages
+            if call_number == 1:
+                return _completion(
+                    _tool_call(
+                        "search-a",
+                        "web_search",
+                        {"query": "first distinct query"},
+                    ),
+                    _tool_call(
+                        "search-b",
+                        "web_search",
+                        {"query": "second distinct query"},
+                    ),
+                )
+            if call_number == 2:
+                return _completion(
+                    _tool_call(
+                        "search-c",
+                        "web_search",
+                        {"query": "third distinct query"},
+                    )
+                )
+            return _completion(content="已完成两轮搜索。")
+
+        result, llm, _events, search_mock, _fetch_mock = self._run(
+            handler,
+            search_side_effect=lambda query, max_results: _search_response(
+                [f"https://example.com/{query.replace(' ', '-')}"]
+            ),
+            limits=HARNESS_AGENT_LIMITS,
+        )
+
+        self.assertEqual(search_mock.call_count, 2)
+        self.assertEqual(llm.calls, 3)
+        self.assertEqual(result.research_trace[-1]["search_calls"], 2)
+        tool_messages = {
+            message["tool_call_id"]: message["content"]
+            for message in llm.snapshots[1]
+            if message["role"] == "tool"
+        }
+        self.assertIn("已有结果", tool_messages["search-b"])
+        self.assertIn(
+            '"blocked": "round_search_limit"',
+            tool_messages["search-b"],
+        )
+        self.assertIn(
+            "每轮最多新增 1 个 web_search",
+            llm.snapshots[0][0]["content"],
+        )
+
     def test_same_results_twice_stop_after_no_new_evidence(self) -> None:
         def search(query, max_results):
             del query, max_results
@@ -605,6 +699,112 @@ class AdaptiveResearchTests(unittest.TestCase):
         ]
         self.assertEqual(len(blocked), 1)
         self.assertIn(official_url, blocked[0]["message"])
+
+    def test_authority_key_source_requires_goal_anchor_relevance(self) -> None:
+        state = WebResearchState(
+            goal="查找 Dove's Guide 中 Arundel Castle 的钟楼资料",
+            limits=HARNESS_AGENT_LIMITS,
+        )
+        unrelated = "https://github.com/acme/DOVE"
+        target = "https://dove.cccbr.org.uk/tower/10180"
+
+        state.observe_search_results(
+            [
+                {
+                    "title": "DOVE: video super-resolution model",
+                    "snippet": "DOVE is a video restoration project.",
+                    "url": unrelated,
+                    "authority_tier": "trusted",
+                },
+                {
+                    "title": "Dove's Guide for Church Bell Ringers",
+                    "snippet": "Arundel Castle tower details and ringing times.",
+                    "url": target,
+                    "authority_tier": "trusted",
+                },
+            ],
+            query="Dove's Guide Arundel Castle",
+        )
+
+        self.assertIn(target, state.key_source_urls)
+        self.assertNotIn(unrelated, state.key_source_urls)
+
+    def test_goal_handle_relevance_does_not_reserve_fetch_for_unrelated_site(
+        self,
+    ) -> None:
+        target = "https://www.youtube.com/@NGCTaiwan/videos"
+        unrelated = "https://trusted.example/old-news"
+        state = WebResearchState(
+            goal="查看 @NGCTaiwan 的最新视频",
+            limits=AgentLimits(max_web_fetches=1),
+        )
+
+        state.observe_search_results(
+            [
+                {
+                    "title": "Old historical article",
+                    "snippet": "Unrelated historical news.",
+                    "url": unrelated,
+                    "authority_tier": "official",
+                },
+                {
+                    "title": "NGCTaiwan - YouTube",
+                    "snippet": "Channel videos and playlists.",
+                    "url": target,
+                    "authority_tier": "trusted",
+                },
+            ],
+            query="NGCTaiwan videos",
+        )
+
+        self.assertIn(target, state.key_source_urls)
+        self.assertNotIn(unrelated, state.key_source_urls)
+        self.assertEqual(state.fetch_reservation_reason(target), "")
+        self.assertIn(
+            target,
+            state.fetch_reservation_reason(
+                "https://example.com/unrelated-page"
+            ),
+        )
+
+    def test_exhausted_key_source_releases_reservation_for_goal_anchor(
+        self,
+    ) -> None:
+        first_key = "https://one.example/dove-guide"
+        second_key = "https://two.example/arundel-castle"
+        target = "https://dove.cccbr.org.uk/tower/10180"
+        state = WebResearchState(
+            goal="查找 Dove's Guide 中 Arundel Castle 的钟楼资料",
+            limits=AgentLimits(
+                max_web_fetches=6,
+                max_key_source_fetch_attempts=3,
+            ),
+        )
+        state.observe_search_results(
+            [
+                {
+                    "title": "Dove's Guide",
+                    "snippet": "Church bell ringing directory.",
+                    "url": first_key,
+                    "authority_tier": "official",
+                },
+                {
+                    "title": "Arundel Castle",
+                    "snippet": "Tower and visiting information.",
+                    "url": second_key,
+                    "authority_tier": "official",
+                },
+            ],
+            query="Dove's Guide Arundel Castle",
+        )
+        for _ in range(3):
+            state.register_fetch(first_key)
+
+        self.assertIn(
+            second_key,
+            state.fetch_reservation_reason("https://example.com/other"),
+        )
+        self.assertEqual(state.fetch_reservation_reason(target), "")
 
     def test_reserved_fetch_round_still_stays_within_harness_model_cap(
         self,

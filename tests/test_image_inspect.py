@@ -203,6 +203,17 @@ def _report_html() -> bytes:
     ).encode("utf-8")
 
 
+def _weibo_ranking_post_html() -> bytes:
+    return (
+        "<html><head><title>微博互动榜</title></head><body><article>"
+        "<p>这是一条微博榜单讨论帖的普通正文，作者只介绍了活动背景、参与方式"
+        "和统计口径，没有把完整名单写进正文。榜单内容以配图形式发布，需要"
+        "读取图片才能获得具体名单。</p>"
+        '<img src="/ranking.png" alt="互动榜配图">'
+        "</article></body></html>"
+    ).encode("utf-8")
+
+
 class LLMVisionRequestTests(unittest.TestCase):
     def test_complete_vision_accepts_url_and_base64_and_ignores_reasoning(
         self,
@@ -275,6 +286,104 @@ class LLMVisionRequestTests(unittest.TestCase):
             )
             serialized = json.dumps(messages, ensure_ascii=False)
             self.assertNotIn("sk-secret-vision-key", serialized)
+
+    def test_complete_vision_falls_back_to_answer_confidence_json_in_reasoning(
+        self,
+    ) -> None:
+        secret = "SECRET-REASONING-OUTSIDE-JSON"
+
+        def create(**kwargs: object):
+            del kwargs
+            return SimpleNamespace(
+                choices=[
+                    SimpleNamespace(
+                        message=SimpleNamespace(
+                            content="",
+                            reasoning_content=(
+                                f"{secret} "
+                                '{"answer":"VISION-7391","confidence":0.84,'
+                                '"scratch":"SECRET-JSON-FIELD"} trailing'
+                            ),
+                        )
+                    )
+                ]
+            )
+
+        config = ModelConfig(
+            name="vision-model",
+            model="deepseek-v4.1-flash",
+            base_url="https://bench.example/v1",
+            api_key_env="VISION_PROBE_KEY",
+        )
+        client = LLMClient(
+            [config],
+            client_factory=lambda _config, _key: SimpleNamespace(
+                chat=SimpleNamespace(
+                    completions=SimpleNamespace(create=create)
+                )
+            ),
+        )
+        with patch.dict(
+            os.environ,
+            {"VISION_PROBE_KEY": "sk-secret-vision-key"},
+            clear=True,
+        ):
+            completion = client.complete_vision(IMAGE_URL, "读取图片文字")
+
+        self.assertEqual(
+            json.loads(completion.content),
+            {"answer": "VISION-7391", "confidence": 0.84},
+        )
+        self.assertNotIn(secret, completion.content)
+        self.assertNotIn("SECRET-JSON-FIELD", completion.content)
+
+    def test_complete_vision_rejects_reasoning_without_valid_json(
+        self,
+    ) -> None:
+        secret = "SECRET-REASONING-MUST-NOT-LEAK"
+
+        def create(**kwargs: object):
+            del kwargs
+            return SimpleNamespace(
+                choices=[
+                    SimpleNamespace(
+                        message=SimpleNamespace(
+                            content="",
+                            reasoning_content=(
+                                f"{secret} answer=VISION-7391 confidence=0.9"
+                            ),
+                        )
+                    )
+                ]
+            )
+
+        config = ModelConfig(
+            name="vision-model",
+            model="deepseek-v4.1-flash",
+            base_url="https://bench.example/v1",
+            api_key_env="VISION_PROBE_KEY",
+        )
+        client = LLMClient(
+            [config],
+            client_factory=lambda _config, _key: SimpleNamespace(
+                chat=SimpleNamespace(
+                    completions=SimpleNamespace(create=create)
+                )
+            ),
+        )
+        with patch.dict(
+            os.environ,
+            {"VISION_PROBE_KEY": "sk-secret-vision-key"},
+            clear=True,
+        ):
+            with self.assertRaises(LLMClientError) as raised:
+                client.complete_vision(IMAGE_URL, "读取图片文字")
+
+        message = str(raised.exception)
+        self.assertIn("reasoning_content", message)
+        self.assertIn("合法 JSON", message)
+        self.assertNotIn(secret, message)
+        self.assertNotIn("VISION-7391", message)
 
     def test_complete_vision_redacts_key_and_image_data_on_error(self) -> None:
         secret = "sk-secret-vision-key"
@@ -732,6 +841,78 @@ class ImageEngineTests(unittest.TestCase):
         self.assertEqual(llm.vision_calls, 1)
         self.assertEqual(result.research_trace[-1]["visual_evidence_count"], 1)
         self.assertEqual(result.research_trace[-1]["valid_content_count"], 1)
+
+    def test_ranking_social_post_without_list_text_allows_image_inspection(
+        self,
+    ) -> None:
+        post_url = "https://weibo.com/1234567890/ranking-post"
+        image_url = "https://weibo.com/ranking.png"
+        html_response = FakeHTTPResponse(
+            _weibo_ranking_post_html(),
+            "text/html; charset=utf-8",
+            final_url=post_url,
+        )
+        image_response = FakeHTTPResponse(
+            PNG_BYTES,
+            final_url=image_url,
+        )
+
+        def handler(call_number, messages, tools):
+            del messages, tools
+            if call_number == 1:
+                return _completion(
+                    _tool_call(
+                        "fetch-post",
+                        "web_fetch",
+                        {"url": post_url},
+                    )
+                )
+            if call_number == 2:
+                return _completion(
+                    _tool_call(
+                        "image-1",
+                        "inspect_image",
+                        {"url": image_url},
+                    )
+                )
+            return _completion(
+                content=(
+                    "VISION-7391。结论来自榜单帖配图。"
+                    f"来源：{image_url}"
+                )
+            )
+
+        result, llm, _events = self._run(
+            handler,
+            user_text=f"查一下这条微博互动榜前五名：{post_url}",
+            open_side_effect=[html_response, image_response],
+        )
+
+        self.assertEqual(llm.vision_calls, 1)
+        self.assertEqual(
+            result.research_trace[-1]["visual_evidence_count"],
+            1,
+        )
+        self.assertFalse(
+            any(
+                step.get("blocked") == "body_available"
+                for step in result.research_trace
+            )
+        )
+        image_step = next(
+            step
+            for step in result.research_trace
+            if step.get("type") == "inspect_image"
+        )
+        self.assertEqual(image_step["outcome"], "success")
+        fetch_tool_message = next(
+            json.loads(message["content"])
+            for message in llm.snapshots[1]
+            if message["role"] == "tool"
+        )
+        guidance = fetch_tool_message["research"]["guidance"]
+        self.assertIn("名单很可能是图片", guidance)
+        self.assertIn("正文未含名单文字", guidance)
 
     def test_image_inspection_counts_against_harness_model_call_cap(
         self,

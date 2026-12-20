@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import io
+import os
 import socket
 import unittest
 from email.message import Message
@@ -17,6 +18,7 @@ from tuneagent.platforms.web_fetch import (
     MAX_RESPONSE_BYTES,
     _SafeRedirectHandler,
     _head_media,
+    _validate_remote_url,
     _verify_media_assets,
     fetch_web_safe,
     is_spa_shell,
@@ -658,6 +660,75 @@ class WebFetchTests(unittest.TestCase):
 
         self.assertIsNone(result)
         self.assertIn("私网", error)
+
+    def test_accepts_ipv6_global_unicast_without_proxy(self) -> None:
+        for address in ("2001:4860:4860::8888", "2001::1"):
+            with self.subTest(address=address):
+                with (
+                    patch.dict(os.environ, {}, clear=True),
+                    patch(
+                        "tuneagent.platforms.web_fetch.socket.getaddrinfo",
+                        return_value=_getaddrinfo(address),
+                    ),
+                ):
+                    parsed = _validate_remote_url(
+                        "https://public-ipv6.example/article"
+                    )
+
+                self.assertEqual(parsed.hostname, "public-ipv6.example")
+
+        for address in (
+            "fd00::1",
+            "fe80::1",
+            "2001:db8::1",
+            "2002:7f00:1::1",
+        ):
+            with self.subTest(address=address):
+                with (
+                    patch.dict(os.environ, {}, clear=True),
+                    patch(
+                        "tuneagent.platforms.web_fetch.socket.getaddrinfo",
+                        return_value=_getaddrinfo(address),
+                    ),
+                    self.assertRaisesRegex(ValueError, "私网"),
+                ):
+                    _validate_remote_url(
+                        "https://public-ipv6.example/article"
+                    )
+
+    def test_proxy_skips_domain_dns_precheck_but_keeps_hard_blocks(
+        self,
+    ) -> None:
+        proxy_env = {
+            "HTTP_PROXY": "http://127.0.0.1:9",
+            "HTTPS_PROXY": "http://127.0.0.1:9",
+        }
+        with (
+            patch.dict(os.environ, proxy_env, clear=True),
+            patch(
+                "tuneagent.platforms.web_fetch.socket.getaddrinfo",
+                return_value=_getaddrinfo("127.0.0.1"),
+            ) as getaddrinfo,
+        ):
+            parsed = _validate_remote_url(
+                "https://www.youtube.com/@NGCTaiwan/videos"
+            )
+
+        self.assertEqual(parsed.hostname, "www.youtube.com")
+        getaddrinfo.assert_not_called()
+
+        with patch.dict(os.environ, proxy_env, clear=True):
+            for url in (
+                "https://127.0.0.1/",
+                "https://169.254.169.254/latest/meta-data/",
+            ):
+                with self.subTest(url=url):
+                    with self.assertRaisesRegex(ValueError, "私网"):
+                        _validate_remote_url(url)
+            with self.assertRaisesRegex(ValueError, "云元数据"):
+                _validate_remote_url(
+                    "https://metadata.google.internal/latest/meta-data/"
+                )
 
     def test_redirect_target_is_revalidated(self) -> None:
         handler = _SafeRedirectHandler()
