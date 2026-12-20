@@ -408,8 +408,11 @@ SYSTEM_PROMPT = """你是 TuneAgent，一个中文音乐搜索、下载与公开
       不得猜测或编造；
     - 只能依据工具返回的 answer 和 confidence 陈述图片实际可见内容，不得把
       reasoning_content 或隐藏推理写进回答；
-    - 曲线图先读取图例、坐标轴、刻度和单位，再比较整数点；不能辨认时明确
-      说“无法辨认”，不得补图或编造；
+    - 曲线图先读取图例、坐标轴、刻度和单位，再按用户要求逐点比较整数点；
+      用户要求前 10 个整数 epoch 的橙/蓝高低关系时，answer 必须逐点列出
+      epoch 1–10 每一处橙色与蓝色的高低或重合关系，不能只返回图例和坐标轴；
+      看不清的点逐点明确写“无法辨认”，保留工具截断/解析诊断，不得改写成
+      “未找到”、补图或编造；
     - 引用图片证据时保留 image_url，并说明结论来自图片，不要把图片证据
       冒充网页正文。
 """
@@ -761,6 +764,10 @@ class AgentEngine:
                 final_text,
                 research,
                 emit,
+            )
+            final_text = self._append_visual_diagnostic_note(
+                final_text,
+                tool_outcomes,
             )
             if gate_defied:
                 final_text = self._append_note(final_text, _GATE_DEFIED_NOTE)
@@ -1696,6 +1703,10 @@ class AgentEngine:
             research,
             emit,
         )
+        final_text = self._append_visual_diagnostic_note(
+            final_text,
+            tool_outcomes,
+        )
         self.messages.append({"role": "assistant", "content": final_text})
         self._trim_history()
         emit(EventKind.ASSISTANT_MESSAGE, final_text)
@@ -1838,6 +1849,31 @@ class AgentEngine:
         if note in final_text:
             return final_text
         return final_text.rstrip() + "\n\n" + note
+
+    @classmethod
+    def _append_visual_diagnostic_note(
+        cls,
+        final_text: str,
+        outcomes: list[tuple[str, dict[str, Any]]],
+    ) -> str:
+        diagnostics: list[str] = []
+        for name, content in outcomes:
+            if name != "inspect_image" or content.get("ok") is True:
+                continue
+            if content.get("blocked"):
+                continue
+            error = str(content.get("error") or "").strip()
+            if not error:
+                error = "视觉读取失败，但工具未返回具体诊断"
+            if error not in final_text and error not in diagnostics:
+                diagnostics.append(error)
+        if not diagnostics:
+            return final_text
+        return cls._append_note(
+            final_text,
+            "图片视觉读取诊断（不等同于“未找到”）："
+            + "；".join(diagnostics[:2]),
+        )
 
     @classmethod
     def _append_grounding_warning(
@@ -2314,7 +2350,8 @@ class AgentEngine:
             "5. 保留真实来源 URL；完全没有相关结果时才说明未找到；\n"
             "6. inspect_image 的 answer 属于图片视觉证据，不得冒充网页正文；"
             "必须保留 image_url 并说明证据来自图片；不能辨认时保留低置信度"
-            "或明确无法辨认；\n"
+            "或明确无法辨认；逐点比较结果必须保留，不得只写图例/坐标轴；"
+            "视觉请求失败、截断或解析诊断必须原样说明，不得改写成“未找到”；\n"
             "7. 不得编造出处、发布日期或新闻事实。"
         )
 

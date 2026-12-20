@@ -729,6 +729,155 @@ class AdaptiveResearchTests(unittest.TestCase):
         self.assertIn(target, state.key_source_urls)
         self.assertNotIn(unrelated, state.key_source_urls)
 
+    def test_key_source_relevance_gate_precedes_all_reason_entries(
+        self,
+    ) -> None:
+        goal = "查找 @TargetArchive 的官方报告和相关文件"
+        target_document = "https://target.example/reports/TargetArchive"
+        target_official = "https://target.example/TargetArchive-notice"
+        irrelevant = {
+            "authority": "https://authority.example/old-record",
+            "document": (
+                "https://documents.example/reports/2026-transfer-plan"
+            ),
+            "official_text": "https://news.example/old-notice",
+            "site_match": "https://matched.example/article",
+        }
+        state = WebResearchState(
+            goal=goal,
+            limits=HARNESS_AGENT_LIMITS,
+        )
+
+        state.observe_search_results(
+            [
+                {
+                    "title": "历史资料",
+                    "snippet": "与该目标无关的旧资料",
+                    "url": irrelevant["authority"],
+                    "authority_tier": "official",
+                },
+                {
+                    "title": "2026 年转专业方案",
+                    "snippet": "无关文件",
+                    "url": irrelevant["document"],
+                },
+                {
+                    "title": "官方公告",
+                    "snippet": "无关旧公告",
+                    "url": irrelevant["official_text"],
+                },
+                {
+                    "title": "普通文章",
+                    "snippet": "无关内容",
+                    "url": irrelevant["site_match"],
+                },
+                {
+                    "title": "TargetArchive 报告",
+                    "snippet": "目标存档文件",
+                    "url": target_document,
+                },
+                {
+                    "title": "TargetArchive 官方公告",
+                    "snippet": "目标相关公告",
+                    "url": target_official,
+                },
+            ],
+            query="site:matched.example",
+        )
+
+        self.assertEqual(
+            state.key_source_urls[target_document],
+            "document",
+        )
+        self.assertEqual(
+            state.key_source_urls[target_official],
+            "official_text",
+        )
+        for url in irrelevant.values():
+            with self.subTest(url=url):
+                self.assertNotIn(url, state.key_source_urls)
+
+    def test_harness_reservation_invariant_ignores_irrelevant_sources(
+        self,
+    ) -> None:
+        goal = "查找 @TargetArchive 的官方报告"
+        target = "https://target.example/reports/TargetArchive"
+        irrelevant_urls = [
+            "https://authority.example/old-record",
+            "https://documents.example/reports/2026-transfer-plan",
+            "https://news.example/old-notice",
+            "https://matched.example/article",
+        ]
+        state = WebResearchState(
+            goal=goal,
+            limits=HARNESS_AGENT_LIMITS,
+        )
+
+        state.observe_search_results(
+            [
+                {
+                    "title": "历史资料",
+                    "snippet": "无关资料",
+                    "url": irrelevant_urls[0],
+                    "authority_tier": "trusted",
+                },
+                {
+                    "title": "2026 年转专业方案",
+                    "snippet": "无关文件",
+                    "url": irrelevant_urls[1],
+                },
+                {
+                    "title": "官方公告",
+                    "snippet": "无关公告",
+                    "url": irrelevant_urls[2],
+                },
+                {
+                    "title": "普通文章",
+                    "snippet": "无关内容",
+                    "url": irrelevant_urls[3],
+                },
+            ],
+            query="site:matched.example",
+        )
+
+        self.assertEqual(state.key_source_urls, {})
+        self.assertEqual(state.fetch_reservation_reason(target), "")
+        self.assertEqual(
+            state.search_reservation_reason(
+                "TargetArchive 查询",
+                tool_rounds_remaining=1,
+            ),
+            "",
+        )
+
+        state.observe_search_results(
+            [
+                {
+                    "title": "TargetArchive 报告",
+                    "snippet": "目标存档文件",
+                    "url": target,
+                }
+            ],
+            query="TargetArchive report",
+        )
+        self.assertEqual(set(state.key_source_urls), {target})
+
+        state.fetch_calls = HARNESS_AGENT_LIMITS.max_web_fetches - 1
+        self.assertEqual(state.fetch_reservation_reason(target), "")
+        fetch_reservation = state.fetch_reservation_reason(
+            "https://ordinary.example/page"
+        )
+        search_reservation = state.search_reservation_reason(
+            "new query",
+            tool_rounds_remaining=1,
+        )
+        self.assertIn(target, fetch_reservation)
+        self.assertIn(target, search_reservation)
+        for url in (*irrelevant_urls, "https://ordinary.example/page"):
+            self.assertNotIn(url, fetch_reservation)
+        for url in irrelevant_urls:
+            self.assertNotIn(url, search_reservation)
+
     def test_goal_handle_relevance_does_not_reserve_fetch_for_unrelated_site(
         self,
     ) -> None:

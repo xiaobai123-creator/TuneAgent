@@ -645,16 +645,18 @@ def _key_source_reason(
     hostname = (parsed.hostname or "").casefold()
     title = str(item.get("title") or "")
     snippet = str(item.get("snippet") or "")
+    anchors = _extract_goal_anchors(goal)
+    if not _goal_anchors_match_result(
+        anchors,
+        title=title,
+        snippet=snippet,
+        hostname=hostname,
+    ):
+        return ""
+
     tier = str(item.get("authority_tier") or "").strip().casefold()
     if tier in {"official", "trusted"}:
-        anchors = _extract_goal_anchors(goal)
-        if _goal_anchors_match_result(
-            anchors,
-            title=title,
-            snippet=snippet,
-            hostname=hostname,
-        ):
-            return tier
+        return tier
 
     for match in _SITE_QUERY.finditer(query):
         site = match.group(1).strip().strip("'\"").casefold()

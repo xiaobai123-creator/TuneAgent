@@ -11,7 +11,7 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
 
-from tuneagent.agent.engine import AgentEngine
+from tuneagent.agent.engine import AgentEngine, SYSTEM_PROMPT
 from tuneagent.agent.grounding import check_grounded
 from tuneagent.agent.image_inspect import (
     MAX_IMAGE_BYTES,
@@ -27,8 +27,12 @@ from tuneagent.agent.llm_client import (
     ModelConfig,
     ToolCall,
     VISION_MAX_TOKENS,
+    VISION_SYSTEM_PROMPT,
 )
-from tuneagent.agent.tool_executor import MusicToolExecutor
+from tuneagent.agent.tool_executor import (
+    INSPECT_IMAGE_TOOL,
+    MusicToolExecutor,
+)
 from tuneagent.harness import (
     HARNESS_AGENT_LIMITS,
     HARNESS_KEY_ENV,
@@ -519,6 +523,33 @@ class LLMVisionRequestTests(unittest.TestCase):
 
 
 class ImageInspectionTests(unittest.TestCase):
+    def test_visual_prompts_require_point_by_point_epoch_comparison(
+        self,
+    ) -> None:
+        visual_prompts = (
+            VISION_SYSTEM_PROMPT,
+            SYSTEM_PROMPT,
+            str(INSPECT_IMAGE_TOOL["function"]["description"]),
+        )
+        for prompt in visual_prompts:
+            with self.subTest(prompt=prompt[:80]):
+                self.assertIn("前 10 个整数 epoch", prompt)
+                self.assertIn("橙/蓝高低关系", prompt)
+                self.assertIn("不能只返回图例和坐标轴", prompt)
+
+        for prompt in (VISION_SYSTEM_PROMPT, SYSTEM_PROMPT):
+            self.assertIn("改写成", prompt)
+            self.assertIn("未找到", prompt)
+        finalization = AgentEngine._finalization_instruction(
+            "model_finished",
+            "完成",
+        )
+        self.assertIn(
+            "视觉请求失败、截断或解析诊断必须原样说明，"
+            "不得改写成“未找到”",
+            finalization,
+        )
+
     def test_length_truncation_is_not_reported_as_unreadable(self) -> None:
         def create(**kwargs: object):
             del kwargs
@@ -761,6 +792,7 @@ class ImageEngineTests(unittest.TestCase):
         *,
         user_text: str,
         vision_completion: object | None = None,
+        vision_error: Exception | None = None,
         limits=HARNESS_AGENT_LIMITS,
         open_side_effect=None,
     ):
@@ -768,6 +800,7 @@ class ImageEngineTests(unittest.TestCase):
         llm = FakeEngineLLM(
             handler,
             vision_completion=vision_completion,
+            vision_error=vision_error,
         )
         engine = AgentEngine(llm, tools, limits=limits)
         events: list[object] = []
@@ -788,6 +821,38 @@ class ImageEngineTests(unittest.TestCase):
         ):
             result = engine.run_turn(user_text, event_sink=events.append)
         return result, llm, events
+
+    def test_visual_failure_diagnostic_is_preserved_in_final_answer(
+        self,
+    ) -> None:
+        diagnostic = (
+            "视觉响应 content 为空，且 reasoning_content 中未找到"
+            "包含 answer/confidence 的合法 JSON"
+            "（finish_reason=length，max_tokens=2048）"
+        )
+
+        def handler(call_number, messages, tools):
+            del messages, tools
+            if call_number == 1:
+                return _completion(
+                    _tool_call(
+                        "image-1",
+                        "inspect_image",
+                        {"url": IMAGE_URL},
+                    )
+                )
+            return _completion(content="未找到相关图片内容。")
+
+        result, llm, _events = self._run(
+            handler,
+            user_text=f"请读取图表 {IMAGE_URL}",
+            vision_error=LLMClientError(diagnostic),
+        )
+
+        self.assertEqual(llm.vision_calls, 1)
+        self.assertIn("图片视觉读取诊断（不等同于“未找到”）", result.final_text)
+        self.assertIn("finish_reason=length", result.final_text)
+        self.assertIn(f"max_tokens={VISION_MAX_TOKENS}", result.final_text)
 
     def test_inspect_image_returns_visual_evidence_and_keeps_payload_out_of_messages(
         self,

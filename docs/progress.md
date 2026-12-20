@@ -19,14 +19,14 @@
 
 ## 当前阶段
 
-- 阶段：六项通用修复已提交并推送为 `a1525da`（视觉空 content 回退、关键
-  来源相关性门控、grounding 双向 URL 匹配与候选保留、Harness 每轮搜索
-  调度、YouTube IPv6/代理校验、榜单图片证据触发）。在该提交之上完成的
-  视觉 `max_tokens=2048`、截断诊断和受信代理网络策略收紧，随本轮提交
-  一并纳入。
+- 阶段：六项通用修复已提交为 `a1525da`，视觉 `max_tokens=2048`、截断诊断
+  和受信代理网络策略收紧已提交为 `b600af9`。在 `b600af9` 之上完成了
+  关键来源全入口 goal 相关性门控、Harness reservation 全局不变量测试、
+  前 10 个整数 epoch 逐点视觉提示词和失败诊断保留，**尚未提交**。
 - 本轮基线为 **269 passed, 90 subtests passed**；六项修复后为
   **282 passed, 98 subtests passed**；视觉预算与网络策略收紧后全量测试为
-  **289 passed, 98 subtests passed**。
+  **289 passed, 98 subtests passed**；当前全入口门控和逐点视觉约束后为
+  **293 passed, 105 subtests passed**。
 - 2026-12-14 已完成 Harness Bench 3072 新版协议适配，当前全量测试为
   **239 passed**。
 - 用户已在 3072 平台重新登录成功，参赛 ID 仍为 `HB-36FF1`，设备已绑定
@@ -68,10 +68,11 @@
 
 ## 进行中的任务
 
-当前目标是提交并推送视觉预算与网络策略收紧，随后等待用户侧审查；在拿到
-Harness 临时凭据后用平台模型复核公开折线图。用户已提供 3072 第三轮执行
-通过确认和 v2 错题证据；第三轮 run ID、最终正确率、排名和完整逐题列表
-仍无仓库记录。3071 的 7 题错题定位作为历史问题保留。
+当前目标是等待用户审阅关键来源全入口门控、Harness reservation 不变量测试
+和逐点视觉提示词改动；确认后再提交并推送。在拿到 Harness 临时凭据后用
+平台模型复核公开折线图。用户已提供 3072 第三轮执行通过确认和 v2 错题
+证据；第三轮 run ID、最终正确率、排名和完整逐题列表仍无仓库记录。3071
+的 7 题错题定位作为历史问题保留。
 
 ### 2026-12-20 六项通用修复（已提交 `a1525da`）
 
@@ -80,10 +81,11 @@ Harness 临时凭据后用平台模型复核公开折线图。用户已提供 30
   `reasoning_content` 中提取同时包含 `answer` 与 `confidence` 的合法 JSON，
   只返回这两个字段。无合法 JSON 时返回诊断错误；`reasoning_content` 原文
   不进入工具结果、trace 或最终答案。
-- **关键来源相关性门控**：`authority_tier=official/trusted` 不再无条件登记
-  关键来源；从 goal 提取 `@handle`、引号/书名号内容、连续大写英文串、点名
-  域名和英文专名短语，要求 `title + snippet + hostname` 至少命中一个锚点。
-  goal 无锚点时保持原有行为；关键来源连续失败达到
+- **关键来源相关性门控**：门控位于 `_key_source_reason` 最前面，先于
+  `official/trusted`、`site_match`、`document`、`official_text` 所有入口；
+  goal 提取出命名实体锚点时，`title + snippet + hostname` 未命中任一锚点
+  的结果不会进入 `key_source_urls`，不能靠失败重试兜底。goal 无锚点时保持
+  原有行为；仍被保留的关键来源连续失败达到
   `max_key_source_fetch_attempts` 后，`fetch_reservation_reason` 放行与 goal
   锚点匹配的其它 URL。
 - **grounding 与候选保留**：扩展可剥离的百科导航/referer 参数
@@ -138,6 +140,11 @@ Harness 临时凭据后用平台模型复核公开折线图。用户已提供 30
   当 `finish_reason="length"`、content 为空且 reasoning 无合法 JSON 时，
   返回带 `finish_reason=length` 与 `max_tokens=2048` 的诊断错误，不误报为
   “图片无法辨认”。空 content + reasoning 合法 JSON 的回退逻辑保持不变。
+- **逐点视觉约束**：`VISION_SYSTEM_PROMPT`、系统提示词和 `inspect_image`
+  工具描述均要求遇到前 10 个整数 epoch 的橙/蓝高低问题时逐点列出
+  epoch 1–10 的高低或重合关系，不能只返回图例和坐标轴；看不清的点逐点写
+  “无法辨认”。实际视觉调用失败/截断时，最终答案追加脱敏诊断，不能退化成
+  “未找到”。
 - **网络策略统一**：移除了“只要存在代理环境变量就全局跳过域名 DNS 预检”
   的逻辑。普通抓取、重定向目标、媒体 HEAD 和 Playwright 子资源统一调用
   `_validate_remote_url`。仅在 Harness 入口显式进入
@@ -164,6 +171,14 @@ Harness 临时凭据后用平台模型复核公开折线图。用户已提供 30
   不支持 `max_tokens` 时只请求一次并记录、普通代理环境不跳过 DNS 校验、
   Harness 受信代理上下文保留硬拦截、公开 URL 重定向到私网域名被拒绝、
   Playwright 子资源统一走安全校验。
+- 更新逐点提示词后再次用真实公开折线图
+  `https://www.fast.ai/images/compare_acc.png` 和锁定 `deepseek-flash`
+  探测：本次模型返回 `content=""`、`finish_reason="length"`，reasoning 中
+  没有合法 `answer/confidence` JSON；`inspect_image` 返回明确截断/解析
+  诊断，没有伪造逐点结果，也没有退化成“未找到”。未自动重试。另新增
+  Harness 全局不变量测试，确认无关的 `authority/trusted`、`document`、
+  `site_match`、`official_text` 来源均不进入关键来源，不会触发
+  `reserve_fetch` 或 `search_reservation_reason` 为无关来源预留预算。
 
 ### 3072 第三轮 / v2 错题证据（用户提供）
 
@@ -176,8 +191,8 @@ Harness 临时凭据后用平台模型复核公开折线图。用户已提供 30
   `dovee.net` 因 `authority_tier` 被登记为关键来源，真正的
   `dove.cccbr.org.uk` 未抓取；对应修复为 goal 命名实体锚点相关性门控。
 - `ws-5387D7`：2026 年转专业方案页被锁定为关键来源后，列表翻页被
-  `reserve_fetch` 拦截；对应修复为关键来源失败耗尽后放行匹配 goal 锚点
-  的其它 URL。
+  `reserve_fetch` 拦截；对应修复为全入口 goal 锚点门控，无关页面不再进入
+  关键来源，且保留的关键来源失败耗尽后放行匹配 goal 锚点的其它 URL。
 - `ws-E696E1` / `ws-A12F44`：无关的官方/trusted 来源被锁定，且模型剥掉
   百科导航参数后写成裸 URL，触发 `ungrounded_url`；二次修正又删除了候选
   答案。对应修复为相关性门控、导航参数剥离和候选保留约束。
@@ -186,6 +201,9 @@ Harness 临时凭据后用平台模型复核公开折线图。用户已提供 30
 - `ws-F7E369` / `ws-693D0F`：微博互动榜前五名名单位于图片中，但未先抓取
   帖子图片候选，导致 `inspect_image` 未触发；对应修复为榜单帖子图片引导
   和正文缺名单时的视觉触发放宽。
+- 折线图逐点题（`ws-71EE20` 同类）：新增前 10 个整数 epoch 的橙/蓝逐点
+  高低关系提示；模型若因 `finish_reason=length` 或空 content 无法输出合法
+  JSON，必须保留明确诊断，不能退化成“未找到”。
 - v2 YouTube：`https://www.youtube.com/@NGCTaiwan/videos` 与
   `@ourislandTAIWAN` 被误报为私网/回环/云元数据地址；对应修复为 IPv6
   全局单播处理、受信代理模式和统一 URL 安全策略。
@@ -300,7 +318,8 @@ Harness 临时凭据后用平台模型复核公开折线图。用户已提供 30
 
 ### 下一步顺序
 
-1. 等待用户审查本轮提交；如有调整继续修复，不重复推送。
+1. 等待用户审查关键来源全入口门控、Harness reservation 不变量测试和逐点
+   视觉提示词改动；确认后再提交并推送，不擅自推送。
 2. 在获得 Harness 临时凭据后，用真实 Harness 平台模型重跑
    `https://www.fast.ai/images/compare_acc.png`，记录 `max_tokens=2048`
    是否被平台接受以及是否触发空 `content` 回退；同时用平台代理环境复核
