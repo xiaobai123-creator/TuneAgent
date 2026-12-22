@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import concurrent.futures
+import contextvars
 import json
 import re
 import time
@@ -29,6 +31,7 @@ from tuneagent.agent.llm_client import (
 )
 from tuneagent.agent.research import (
     AgentLimits,
+    ResearchFetchTask,
     WebResearchState,
     detect_navigation,
     normalize_research_url,
@@ -45,6 +48,15 @@ from tuneagent.agent.web_intent import (
     extract_user_urls,
     looks_like_image_url,
 )
+from tuneagent.evidence import (
+    SOURCE_LABELS,
+    classify_evidence_source,
+    evidence_sort_key,
+    normalize_evidence_source,
+    search_snippet_evidence,
+)
+from tuneagent.platforms.web_auth import web_auth_audit
+from tuneagent.platforms.web_fetch import fetch_deadline_context
 
 EventSink = Callable[[AgentEvent], None]
 ConfirmationHandler = Callable[[int], bool]
@@ -290,9 +302,10 @@ def _web_search_status_message(content: Mapping[str, Any]) -> str:
         "tavily": "Tavily",
         "deepseek": "DeepSeek",
         "bing": "Bing",
+        "firecrawl": "Firecrawl",
     }
     details: list[str] = []
-    for name in ("tavily", "deepseek", "bing"):
+    for name in ("tavily", "deepseek", "bing", "firecrawl"):
         status = provider_status.get(name)
         if not isinstance(status, dict):
             continue
@@ -342,6 +355,10 @@ SYSTEM_PROMPT = """你是 TuneAgent，一个中文音乐搜索、下载与公开
      才继续；如果证据已足够，直接停止并回答；
    - 如果搜索结果显示目标数据在特定 PDF、公告、统计表、调节表或其他具体
      文档中，优先直接抓取该文档，不要先平均抓取多个新闻摘要页；
+   - 搜索得到候选页面后，应先 web_fetch 最相关的 1-2 个候选（原帖、官方页
+     或第三方资料页）确认正文，再决定是否继续搜索；不要连续多次只搜索
+     不抓取；搜索次数到达上限只是不能再新增 web_search，仍可 web_fetch
+     已有候选 URL 或 inspect_image，应基于已有结果收尾，不要重复请求搜索；
    - 官方公告、发布说明、文档页等高价值结果属于关键来源，应优先读取；
      系统会为尚未读取的关键来源保留抓取额度和末轮工具调用；
    - 关键来源抓取失败时最多重试 3 次，不要因前两次失败就当成“搜索无结果”
@@ -403,7 +420,9 @@ SYSTEM_PROMPT = """你是 TuneAgent，一个中文音乐搜索、下载与公开
       高度相关时调用；网页正文已经能回答时不得调用；
     - 若目标涉及互动榜/榜单/排行/前五名/排名第一，且已读取微博/小红书/
       公众号类帖子正文但正文未含名单文字，则属于正文缺少关键字段；先通过
-      web_fetch 取得该帖图片候选，再调用 inspect_image；
+      web_fetch 取得该帖图片候选，再调用 inspect_image。该帖有多张配图时，
+      用 urls 数组一次传入全部候选图（url 也填入其中一张），从多张图中定位
+      名单/第一名昵称，避免只读一张误判；
     - 图片 URL 必须来自用户消息或本轮 web_search/web_fetch 返回的候选，
       不得猜测或编造；
     - 只能依据工具返回的 answer 和 confidence 陈述图片实际可见内容，不得把
@@ -415,6 +434,21 @@ SYSTEM_PROMPT = """你是 TuneAgent，一个中文音乐搜索、下载与公开
       “未找到”、补图或编造；
     - 引用图片证据时保留 image_url，并说明结论来自图片，不要把图片证据
       冒充网页正文。
+15. 多源证据按以下权重综合，不把来源等级当作硬开关：
+    - 官方主页/原帖（登录态或匿名）最高，可直接引用公开字段；官方公开
+      API/RSS 次高，优先结构化字段；权威媒体转载中高，可交叉验证；
+    - 第三方数据平台（如蝉妈妈、飞瓜）为中等级候选，引用时必须明确标注
+      “第三方标注”，不能冒充官方主页直接读取；公开镜像/备份中低，必须
+      标明“镜像/备份”并先核对是否与原帖一致；搜索摘要最低，只能作为线索，
+      不能冒充已读正文；
+    - 同一问题有多个来源时，优先采用官方原帖/主页的直接字段；若官方来源与
+      第三方或镜像冲突，必须同时列出两者的值、各自来源和差异，不得隐藏
+      低权重来源或擅自择一；
+    - 若只有第三方来源，第一句给出候选值，第二句明确“第三方标注，
+      非官方主页直接读取”；
+    - 每次读取的审计信息会返回 source_class/source_tier、access_mode、
+      transport、auth_profile；引用登录态读取的官方页时不得声称匿名读取，
+      也不得在回答中暴露 Cookie 或登录凭据。
 """
 
 
@@ -522,7 +556,9 @@ class AgentEngine:
             limits=self.limits,
             goal=normalized_text,
         )
-        for user_url in extract_user_urls(normalized_text):
+        user_urls = extract_user_urls(normalized_text)
+        research.observe_user_urls(user_urls)
+        for user_url in user_urls:
             research.observe_social_post_url(user_url)
             if image_intent or looks_like_image_url(user_url):
                 research.observe_image_candidate(user_url, "user")
@@ -672,7 +708,54 @@ class AgentEngine:
                     research,
                 )
                 new_searches_in_round = 0
-                for call in completion.tool_calls:
+                search_limit_hit = False
+                batch_had_fetch_or_image = False
+                round_calls = list(completion.tool_calls)
+                call_index = 0
+                while call_index < len(round_calls):
+                    call = round_calls[call_index]
+                    if call.name == "web_fetch":
+                        group_end = call_index + 1
+                        while (
+                            group_end < len(round_calls)
+                            and round_calls[group_end].name == "web_fetch"
+                        ):
+                            group_end += 1
+                        fetch_group = round_calls[call_index:group_end]
+                        if len(fetch_group) > 1:
+                            batch_results = self._execute_web_fetch_batch(
+                                fetch_group,
+                                research,
+                                emit,
+                                continue_reason,
+                                media_intent=(
+                                    "artifact" in web_intent.categories
+                                ),
+                            )
+                            for batch_call, content in batch_results:
+                                if isinstance(content, Mapping):
+                                    if content.get("blocked") == "max_searches":
+                                        search_limit_hit = True
+                                    elif (
+                                        batch_call.name == "web_fetch"
+                                        and not content.get("blocked")
+                                    ):
+                                        batch_had_fetch_or_image = True
+                                tool_outcomes.append(
+                                    (batch_call.name, content)
+                                )
+                                self.messages.append(
+                                    {
+                                        "role": "tool",
+                                        "tool_call_id": batch_call.id,
+                                        "content": json.dumps(
+                                            content,
+                                            ensure_ascii=False,
+                                        ),
+                                    }
+                                )
+                            call_index = group_end
+                            continue
                     emit(
                         EventKind.TOOL_STARTED,
                         f"调用工具：{call.name}",
@@ -694,6 +777,14 @@ class AgentEngine:
                     )
                     if research.search_calls > searches_before_call:
                         new_searches_in_round += 1
+                    if isinstance(content, Mapping):
+                        if content.get("blocked") == "max_searches":
+                            search_limit_hit = True
+                        elif (
+                            call.name in {"web_fetch", _IMAGE_TOOL_NAME}
+                            and not content.get("blocked")
+                        ):
+                            batch_had_fetch_or_image = True
                     tool_outcomes.append((call.name, content))
                     self.messages.append(
                         {
@@ -702,7 +793,11 @@ class AgentEngine:
                             "content": json.dumps(content, ensure_ascii=False),
                         }
                     )
+                    call_index += 1
                 if research.stop_reason:
+                    break
+                if search_limit_hit and not batch_had_fetch_or_image:
+                    research.set_stop_reason("max_searches")
                     break
                 continue
 
@@ -766,6 +861,10 @@ class AgentEngine:
                 emit,
             )
             final_text = self._append_visual_diagnostic_note(
+                final_text,
+                tool_outcomes,
+            )
+            final_text = self._append_evidence_inventory(
                 final_text,
                 tool_outcomes,
             )
@@ -900,11 +999,12 @@ class AgentEngine:
                 image_intent=image_intent,
             )
 
-        blocked_reason, blocked_code = self._blocked_web_call(
+        blocked_reason, blocked_code, blocked_details = self._blocked_web_call(
             call.name,
             arguments,
             research,
             new_searches_in_round=new_searches_in_round,
+            allow_undiscovered_single=True,
         )
         if blocked_reason:
             content = {
@@ -913,6 +1013,10 @@ class AgentEngine:
                 "blocked": blocked_code,
                 "research": research.budget_context(),
             }
+            cached_outcome = blocked_details.get("cached_outcome")
+            if isinstance(cached_outcome, Mapping):
+                content["cache_hit"] = True
+                content["cached_outcome"] = dict(cached_outcome)
             if call.name in _WEB_TOOL_NAMES:
                 self._record_blocked_web_step(
                     research,
@@ -922,28 +1026,57 @@ class AgentEngine:
                     blocked_reason,
                     blocked_code,
                     continue_reason,
+                    cache_summary=(
+                        cached_outcome
+                        if isinstance(cached_outcome, Mapping)
+                        else None
+                    ),
                 )
             elif blocked_code == "time_limit":
                 emit(EventKind.STATUS, blocked_reason)
             return content
 
+        fetch_task: ResearchFetchTask | None = None
+        if call.name == "web_fetch":
+            fetch_task = research.create_fetch_task(
+                str(arguments.get("url") or ""),
+                provenance=str(
+                    blocked_details.get("provenance")
+                    or "explicit_tool"
+                ),
+                execution_mode="single",
+                batch_size=1,
+            )
+
         started = time.perf_counter()
         tool_result = None
         try:
-            tool_result = self.tools.execute(
-                call.name,
-                arguments,
-                confirm_download=confirm_download,
-                download_progress=lambda downloaded, total: emit(
-                    EventKind.DOWNLOAD_PROGRESS,
-                    "正在下载",
-                    {
-                        "downloaded": downloaded,
-                        "total": total,
-                    },
-                ),
-                media_intent=media_intent,
-            )
+            if call.name == "web_fetch":
+                research.wait_for_fetch_slot(
+                    str(arguments.get("url") or "")
+                )
+                with fetch_deadline_context(research.deadline_monotonic):
+                    tool_result = self.tools.execute(
+                        call.name,
+                        arguments,
+                        confirm_download=confirm_download,
+                        media_intent=media_intent,
+                    )
+            else:
+                tool_result = self.tools.execute(
+                    call.name,
+                    arguments,
+                    confirm_download=confirm_download,
+                    download_progress=lambda downloaded, total: emit(
+                        EventKind.DOWNLOAD_PROGRESS,
+                        "正在下载",
+                        {
+                            "downloaded": downloaded,
+                            "total": total,
+                        },
+                    ),
+                    media_intent=media_intent,
+                )
             content = dict(tool_result.content)
         except (
             json.JSONDecodeError,
@@ -951,6 +1084,8 @@ class AgentEngine:
             RuntimeError,
             ValueError,
         ) as error:
+            if research.time_exceeded():
+                research.set_stop_reason("time_limit")
             content = {
                 "ok": False,
                 "error": f"{type(error).__name__}: {error}",
@@ -1015,9 +1150,258 @@ class AgentEngine:
                 str(arguments.get("url") or ""),
                 elapsed_ms,
                 continue_reason,
+                task=fetch_task,
             )
         content["research"] = research.budget_context()
         return content
+
+    def _execute_web_fetch_batch(
+        self,
+        calls: list[Any],
+        research: WebResearchState,
+        emit: Callable[..., None],
+        continue_reason: str,
+        *,
+        media_intent: bool,
+    ) -> list[tuple[Any, dict[str, Any]]]:
+        """Schedule one assistant round's discovered fetch URLs together."""
+
+        group_size = len(calls)
+        prepared: list[dict[str, Any]] = []
+        group_seen_urls: set[str] = set()
+        for call in calls:
+            emit(
+                EventKind.TOOL_STARTED,
+                f"调用工具：{call.name}",
+                {"tool": call.name},
+            )
+            try:
+                arguments = json.loads(call.arguments_json)
+                if not isinstance(arguments, dict):
+                    raise ValueError("工具参数必须是 JSON 对象")
+            except (json.JSONDecodeError, ValueError) as error:
+                prepared.append(
+                    {
+                        "call": call,
+                        "state": "parse_error",
+                        "error": f"{type(error).__name__}: {error}",
+                    }
+                )
+                continue
+            normalized_group_url = normalize_research_url(
+                str(arguments.get("url") or "")
+            )
+            if (
+                normalized_group_url
+                and normalized_group_url in group_seen_urls
+            ):
+                prepared.append(
+                    {
+                        "call": call,
+                        "state": "blocked",
+                        "arguments": arguments,
+                        "reason": (
+                            "同一 URL 已在本轮研究队列中安排抓取，"
+                            "未重复请求："
+                            f"{normalized_group_url}"
+                        ),
+                        "code": "duplicate_url",
+                        "details": {},
+                    }
+                )
+                continue
+            if normalized_group_url:
+                group_seen_urls.add(normalized_group_url)
+            blocked_reason, blocked_code, blocked_details = (
+                self._blocked_web_call(
+                    "web_fetch",
+                    arguments,
+                    research,
+                    # An explicit model tool argument remains allowed when no
+                    # provenance exists; known-but-irrelevant candidates are
+                    # still excluded below in fetch_candidate_reason.
+                    allow_undiscovered_single=True,
+                )
+            )
+            if blocked_reason:
+                prepared.append(
+                    {
+                        "call": call,
+                        "state": "blocked",
+                        "arguments": arguments,
+                        "reason": blocked_reason,
+                        "code": blocked_code,
+                        "details": blocked_details,
+                    }
+                )
+                continue
+            task = research.create_fetch_task(
+                str(arguments.get("url") or ""),
+                provenance=str(
+                    blocked_details.get("provenance")
+                    or "discovered"
+                ),
+                execution_mode="parallel",
+                batch_size=group_size,
+            )
+            prepared.append(
+                {
+                    "call": call,
+                    "state": "ready",
+                    "arguments": arguments,
+                    "task": task,
+                }
+            )
+
+        ready_indices = [
+            index
+            for index, item in enumerate(prepared)
+            if item["state"] == "ready"
+        ]
+        execution_results: dict[int, dict[str, Any]] = {}
+        if ready_indices:
+            max_workers = min(
+                len(ready_indices),
+                max(1, int(research.limits.max_parallel_fetches)),
+            )
+            with concurrent.futures.ThreadPoolExecutor(
+                max_workers=max_workers,
+                thread_name_prefix="tuneagent-web-fetch",
+            ) as executor:
+                futures: dict[int, concurrent.futures.Future] = {}
+                for index in ready_indices:
+                    item = prepared[index]
+                    request_context = contextvars.copy_context()
+                    futures[index] = executor.submit(
+                        request_context.run,
+                        self._run_queued_fetch,
+                        item["arguments"],
+                        research,
+                        media_intent=media_intent,
+                    )
+                for index, future in futures.items():
+                    try:
+                        execution_results[index] = future.result()
+                    except Exception as error:
+                        execution_results[index] = {
+                            "content": {
+                                "ok": False,
+                                "error": (
+                                    f"{type(error).__name__}: {error}"
+                                ),
+                            },
+                            "tool_result": None,
+                            "elapsed_ms": 0,
+                        }
+
+        outcomes: list[tuple[Any, dict[str, Any]]] = []
+        for index, item in enumerate(prepared):
+            call = item["call"]
+            if item["state"] == "parse_error":
+                content = {
+                    "ok": False,
+                    "error": item["error"],
+                    "research": research.budget_context(),
+                }
+                emit(
+                    EventKind.ERROR,
+                    f"工具参数解析失败：{item['error']}",
+                )
+                outcomes.append((call, content))
+                continue
+
+            if item["state"] == "blocked":
+                arguments = item["arguments"]
+                content: dict[str, Any] = {
+                    "ok": False,
+                    "error": item["reason"],
+                    "blocked": item["code"],
+                    "research": research.budget_context(),
+                }
+                details = item["details"]
+                cached_outcome = (
+                    details.get("cached_outcome")
+                    if isinstance(details, Mapping)
+                    else None
+                )
+                if isinstance(cached_outcome, Mapping):
+                    content["cache_hit"] = True
+                    content["cached_outcome"] = dict(cached_outcome)
+                self._record_blocked_web_step(
+                    research,
+                    emit,
+                    call.name,
+                    arguments,
+                    item["reason"],
+                    item["code"],
+                    continue_reason,
+                    cache_summary=(
+                        cached_outcome
+                        if isinstance(cached_outcome, Mapping)
+                        else None
+                    ),
+                )
+                outcomes.append((call, content))
+                continue
+
+            result = execution_results.get(index, {})
+            tool_result = result.get("tool_result")
+            content = dict(result.get("content") or {"ok": False})
+            elapsed_ms = int(result.get("elapsed_ms") or 0)
+            if content.get("ok") is not True:
+                emit(
+                    EventKind.ERROR,
+                    "web_fetch 失败："
+                    f"{content.get('error') or '工具未返回结果'}",
+                )
+                if research.time_exceeded():
+                    research.set_stop_reason("time_limit")
+            if tool_result is not None:
+                self._emit_tool_result(emit, tool_result)
+            self._record_fetch_step(
+                research,
+                emit,
+                content,
+                str(item["arguments"].get("url") or ""),
+                elapsed_ms,
+                continue_reason,
+                task=item["task"],
+            )
+            content["research"] = research.budget_context()
+            outcomes.append((call, content))
+        return outcomes
+
+    def _run_queued_fetch(
+        self,
+        arguments: Mapping[str, Any],
+        research: WebResearchState,
+        *,
+        media_intent: bool,
+    ) -> dict[str, Any]:
+        started = time.perf_counter()
+        url = str(arguments.get("url") or "")
+        try:
+            research.wait_for_fetch_slot(url)
+            with fetch_deadline_context(research.deadline_monotonic):
+                tool_result = self.tools.execute(
+                    "web_fetch",
+                    arguments,
+                    confirm_download=None,
+                    media_intent=media_intent,
+                )
+            content = dict(tool_result.content)
+        except Exception as error:
+            content = {
+                "ok": False,
+                "url": url,
+                "error": f"{type(error).__name__}: {error}",
+            }
+            tool_result = None
+        return {
+            "content": content,
+            "tool_result": tool_result,
+            "elapsed_ms": int((time.perf_counter() - started) * 1000),
+        }
 
     def _execute_inspect_image(
         self,
@@ -1031,6 +1415,7 @@ class AgentEngine:
     ) -> dict[str, Any]:
         raw_url = arguments.get("url")
         raw_question = arguments.get("question", "")
+        raw_urls = arguments.get("urls")
         if not isinstance(raw_url, str) or not raw_url.strip():
             reason = "inspect_image.url 必须是非空字符串"
             return self._blocked_inspect_image_result(
@@ -1053,18 +1438,44 @@ class AgentEngine:
                 emit,
                 continue_reason,
             )
-        url = raw_url.strip()
-        question = raw_question.strip() or user_text.strip()
-        normalized = normalize_research_url(url)
-        if not normalized:
+        if raw_urls is not None and not isinstance(raw_urls, list):
+            reason = "inspect_image.urls 必须是字符串数组"
             return self._blocked_inspect_image_result(
-                url,
+                raw_url.strip(),
+                reason,
+                "invalid_image_urls",
+                research,
+                emit,
+                continue_reason,
+            )
+        question = raw_question.strip() or user_text.strip()
+        raw_targets: list[str] = [raw_url.strip()]
+        if isinstance(raw_urls, list):
+            raw_targets.extend(
+                str(item).strip()
+                for item in raw_urls
+                if isinstance(item, str) and str(item).strip()
+            )
+        target_urls: list[str] = []
+        normalized_targets: list[str] = []
+        seen: set[str] = set()
+        for candidate in raw_targets:
+            norm = normalize_research_url(candidate)
+            if not norm or norm in seen:
+                continue
+            seen.add(norm)
+            target_urls.append(candidate)
+            normalized_targets.append(norm)
+        if not target_urls:
+            return self._blocked_inspect_image_result(
+                raw_url.strip(),
                 "图片 URL 必须是合法的 http/https 地址",
                 "invalid_image_url",
                 research,
                 emit,
                 continue_reason,
             )
+        url = target_urls[0]
         if research.time_exceeded():
             research.set_stop_reason("time_limit")
             return self._blocked_inspect_image_result(
@@ -1086,30 +1497,64 @@ class AgentEngine:
                 continue_reason,
             )
         limit_reason = research.image_inspection_limit_reason(url)
-        if limit_reason:
-            message = (
-                "每题只允许调用 1 次 inspect_image"
-                if limit_reason == "max_image_inspections"
-                else "同一图片 URL 已读取过，未重复调用视觉模型"
-            )
+        if limit_reason == "max_image_inspections":
             return self._blocked_inspect_image_result(
                 url,
-                message,
+                "每题只允许调用 1 次 inspect_image",
                 limit_reason,
                 research,
                 emit,
                 continue_reason,
             )
-        candidate = normalized in research.image_candidate_urls
-        image_search_candidate = (
-            image_intent and normalized in research.known_url_sources
-        )
-        ranking_image_ready = research.ranking_post_image_ready(normalized)
-        if not candidate and not image_search_candidate and not ranking_image_ready:
-            return self._blocked_inspect_image_result(
-                url,
+
+        valid_urls: list[str] = []
+        valid_normalized: list[str] = []
+        any_ranking_image_ready = False
+        last_reject: tuple[str, str] | None = None
+        for candidate, norm in zip(target_urls, normalized_targets):
+            if research.image_already_inspected(norm):
+                continue
+            candidate_ok = norm in research.image_candidate_urls
+            image_search_candidate = (
+                image_intent and norm in research.known_url_sources
+            )
+            ranking_image_ready = research.ranking_post_image_ready(norm)
+            if (
+                research.image_period_mismatch(norm)
+                and norm not in research.user_urls
+            ):
+                last_reject = (
+                    "该配图来自非目标月份榜单帖，不能作为本题视觉证据",
+                    "period_mismatch",
+                )
+                continue
+            if research.image_is_decorative(norm) and not image_search_candidate:
+                last_reject = (
+                    "该图片是页面头像/图标等装饰候选，不作为本题视觉证据",
+                    "decorative_image",
+                )
+                continue
+            if not candidate_ok and not image_search_candidate and not ranking_image_ready:
+                last_reject = (
+                    "只能读取用户消息或本轮搜索/抓取结果中与本问题相关的图片",
+                    "image_not_relevant",
+                )
+                continue
+            valid_urls.append(candidate)
+            valid_normalized.append(norm)
+            any_ranking_image_ready = (
+                any_ranking_image_ready or ranking_image_ready
+            )
+
+        if not valid_urls:
+            reject_message, reject_code = last_reject or (
                 "只能读取用户消息或本轮搜索/抓取结果中与本问题相关的图片",
                 "image_not_relevant",
+            )
+            return self._blocked_inspect_image_result(
+                url,
+                reject_message,
+                reject_code,
                 research,
                 emit,
                 continue_reason,
@@ -1118,7 +1563,7 @@ class AgentEngine:
             not image_intent
             and research.valid_content_count > 0
             and not raw_question.strip()
-            and not ranking_image_ready
+            and not any_ranking_image_ready
         ):
             return self._blocked_inspect_image_result(
                 url,
@@ -1145,20 +1590,70 @@ class AgentEngine:
                     continue_reason,
                 )
 
-        research.register_image_inspection_attempt(url)
+        research.register_image_inspection_attempt_many(valid_normalized)
+        origin = research.image_candidate_origin(valid_normalized[0])
+        origin_evidence = origin.get("evidence_source")
+        referer = str(origin.get("source_url") or "").strip()
         started = time.perf_counter()
         result = inspect_image_evidence(
-            url=url,
+            url=valid_urls[0],
+            urls=valid_urls,
             question=question,
             vision_client=self.llm_client,
             request_mode=DEFAULT_VISION_REQUEST_MODE,
             on_model_call=research.register_vision_model_call,
+            referer=referer,
+            source_evidence=(
+                origin_evidence
+                if isinstance(origin_evidence, Mapping)
+                else None
+            ),
         )
         elapsed_ms = int((time.perf_counter() - started) * 1000)
         ok = result.get("ok") is True
         answer = str(result.get("answer") or "")
         confidence = float(result.get("confidence") or 0.0)
         error = str(result.get("error") or "")
+        image_audit = web_auth_audit(str(result.get("final_url") or url))
+        result_metadata = result.get("metadata")
+        result_evidence = (
+            result_metadata.get("evidence_source")
+            if isinstance(result_metadata, Mapping)
+            else None
+        )
+        if isinstance(result_evidence, Mapping):
+            evidence_source = normalize_evidence_source(
+                result_evidence,
+                fallback_url=str(result.get("final_url") or url),
+                fallback_transport="static",
+                fallback_access_mode=image_audit["access_mode"],
+                fallback_auth_profile=image_audit["auth_profile"],
+            )
+        elif isinstance(origin_evidence, Mapping):
+            evidence_source = normalize_evidence_source(
+                origin_evidence,
+                fallback_url=str(result.get("final_url") or url),
+                fallback_transport="static",
+                fallback_access_mode=str(
+                    origin_evidence.get("access_mode") or "anonymous"
+                ),
+                fallback_auth_profile=str(
+                    origin_evidence.get("auth_profile") or ""
+                ),
+            )
+        else:
+            evidence_source = classify_evidence_source(
+                str(result.get("final_url") or url),
+                content_type=str(result.get("content_type") or ""),
+                transport="static",
+                access_mode=image_audit["access_mode"],
+                auth_profile=image_audit["auth_profile"],
+            )
+        metadata_out = result.get("metadata")
+        if not isinstance(metadata_out, dict):
+            metadata_out = {}
+            result["metadata"] = metadata_out
+        metadata_out["evidence_source"] = dict(evidence_source)
         research.observe_image_inspection(
             ok=ok,
             url=url,
@@ -1181,6 +1676,14 @@ class AgentEngine:
                     result.get("request_mode")
                     or DEFAULT_VISION_REQUEST_MODE
                 ),
+                "evidence_source": evidence_source,
+                "source_class": evidence_source["class"],
+                "source_tier": evidence_source["tier"],
+                "source_label": evidence_source["label"],
+                "transport": evidence_source["transport"],
+                "access_mode": evidence_source["access_mode"],
+                "auth_profile": evidence_source["auth_profile"],
+                "period_match": origin.get("period_match"),
                 "elapsed_ms": elapsed_ms,
                 "reason": continue_reason,
             }
@@ -1202,6 +1705,29 @@ class AgentEngine:
         emit: Callable[..., None],
         continue_reason: str,
     ) -> dict[str, Any]:
+        normalized = normalize_research_url(url) or url
+        origin = research.image_candidate_origin(normalized)
+        origin_evidence = origin.get("evidence_source")
+        audit = web_auth_audit(url)
+        if isinstance(origin_evidence, Mapping):
+            evidence_source = normalize_evidence_source(
+                origin_evidence,
+                fallback_url=url,
+                fallback_transport="static",
+                fallback_access_mode=str(
+                    origin_evidence.get("access_mode") or "anonymous"
+                ),
+                fallback_auth_profile=str(
+                    origin_evidence.get("auth_profile") or ""
+                ),
+            )
+        else:
+            evidence_source = classify_evidence_source(
+                url,
+                transport="static",
+                access_mode=audit["access_mode"],
+                auth_profile=audit["auth_profile"],
+            )
         step = research.append_step(
             {
                 "type": "inspect_image",
@@ -1211,6 +1737,13 @@ class AgentEngine:
                 "confidence": 0.0,
                 "message": reason,
                 "reason": continue_reason,
+                "evidence_source": evidence_source,
+                "source_class": evidence_source["class"],
+                "source_tier": evidence_source["tier"],
+                "source_label": evidence_source["label"],
+                "transport": evidence_source["transport"],
+                "access_mode": evidence_source["access_mode"],
+                "auth_profile": evidence_source["auth_profile"],
                 "elapsed_ms": 0,
             }
         )
@@ -1227,6 +1760,8 @@ class AgentEngine:
             "confidence": 0.0,
             "error": reason,
             "blocked": code,
+            "metadata": {"evidence_source": evidence_source},
+            "evidence_source": evidence_source,
             "research": research.budget_context(),
         }
 
@@ -1237,21 +1772,24 @@ class AgentEngine:
         research: WebResearchState,
         *,
         new_searches_in_round: int = 0,
-    ) -> tuple[str, str]:
+        allow_undiscovered_single: bool = True,
+    ) -> tuple[str, str, dict[str, Any]]:
         # Web research state must never block music or download tools.
         if name not in _WEB_TOOL_NAMES:
-            return "", ""
+            return "", "", {}
         if research.time_exceeded():
             research.set_stop_reason("time_limit")
             return (
                 "已达到本轮检索时间安全上限，停止继续调用工具",
                 "time_limit",
+                {},
             )
         if research.stop_reason:
             return (
                 "检索已停止："
                 f"{stop_reason_message(research.stop_reason)}",
                 research.stop_reason,
+                {},
             )
         if name == "web_search":
             query = arguments.get("query")
@@ -1260,20 +1798,26 @@ class AgentEngine:
                     "已有结果，未重复搜索相同或语义重复查询："
                     f"{' '.join(query.split())}",
                     "duplicate_query",
+                    {},
                 )
+            image_reservation = research.ranking_image_reservation_reason()
+            if image_reservation:
+                return image_reservation, "reserve_image", {}
             if isinstance(query, str):
                 reservation = research.search_reservation_reason(
                     query,
                     tool_rounds_remaining=research.tool_rounds_remaining,
                 )
                 if reservation:
-                    return reservation, "reserve_fetch"
+                    return reservation, "reserve_fetch", {}
             limit_reason = research.search_limit_reason()
             if limit_reason:
-                research.set_stop_reason(limit_reason)
                 return (
-                    "已达到本轮搜索调用安全上限，请使用已有结果",
+                    "已达到本轮搜索调用安全上限，请使用已有结果；"
+                    "可继续 web_fetch 读取已有候选 URL 或读取图片，"
+                    "不要重复请求搜索",
                     limit_reason,
+                    {},
                 )
             per_round_limit = research.limits.max_web_searches_per_round
             if (
@@ -1285,31 +1829,51 @@ class AgentEngine:
                     f"{max(1, per_round_limit)} 个 web_search，"
                     "后续搜索已跳过且未消耗额度",
                     "round_search_limit",
+                    {},
                 )
             if isinstance(query, str):
                 research.register_search(query)
         elif name == "web_fetch":
             raw_url = arguments.get("url")
-            if isinstance(raw_url, str) and research.is_duplicate_url(raw_url):
+            details: dict[str, Any] = {}
+            if isinstance(raw_url, str) and research.is_duplicate_url(
+                raw_url
+            ):
+                cached_outcome = research.record_cache_hit(raw_url)
                 return (
                     "同一 URL 已尝试抓取，未重复请求："
                     f"{normalize_research_url(raw_url) or raw_url.strip()}",
                     "duplicate_url",
+                    {"cached_outcome": cached_outcome},
                 )
+            if isinstance(raw_url, str):
+                candidate_reason, provenance = (
+                    research.fetch_candidate_reason(
+                        raw_url,
+                        allow_undiscovered_single=(
+                            allow_undiscovered_single
+                        ),
+                    )
+                )
+                if candidate_reason:
+                    return candidate_reason, provenance, details
+                details["provenance"] = provenance
             limit_reason = research.fetch_limit_reason()
             if limit_reason:
                 research.set_stop_reason(limit_reason)
                 return (
                     "已达到本轮抓取调用安全上限，请使用已有结果",
                     limit_reason,
+                    {},
                 )
             if isinstance(raw_url, str):
                 reservation = research.fetch_reservation_reason(raw_url)
                 if reservation:
-                    return reservation, "reserve_fetch"
+                    return reservation, "reserve_fetch", {}
             if isinstance(raw_url, str):
                 research.register_fetch(raw_url)
-        return "", ""
+            return "", "", details
+        return "", "", {}
 
     def _record_blocked_web_step(
         self,
@@ -1320,6 +1884,8 @@ class AgentEngine:
         reason: str,
         code: str,
         continue_reason: str,
+        *,
+        cache_summary: Mapping[str, Any] | None = None,
     ) -> None:
         if name == "web_search":
             step = research.append_step(
@@ -1334,6 +1900,19 @@ class AgentEngine:
             )
             message = f"已跳过搜索：{reason}"
         else:
+            extra: dict[str, Any] = {}
+            if code in {
+                "goal_mismatch",
+                "undiscovered_url",
+                "invalid_url",
+            }:
+                extra["queue_blocked"] = True
+            if code == "duplicate_url":
+                if isinstance(cache_summary, Mapping):
+                    extra["cache_hit"] = True
+                    extra["cached_outcome"] = dict(cache_summary)
+                else:
+                    extra["duplicate_in_round"] = True
             step = research.append_step(
                 {
                     "type": "web_fetch",
@@ -1342,6 +1921,7 @@ class AgentEngine:
                     "reason": continue_reason,
                     "message": reason,
                     "elapsed_ms": 0,
+                    **extra,
                 }
             )
             message = f"已跳过抓取：{reason}"
@@ -1399,7 +1979,15 @@ class AgentEngine:
             if normalized and normalized not in result_urls:
                 result_urls.append(normalized)
             if looks_like_image_url(raw_url):
-                research.observe_image_candidate(raw_url, "search")
+                research.observe_image_candidate(
+                    raw_url,
+                    "search",
+                    origin={
+                        "source_url": "",
+                        "evidence_source": search_snippet_evidence(),
+                        "period_match": None,
+                    },
+                )
         candidates = [
             {
                 "title": str(item.get("title") or ""),
@@ -1407,6 +1995,13 @@ class AgentEngine:
                 "source": str(item.get("source") or ""),
                 "sources": list(item.get("sources") or []),
                 "published": str(item.get("published") or ""),
+                "evidence_source": normalize_evidence_source(
+                    item.get("evidence_source"),
+                    fallback_url=str(item.get("url") or ""),
+                    fallback_transport="search",
+                )
+                if item.get("evidence_source")
+                else search_snippet_evidence(),
             }
             for item in results[:_MAX_TRACE_CANDIDATES]
             if isinstance(item, Mapping)
@@ -1426,6 +2021,7 @@ class AgentEngine:
                 "no_new_evidence_streak": streak,
                 "elapsed_ms": elapsed_ms,
                 "reason": continue_reason,
+                "evidence_source": search_snippet_evidence(),
                 "diagnostics": {
                     "requested_query": query,
                     "provider_status": provider_status,
@@ -1449,11 +2045,39 @@ class AgentEngine:
         requested_url: str,
         elapsed_ms: int,
         continue_reason: str,
+        *,
+        task: ResearchFetchTask | None = None,
     ) -> None:
         ok = content.get("ok") is True
         body = str(content.get("content") or "")
         error = str(content.get("error") or "")
         final_url = str(content.get("final_url") or content.get("url") or "")
+        title = str(content.get("title") or "")
+        metadata = content.get("metadata")
+        evidence_audit = web_auth_audit(final_url or requested_url)
+        renderer = str(content.get("renderer") or "static")
+        evidence_source = normalize_evidence_source(
+            (
+                metadata.get("evidence_source")
+                if isinstance(metadata, Mapping)
+                else None
+            ),
+            fallback_url=final_url or requested_url,
+            fallback_transport=renderer,
+            fallback_access_mode=evidence_audit["access_mode"],
+            fallback_auth_profile=evidence_audit["auth_profile"],
+            title=title,
+            content_type=str(content.get("content_type") or ""),
+        )
+        research.observe_url_evidence_source(
+            requested_url,
+            evidence_source,
+        )
+        if final_url:
+            research.observe_url_evidence_source(
+                final_url,
+                evidence_source,
+            )
         navigation_kind = (
             detect_navigation(requested_url)
             or detect_navigation(final_url)
@@ -1469,12 +2093,54 @@ class AgentEngine:
             if isinstance(raw_assets, list)
             else []
         )
+        raw_links = content.get("links")
+        if not isinstance(raw_links, list):
+            raw_metadata_for_links = content.get("metadata")
+            if isinstance(raw_metadata_for_links, Mapping):
+                raw_links = raw_metadata_for_links.get("page_links")
+        page_link_candidates = (
+            [
+                {
+                    "url": str(item.get("url") or "").strip(),
+                    "text": str(item.get("text") or "").strip(),
+                    "rel": str(item.get("rel") or "").strip(),
+                }
+                for item in raw_links
+                if isinstance(item, Mapping)
+                and str(item.get("url") or "").strip()
+            ]
+            if isinstance(raw_links, list)
+            else []
+        )
+        valid_content, new_evidence, outcome = research.observe_fetch_result(
+            body,
+            ok=ok,
+            error=error,
+            artifact_valid=bool(content.get("verified_asset_urls")),
+            navigation_kind=navigation_kind,
+        )
+        target_date_present = research.observe_target_date(
+            body,
+            readable=ok and bool(body.strip()),
+            title=title,
+        )
         social_post = research.observe_social_post_fetch(
             requested_url=requested_url,
             final_url=final_url,
             content=body,
             ok=ok,
         )
+        if social_post and research.ranking_list_goal:
+            target_date_present = (
+                research.observe_ranking_post_period_from_content(
+                    social_post,
+                    title=title,
+                    content=body,
+                    readable=ok and bool(body.strip()),
+                    fallback=target_date_present,
+                )
+            )
+        period_matches = target_date_present is not False
         asset_urls: list[str] = []
         verified_asset_urls: list[str] = []
         for asset in assets:
@@ -1492,38 +2158,65 @@ class AgentEngine:
                 media_type in SUPPORTED_IMAGE_CONTENT_TYPES
                 or looks_like_image_url(url)
             ):
-                research.observe_image_candidate(url, "fetch_asset")
+                research.observe_image_candidate(
+                    url,
+                    "fetch_asset",
+                    title=str(asset.get("title") or ""),
+                    decorative=bool(asset.get("decorative")),
+                    origin={
+                        "source_url": final_url or requested_url,
+                        "evidence_source": evidence_source,
+                        "period_match": target_date_present,
+                    },
+                )
                 if social_post:
-                    research.observe_ranking_post_image(url, social_post)
+                    research.observe_ranking_post_image(
+                        url,
+                        social_post,
+                        decorative=research.image_is_decorative(url),
+                        period_match=period_matches,
+                        source_evidence=evidence_source,
+                    )
         artifact = content.get("artifact")
-        artifact_valid = (
-            isinstance(artifact, Mapping)
-            and artifact.get("verified") is True
-        )
         content_type = str(content.get("content_type") or "").casefold()
         if content_type in SUPPORTED_IMAGE_CONTENT_TYPES:
-            research.observe_image_candidate(requested_url, "fetch_image")
-            research.observe_image_candidate(final_url, "fetch_image")
+            image_origin = {
+                "source_url": final_url or requested_url,
+                "evidence_source": evidence_source,
+                "period_match": target_date_present,
+            }
+            research.observe_image_candidate(
+                requested_url,
+                "fetch_image",
+                origin=image_origin,
+            )
+            research.observe_image_candidate(
+                final_url,
+                "fetch_image",
+                origin=image_origin,
+            )
             if isinstance(artifact, Mapping):
                 research.observe_image_candidate(
                     str(artifact.get("url") or ""),
                     "fetch_image",
+                    origin=image_origin,
                 )
-        valid_content, new_evidence, outcome = research.observe_fetch_result(
-            body,
-            ok=ok,
-            error=error,
-            artifact_valid=artifact_valid or bool(verified_asset_urls),
-            navigation_kind=navigation_kind,
-        )
         if outcome in {"success", "media"}:
             research.mark_fetch_succeeded(requested_url)
             if content.get("final_url"):
                 research.mark_fetch_succeeded(final_url)
-        target_date_present = research.observe_target_date(
-            body,
-            readable=ok and bool(body.strip()),
-        )
+        observed_links: tuple[dict[str, str], ...] = ()
+        if ok and body.strip() and outcome not in {"error", "timeout", "empty"}:
+            observed_links = research.observe_page_links(
+                page_link_candidates,
+                source_url=final_url or requested_url,
+                source_relevant=True,
+            )
+        navigation_links = [
+            dict(item)
+            for item in observed_links
+            if item.get("navigation_kind")
+        ][:20]
         streak = research.update_no_new_evidence(
             new_evidence,
             navigation_kind=navigation_kind,
@@ -1532,13 +2225,77 @@ class AgentEngine:
         if streak >= 2:
             research.set_stop_reason("no_new_evidence")
 
-        title = str(content.get("title") or "")
-        metadata = content.get("metadata")
         renderer_error = (
             str(metadata.get("renderer_error") or "")
             if isinstance(metadata, Mapping)
             else ""
         )
+        firecrawl_fallback = (
+            str(metadata.get("firecrawl_fallback") or "")
+            if isinstance(metadata, Mapping)
+            else ""
+        )
+        primary_renderer = (
+            str(metadata.get("primary_renderer") or "")
+            if isinstance(metadata, Mapping)
+            else ""
+        )
+        primary_error = (
+            str(metadata.get("primary_error") or "")
+            if isinstance(metadata, Mapping)
+            else ""
+        )
+        content_chars = len(body.strip())
+        evidence_summary = {
+            "content_status": outcome,
+            "content_chars": content_chars,
+            "content_type": str(content.get("content_type") or ""),
+            "target_date_present": target_date_present,
+            "source_class": evidence_source["class"],
+            "source_tier": evidence_source["tier"],
+            "access_mode": evidence_source["access_mode"],
+            "image_candidate_count": len(asset_urls),
+            "verified_media_count": len(verified_asset_urls),
+            "navigation_link_count": len(navigation_links),
+        }
+        cache_summary = research.cache_fetch_outcome(
+            requested_url,
+            outcome=outcome,
+            final_url=final_url,
+            renderer=renderer,
+            content_chars=content_chars,
+            error=error,
+            evidence_source=evidence_source,
+        )
+        failure_kind = ""
+        if not ok:
+            lowered = error.casefold()
+            if "登录" in error or "访问权限" in error:
+                failure_kind = "access_boundary"
+            elif "timeout" in lowered or "超时" in lowered:
+                failure_kind = "timeout"
+            elif re.search(r"\bHTTP(?:\s+Error)?\s+\d{3}\b", error):
+                failure_kind = "http_error"
+            else:
+                failure_kind = outcome
+        if task is not None:
+            task.status = outcome
+            task.content_status = outcome
+            task.final_url = final_url
+            task.renderer = renderer
+            task.content_chars = content_chars
+            task.evidence_summary = dict(evidence_summary)
+            task.image_candidates = list(asset_urls[:20])
+            task.navigation_links = list(navigation_links)
+            task.failure_reason = (
+                error[:300] if error else ("" if ok else outcome)
+            )
+            task.source_class = str(evidence_source["class"])
+            task.source_tier = int(evidence_source["tier"])
+            task.source_label = str(evidence_source["label"])
+            task.transport = str(evidence_source["transport"])
+            task.access_mode = str(evidence_source["access_mode"])
+            task.auth_profile = str(evidence_source["auth_profile"])
         step = research.append_step(
             {
                 "type": "web_fetch",
@@ -1548,24 +2305,52 @@ class AgentEngine:
                 "outcome": outcome,
                 "navigation_kind": navigation_kind,
                 "valid_content": valid_content,
-                "content_chars": len(body.strip()),
+                "content_chars": content_chars,
                 "target_date_present": target_date_present,
+                "period_mismatch": bool(
+                    research.ranking_list_goal
+                    and target_date_present is False
+                ),
                 "truncated": bool(content.get("truncated")),
-                "renderer": str(content.get("renderer") or "static"),
+                "renderer": renderer,
+                "evidence_source": evidence_source,
+                "source_class": evidence_source["class"],
+                "source_tier": evidence_source["tier"],
+                "source_label": evidence_source["label"],
+                "transport": evidence_source["transport"],
+                "access_mode": evidence_source["access_mode"],
+                "auth_profile": evidence_source["auth_profile"],
                 "renderer_error": renderer_error,
+                "primary_renderer": primary_renderer,
+                "firecrawl_fallback": firecrawl_fallback,
+                "primary_error": primary_error,
                 "media_candidate_count": len(asset_urls),
                 "verified_media_count": len(verified_asset_urls),
                 "asset_urls": asset_urls,
+                "image_candidates": list(asset_urls[:20]),
                 "verified_asset_urls": verified_asset_urls,
+                "page_links": [
+                    dict(item) for item in observed_links[:100]
+                ],
+                "navigation_links": navigation_links,
+                "evidence_summary": evidence_summary,
+                "content_status": outcome,
+                "failure_kind": failure_kind,
+                "failure_reason": error[:300],
+                "cache_summary": cache_summary,
                 "new_evidence": new_evidence,
                 "no_new_evidence_streak": streak,
                 "elapsed_ms": elapsed_ms,
                 "reason": continue_reason,
+                "queue_task": task.to_trace() if task is not None else None,
                 "diagnostics": {
                     "requested_url": requested_url,
                     "final_url": final_url,
                     "error": error,
                     "renderer_error": renderer_error,
+                    "primary_renderer": primary_renderer,
+                    "firecrawl_fallback": firecrawl_fallback,
+                    "primary_error": primary_error,
                 },
             }
         )
@@ -1707,6 +2492,10 @@ class AgentEngine:
             final_text,
             tool_outcomes,
         )
+        final_text = self._append_evidence_inventory(
+            final_text,
+            tool_outcomes,
+        )
         self.messages.append({"role": "assistant", "content": final_text})
         self._trim_history()
         emit(EventKind.ASSISTANT_MESSAGE, final_text)
@@ -1801,9 +2590,22 @@ class AgentEngine:
     ) -> str:
         if extract_urls(final_text):
             return final_text
-        visual_urls: list[str] = []
-        fetched_urls: list[str] = []
-        search_urls: list[str] = []
+        sources: dict[str, tuple[int, int, str, str]] = {}
+
+        def add_source(
+            url: str,
+            evidence: Mapping[str, Any],
+            priority: int,
+        ) -> None:
+            if not url or url in sources:
+                return
+            sources[url] = (
+                int(evidence.get("tier") or 6),
+                priority,
+                str(evidence.get("label") or SOURCE_LABELS["search_snippet"]),
+                url,
+            )
+
         for step in trace:
             if step.get("type") == "inspect_image":
                 if step.get("outcome") != "success":
@@ -1811,35 +2613,42 @@ class AgentEngine:
                 url = str(
                     step.get("final_url") or step.get("url") or ""
                 ).strip()
-                if url and url not in visual_urls:
-                    visual_urls.append(url)
+                raw_evidence = step.get("evidence_source")
+                evidence = normalize_evidence_source(
+                    raw_evidence,
+                    fallback_url=url,
+                    fallback_transport="static",
+                )
+                add_source(url, evidence, 0)
             elif step.get("type") == "web_fetch":
                 if step.get("outcome") not in {"success", "media"}:
                     continue
                 url = str(
                     step.get("final_url") or step.get("url") or ""
                 ).strip()
-                if url and url not in fetched_urls:
-                    fetched_urls.append(url)
+                evidence = normalize_evidence_source(
+                    step.get("evidence_source"),
+                    fallback_url=url,
+                    fallback_transport=str(
+                        step.get("renderer") or "static"
+                    ),
+                )
+                add_source(url, evidence, 1)
             elif step.get("type") == "web_search":
                 result_urls = step.get("result_urls")
                 if isinstance(result_urls, list):
                     for value in result_urls:
                         url = str(value or "").strip()
-                        if url and url not in search_urls:
-                            search_urls.append(url)
-        urls: list[str] = []
-        for url in (*visual_urls, *fetched_urls, *search_urls):
-            if url in urls:
-                continue
-            urls.append(url)
-            if len(urls) >= 5:
-                break
-        if not urls:
+                        add_source(url, search_snippet_evidence(), 2)
+        ordered = sorted(sources.values())[:5]
+        if not ordered:
             return final_text
         return final_text.rstrip() + (
             "\n\n工具返回的来源：\n"
-            + "\n".join(f"- {url}" for url in urls)
+            + "\n".join(
+                f"- {label}：{url}"
+                for _tier, _priority, label, url in ordered
+            )
         )
 
     @staticmethod
@@ -1874,6 +2683,109 @@ class AgentEngine:
             "图片视觉读取诊断（不等同于“未找到”）："
             + "；".join(diagnostics[:2]),
         )
+
+    @staticmethod
+    def _append_evidence_inventory(
+        final_text: str,
+        outcomes: list[tuple[str, dict[str, Any]]],
+    ) -> str:
+        """Expose lower-tier sources and required disclosures when applicable."""
+
+        entries: list[tuple[dict[str, Any], str]] = []
+        seen: set[tuple[str, str]] = set()
+        for name, content in outcomes:
+            if name not in {"web_fetch", "inspect_image"}:
+                continue
+            if content.get("ok") is not True:
+                continue
+            url = str(
+                content.get("final_url")
+                or content.get("image_url")
+                or content.get("url")
+                or ""
+            ).strip()
+            if not url:
+                continue
+            metadata = content.get("metadata")
+            raw_evidence = (
+                metadata.get("evidence_source")
+                if isinstance(metadata, Mapping)
+                else None
+            )
+            audit = web_auth_audit(url)
+            evidence = normalize_evidence_source(
+                raw_evidence,
+                fallback_url=url,
+                fallback_transport=str(
+                    content.get("renderer") or "static"
+                ),
+                fallback_access_mode=audit["access_mode"],
+                fallback_auth_profile=audit["auth_profile"],
+                title=str(content.get("title") or ""),
+                content_type=str(content.get("content_type") or ""),
+            )
+            key = (str(evidence["class"]), url)
+            if key in seen:
+                continue
+            seen.add(key)
+            entries.append((evidence, url))
+
+        if not entries:
+            return final_text
+        classes = {item[0]["class"] for item in entries}
+        has_third_party = "third_party" in classes
+        has_mirror = "public_mirror" in classes
+        if not (has_third_party or has_mirror or len(classes) >= 2):
+            return final_text
+
+        missing_urls = [
+            url for _evidence, url in entries if url not in final_text
+        ]
+        missing_third_party_note = has_third_party and not (
+            "第三方标注" in final_text
+            and "非官方主页直接读取" in final_text
+        )
+        missing_mirror_note = has_mirror and "镜像" not in final_text
+        if (
+            not missing_urls
+            and not missing_third_party_note
+            and not missing_mirror_note
+        ):
+            return final_text
+
+        grouped: dict[str, dict[str, Any]] = {}
+        for evidence, url in entries:
+            source_class = str(evidence["class"])
+            bucket = grouped.setdefault(
+                source_class,
+                {
+                    "label": str(evidence["label"]),
+                    "urls": [],
+                },
+            )
+            if url not in bucket["urls"]:
+                bucket["urls"].append(url)
+
+        lines = ["证据来源分级："]
+        ordered = sorted(
+            grouped.items(),
+            key=lambda item: evidence_sort_key(
+                {"tier": next(
+                    e["tier"] for e, _url in entries
+                    if e["class"] == item[0]
+                )}
+            ),
+        )
+        for source_class, bucket in ordered:
+            label = str(bucket["label"])
+            if source_class == "third_party":
+                label += "（第三方标注，非官方主页直接读取）"
+            elif source_class == "public_mirror":
+                label += "（公开镜像/备份，需核对是否与原帖一致）"
+            lines.append(
+                f"- {label}：" + "、".join(bucket["urls"])
+            )
+        return final_text.rstrip() + "\n\n" + "\n".join(lines)
 
     @classmethod
     def _append_grounding_warning(
@@ -2006,6 +2918,49 @@ class AgentEngine:
             if url and body:
                 items.append((body, url))
         return items
+
+    @staticmethod
+    def _evidence_for_outcome_url(
+        url: str,
+        outcomes: list[tuple[str, dict[str, Any]]],
+    ) -> dict[str, Any]:
+        target = normalize_research_url(url) or str(url or "").strip()
+        for name, content in outcomes:
+            if name not in {"web_fetch", "inspect_image"}:
+                continue
+            if content.get("ok") is not True:
+                continue
+            urls = (
+                content.get("final_url"),
+                content.get("url"),
+                content.get("image_url"),
+            )
+            normalized_urls = {
+                normalize_research_url(str(item or ""))
+                for item in urls
+                if item
+            }
+            if target not in normalized_urls:
+                continue
+            metadata = content.get("metadata")
+            raw_evidence = (
+                metadata.get("evidence_source")
+                if isinstance(metadata, Mapping)
+                else None
+            )
+            audit = web_auth_audit(target)
+            return normalize_evidence_source(
+                raw_evidence,
+                fallback_url=target,
+                fallback_transport=str(
+                    content.get("renderer") or "static"
+                ),
+                fallback_access_mode=audit["access_mode"],
+                fallback_auth_profile=audit["auth_profile"],
+                title=str(content.get("title") or ""),
+                content_type=str(content.get("content_type") or ""),
+            )
+        return search_snippet_evidence()
 
     @staticmethod
     def _split_evidence_sentences(value: str) -> list[str]:
@@ -2288,12 +3243,27 @@ class AgentEngine:
             return final_text
 
         if len(candidates) == 1:
-            answer = candidates[0][0]
+            value, url = candidates[0]
+            evidence = self._evidence_for_outcome_url(url, outcomes)
+            answer = value
+            if evidence["class"] == "third_party":
+                answer += (
+                    "\n\n第三方标注，非官方主页直接读取"
+                    f"（来源：{url}）。"
+                )
+            elif evidence["class"] == "public_mirror":
+                answer += (
+                    "\n\n公开镜像/备份，需核对是否与原帖一致"
+                    f"（来源：{url}）。"
+                )
         else:
-            answer = "主要候选：\n" + "\n".join(
-                f"- {value}（来源：{url}）"
-                for value, url in candidates
-            )
+            candidate_lines: list[str] = []
+            for value, url in candidates:
+                evidence = self._evidence_for_outcome_url(url, outcomes)
+                candidate_lines.append(
+                    f"- {value}（来源：{url}；{evidence['label']}）"
+                )
+            answer = "主要候选：\n" + "\n".join(candidate_lines)
         boundary = self._evidence_boundary_note(research, outcomes)
         emit(
             EventKind.STATUS,
@@ -2352,7 +3322,11 @@ class AgentEngine:
             "必须保留 image_url 并说明证据来自图片；不能辨认时保留低置信度"
             "或明确无法辨认；逐点比较结果必须保留，不得只写图例/坐标轴；"
             "视觉请求失败、截断或解析诊断必须原样说明，不得改写成“未找到”；\n"
-            "7. 不得编造出处、发布日期或新闻事实。"
+            "7. 不得编造出处、发布日期或新闻事实；\n"
+            "8. 多源证据分级：官方主页/原帖（登录或匿名）优先于官方公开 "
+            "API/RSS、权威媒体转载、第三方数据平台、公开镜像和搜索摘要；"
+            "第三方值必须标注“第三方标注/非官方主页直接读取”；官方与第三方"
+            "或镜像冲突时必须同时列出双方的值和来源，不得静默择一。"
         )
 
     def _evidence_boundary_note(
@@ -2363,6 +3337,7 @@ class AgentEngine:
         fetched_pages = 0
         fetched_display: list[str] = []
         fetched_keys: set[str] = set()
+        fetched_source_classes: set[str] = set()
         search_urls: list[str] = []
         failed_fetch_urls: list[str] = []
         visual_urls: list[str] = []
@@ -2408,8 +3383,28 @@ class AgentEngine:
             final_url = str(
                 content.get("final_url") or content.get("url") or ""
             ).strip()
+            metadata = content.get("metadata")
+            audit = web_auth_audit(final_url)
+            evidence = normalize_evidence_source(
+                (
+                    metadata.get("evidence_source")
+                    if isinstance(metadata, Mapping)
+                    else None
+                ),
+                fallback_url=final_url,
+                fallback_transport=str(
+                    content.get("renderer") or "static"
+                ),
+                fallback_access_mode=audit["access_mode"],
+                fallback_auth_profile=audit["auth_profile"],
+                title=str(content.get("title") or ""),
+                content_type=str(content.get("content_type") or ""),
+            )
+            fetched_source_classes.add(str(evidence["class"]))
             if final_url and final_url not in fetched_display:
-                fetched_display.append(final_url)
+                fetched_display.append(
+                    f"{evidence['label']} {final_url}"
+                )
             for raw_url in (
                 content.get("final_url"),
                 content.get("url"),
@@ -2426,6 +3421,16 @@ class AgentEngine:
                 f"已读取正文 {fetched_pages} 篇"
                 f"（{'、'.join(fetched_display[:5])}）"
             )
+            if "third_party" in fetched_source_classes:
+                parts.append(
+                    "其中第三方平台数据为第三方标注，"
+                    "不是官方主页直接读取"
+                )
+            if "public_mirror" in fetched_source_classes:
+                parts.append(
+                    "其中公开镜像/备份不能冒充官方原文，"
+                    "需与原帖核对"
+                )
             if visual_urls:
                 parts.append(
                     f"已读取图片视觉证据 {len(visual_urls)} 张"

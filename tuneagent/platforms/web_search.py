@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import concurrent.futures
+import contextvars
 import datetime as dt
 import functools
 import html
@@ -15,15 +16,26 @@ import urllib.error
 import urllib.parse
 import urllib.request
 import xml.etree.ElementTree as ET
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from email.utils import parsedate_to_datetime
 from html.parser import HTMLParser
 from pathlib import Path
+from typing import Any
 
 try:
     import tomllib
 except ModuleNotFoundError:  # pragma: no cover - Python 3.10 compatibility
     import tomli as tomllib
+
+from tuneagent.platforms.firecrawl_fetch import (
+    FIRECRAWL_MAX_RESPONSE_BYTES,
+    FIRECRAWL_SEARCH_ENDPOINT,
+    FIRECRAWL_SEARCH_TIMEOUT_SECONDS,
+    current_firecrawl_config,
+    firecrawl_runtime_secrets,
+    firecrawl_search_status,
+    redact_sensitive_text,
+)
 
 BING_RSS_ENDPOINT = "https://cn.bing.com/search"
 TAVILY_SEARCH_ENDPOINT = "https://api.tavily.com/search"
@@ -384,6 +396,212 @@ def _deepseek_enabled() -> tuple[bool, str]:
     return True, ""
 
 
+def _firecrawl_enabled() -> tuple[bool, str]:
+    status = firecrawl_search_status()
+    if status["enabled"]:
+        return True, ""
+    return False, str(
+        status.get("error_type") or status.get("reason") or "disabled"
+    )
+
+
+def _firecrawl_search_error(
+    message: str,
+    *,
+    config: Any,
+    max_chars: int | None = 500,
+) -> str:
+    return redact_sensitive_text(
+        message,
+        secrets=firecrawl_runtime_secrets(config),
+        max_chars=max_chars,
+    )
+
+
+def _firecrawl_http_error(
+    error: urllib.error.HTTPError,
+    *,
+    config: Any,
+) -> SearchBackendRequestError:
+    status = error.code
+    try:
+        error.close()
+    except Exception:
+        pass
+    if status in {401, 403}:
+        return SearchBackendRequestError(
+            _firecrawl_search_error(
+                "Firecrawl 搜索认证失败，请检查 FIRECRAWL_API_KEY",
+                config=config,
+            ),
+            retryable=False,
+            error_type="auth",
+        )
+    if status == 402:
+        return SearchBackendRequestError(
+            "Firecrawl 搜索额度或余额不足（HTTP 402）",
+            retryable=False,
+            error_type="quota",
+        )
+    if status in {400, 404, 413, 422}:
+        return SearchBackendRequestError(
+            f"Firecrawl 搜索请求参数错误（HTTP {status}）",
+            retryable=False,
+            error_type="request",
+        )
+    if status == 408:
+        return SearchBackendRequestError(
+            "Firecrawl 搜索请求超时（HTTP 408）",
+            retryable=False,
+            error_type="timeout",
+        )
+    if status == 429:
+        return SearchBackendRequestError(
+            "Firecrawl 搜索请求频率受限（HTTP 429）",
+            retryable=True,
+            error_type="rate_limited",
+        )
+    return SearchBackendRequestError(
+        f"Firecrawl 搜索请求失败（HTTP {status}）",
+        retryable=status >= 500,
+        error_type="server" if status >= 500 else "http",
+    )
+
+
+def _search_firecrawl_once(query: str, max_results: int) -> list[dict]:
+    config = current_firecrawl_config()
+    api_key = config.api_key.strip()
+    if not api_key:
+        raise SearchBackendRequestError(
+            "Firecrawl API Key 未配置",
+            retryable=False,
+            error_type="auth",
+        )
+
+    request_payload = json.dumps(
+        {
+            "query": query,
+            "limit": max_results,
+            "sources": ["web"],
+        },
+        ensure_ascii=False,
+    ).encode("utf-8")
+    request = urllib.request.Request(
+        FIRECRAWL_SEARCH_ENDPOINT,
+        data=request_payload,
+        method="POST",
+        headers={
+            "Authorization": f"Bearer {api_key}",
+            "Content-Type": "application/json",
+            "Accept": "application/json",
+            "User-Agent": USER_AGENT,
+        },
+    )
+    try:
+        with urllib.request.urlopen(
+            request,
+            timeout=FIRECRAWL_SEARCH_TIMEOUT_SECONDS,
+        ) as response:
+            raw = response.read(FIRECRAWL_MAX_RESPONSE_BYTES + 1)
+    except urllib.error.HTTPError as error:
+        raise _firecrawl_http_error(error, config=config) from error
+    except (TimeoutError, urllib.error.URLError, OSError) as error:
+        is_timeout = _is_timeout_error(error)
+        raise SearchBackendRequestError(
+            _firecrawl_search_error(
+                f"Firecrawl 搜索网络请求失败：{error}",
+                config=config,
+            ),
+            retryable=not is_timeout,
+            error_type="timeout" if is_timeout else "network",
+        ) from error
+    if len(raw) > FIRECRAWL_MAX_RESPONSE_BYTES:
+        raise SearchBackendRequestError(
+            "Firecrawl 搜索响应超过大小上限",
+            retryable=False,
+            error_type="parse",
+        )
+
+    try:
+        payload = json.loads(raw.decode("utf-8"))
+    except (UnicodeDecodeError, json.JSONDecodeError) as error:
+        raise SearchBackendRequestError(
+            "Firecrawl 搜索返回了无效 JSON",
+            retryable=False,
+            error_type="parse",
+        ) from error
+    if not isinstance(payload, dict):
+        raise SearchBackendRequestError(
+            "Firecrawl 搜索返回了非 JSON 对象",
+            retryable=False,
+            error_type="parse",
+        )
+    if payload.get("success") is False:
+        detail = (
+            payload.get("error")
+            or payload.get("message")
+            or "未提供错误详情"
+        )
+        raise SearchBackendRequestError(
+            _firecrawl_search_error(
+                f"Firecrawl 搜索失败：{detail}",
+                config=config,
+                max_chars=300,
+            ),
+            retryable=False,
+            error_type="server",
+        )
+    data = payload.get("data")
+    raw_results: Any = None
+    if isinstance(data, list):
+        raw_results = data
+    elif isinstance(data, Mapping):
+        if isinstance(data.get("web"), list):
+            raw_results = data["web"]
+        elif isinstance(data.get("results"), list):
+            raw_results = data["results"]
+    if not isinstance(raw_results, list):
+        raise SearchBackendRequestError(
+            "Firecrawl 搜索响应缺少结果数组",
+            retryable=False,
+            error_type="parse",
+        )
+
+    results: list[dict] = []
+    for item in raw_results:
+        if not isinstance(item, Mapping):
+            continue
+        title = item.get("title")
+        url = _normalize_result_url(str(item.get("url") or ""))
+        if not isinstance(title, str) or not title.strip() or not url:
+            continue
+        raw_description = (
+            item.get("description")
+            or item.get("snippet")
+            or item.get("content")
+            or ""
+        )
+        snippet = _normalize_text(_strip_html(str(raw_description)))
+        published = (
+            item.get("published")
+            or item.get("publishedDate")
+            or item.get("date")
+            or ""
+        )
+        results.append(
+            {
+                "title": title.strip(),
+                "url": url,
+                "snippet": snippet[:SNIPPET_LIMIT],
+                "published": str(published) if published else "",
+                "source": "firecrawl",
+            }
+        )
+        if len(results) >= max_results:
+            break
+    return results
+
+
 def _tavily_http_error(error: urllib.error.HTTPError) -> SearchBackendRequestError:
     status = error.code
     try:
@@ -692,6 +910,7 @@ def _search_web_fused(
         "tavily": "Tavily",
         "deepseek": "DeepSeek",
         "bing": "Bing",
+        "firecrawl": "Firecrawl",
     }
 
     def mark_disabled(name: str, reason: str) -> None:
@@ -717,21 +936,30 @@ def _search_web_fused(
 
     backends.append(("bing", _search_bing_once))
 
+    firecrawl_enabled, firecrawl_reason = _firecrawl_enabled()
+    if firecrawl_enabled:
+        backends.append(("firecrawl", _search_firecrawl_once))
+    else:
+        mark_disabled("firecrawl", firecrawl_reason)
+
     outcomes: dict[str, tuple[list[dict], str, str]] = {}
     with concurrent.futures.ThreadPoolExecutor(
         max_workers=len(backends),
         thread_name_prefix="tuneagent-search",
     ) as executor:
-        futures = {
-            executor.submit(
-                _search_backend,
-                name,
-                fetcher,
-                query,
-                max_results,
-            ): name
-            for name, fetcher in backends
-        }
+        futures = {}
+        for name, fetcher in backends:
+            context = contextvars.copy_context()
+            futures[
+                executor.submit(
+                    context.run,
+                    _search_backend,
+                    name,
+                    fetcher,
+                    query,
+                    max_results,
+                )
+            ] = name
         for future in concurrent.futures.as_completed(futures):
             name = futures[future]
             try:

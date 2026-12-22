@@ -10,12 +10,31 @@ import json
 import os
 import re
 import socket
+import time
+import urllib.error
 import urllib.parse
 import urllib.request
 from dataclasses import dataclass
 from html.parser import HTMLParser
 from typing import Any, Callable, Mapping
 
+from tuneagent.evidence import (
+    classify_evidence_source,
+    normalize_evidence_source,
+)
+from tuneagent.platforms.firecrawl_fetch import (
+    FIRECRAWL_TIMEOUT_SECONDS,
+    FirecrawlAccessBoundaryError,
+    FirecrawlError,
+    fetch_firecrawl_public,
+    firecrawl_fallback_enabled,
+    redact_sensitive_text,
+)
+from tuneagent.platforms.web_auth import (
+    WebAuthProfile,
+    current_web_auth_profile,
+    current_web_auth_secret_values,
+)
 from tuneagent.platforms.web_search import USER_AGENT
 
 REQUEST_TIMEOUT_SECONDS = 10
@@ -26,6 +45,7 @@ MAX_CONTENT_CHARS = 50000
 MEDIA_HEAD_TIMEOUT_SECONDS = 4
 MAX_AUTO_VERIFIED_ASSETS = 3
 MAX_ASSETS = 20
+MAX_PAGE_LINKS = 100
 PLAYWRIGHT_TIMEOUT_MS = 12000
 ALLOWED_SCHEMES = {"http", "https"}
 BLOCKED_HOSTNAMES = {
@@ -71,10 +91,95 @@ _VIDEO_EXTENSIONS = {
     ".mp4": "video/mp4",
     ".webm": "video/webm",
 }
+_PAGE_LINK_HINT = re.compile(
+    r"(?:下一页|上一页|下页|尾页|末页|"
+    r"\bnext\b|\bprevious\b|\bprev\b|"
+    r"[?&](?:page|p|pag|offset|cursor|start)=|"
+    r"(?:index|page|pages)[_-]\d+\.s?html?)",
+    re.IGNORECASE,
+)
+_LOGIN_PATH = re.compile(
+    r"(?:^|/)(?:log-?in|sign-?in|passport|sso|auth(?:orize)?)(?:/|$)",
+    re.IGNORECASE,
+)
+_LOGIN_TEXT = re.compile(
+    r"(?:请先登录|请登录后|登录后(?:查看|访问|继续)|需要登录|"
+    r"仅限登录用户|sign\s+in\s+to\s+continue|"
+    r"log\s+in\s+to\s+(?:continue|view|access)|"
+    r"authentication\s+required|access\s+denied)",
+    re.IGNORECASE,
+)
+_PASSWORD_INPUT = re.compile(
+    r"<input\b[^>]*\btype\s*=\s*['\"]?password\b",
+    re.IGNORECASE,
+)
+_VOID_TAGS = {
+    "area",
+    "base",
+    "br",
+    "col",
+    "embed",
+    "hr",
+    "img",
+    "input",
+    "link",
+    "meta",
+    "param",
+    "source",
+    "track",
+    "wbr",
+}
+_MAX_CONTEXT_DEPTH = 32
+_DECORATIVE_CONTEXT_TOKEN = re.compile(
+    r"(?:avatar|userpic|user[-_]?(?:pic|photo|image)|"
+    r"profile[-_]?(?:pic|photo|image|avatar)?|portrait|headshot|"
+    r"favicon|logo|sprite|emoji|badge|icon|qrcode|qr[-_]?code|"
+    r"头像框|用户头像|个人头像|头像|资料图|图标|徽章|二维码|"
+    r"站点图标|网站标志)",
+    re.IGNORECASE,
+)
+_PROFILE_JSON_LD_TYPES = {"person", "organization", "profilepage"}
 
 
 class WebFetchError(ValueError):
     """A safe, user-facing web fetch failure."""
+
+    fallback_eligible = True
+
+
+class WebFetchSecurityError(WebFetchError):
+    """URL, DNS, redirect, or content-safety rejection."""
+
+    fallback_eligible = False
+
+
+class WebAccessBoundaryError(WebFetchError):
+    """A public page requires login or another explicit access boundary."""
+
+    fallback_eligible = False
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        access_mode: str = "anonymous",
+        auth_profile: str = "",
+    ) -> None:
+        super().__init__(message)
+        self.access_mode = access_mode
+        self.auth_profile = auth_profile
+
+
+class WebFetchDeadlineError(WebFetchError):
+    """The per-turn research deadline has already expired."""
+
+    fallback_eligible = False
+
+
+class UnsupportedWebContentError(WebFetchError):
+    """The response type cannot be read as public text."""
+
+    fallback_eligible = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -87,6 +192,10 @@ _TRUSTED_PROXY_POLICY: contextvars.ContextVar[
     _TrustedProxyPolicy | None
 ] = contextvars.ContextVar(
     "tuneagent_trusted_proxy_policy",
+    default=None,
+)
+_FETCH_DEADLINE: contextvars.ContextVar[float | None] = contextvars.ContextVar(
+    "tuneagent_fetch_deadline",
     default=None,
 )
 
@@ -107,8 +216,29 @@ def harness_trusted_proxy_context(*, enabled: bool):
         _TRUSTED_PROXY_POLICY.reset(token)
 
 
+@contextlib.contextmanager
+def fetch_deadline_context(deadline_monotonic: float | None):
+    """Bound static, Playwright, media, and Firecrawl work by one deadline."""
+
+    token = _FETCH_DEADLINE.set(deadline_monotonic)
+    try:
+        yield
+    finally:
+        _FETCH_DEADLINE.reset(token)
+
+
 def _trusted_proxy_policy() -> _TrustedProxyPolicy | None:
     return _TRUSTED_PROXY_POLICY.get()
+
+
+def _effective_timeout(default_seconds: float) -> float:
+    deadline = _FETCH_DEADLINE.get()
+    if deadline is None:
+        return max(0.1, default_seconds)
+    remaining = deadline - time.monotonic()
+    if remaining <= 0:
+        raise WebFetchDeadlineError("已达到本轮检索时间安全上限")
+    return max(0.1, min(default_seconds, remaining))
 
 
 @dataclass(frozen=True, slots=True)
@@ -117,6 +247,7 @@ class ParsedHTML:
     content: str
     metadata: dict[str, str]
     assets: list[dict[str, Any]]
+    links: list[dict[str, str]]
     script_count: int
     script_bytes: int
     app_container: bool
@@ -164,10 +295,13 @@ class _ReadableHTMLParser(HTMLParser):
         self.body_parts: list[str] = []
         self.metadata: dict[str, str] = {}
         self.raw_assets: list[dict[str, str]] = []
+        self.raw_links: list[dict[str, str]] = []
         self.json_ld_blocks: list[str] = []
         self.script_count = 0
         self.script_bytes = 0
         self.app_container = False
+        self._anchor_stack: list[dict[str, Any]] = []
+        self._element_stack: list[dict[str, str]] = []
         self._skip_depth = 0
         self._in_head = False
         self._in_body = False
@@ -175,6 +309,44 @@ class _ReadableHTMLParser(HTMLParser):
         self._in_script = False
         self._in_json_ld = False
         self._json_ld_parts: list[str] = []
+
+    def _push_context(
+        self,
+        tag: str,
+        attrs: Mapping[str, str],
+    ) -> None:
+        self._element_stack.append(
+            {
+                "tag": tag,
+                "class": attrs.get("class", ""),
+                "id": attrs.get("id", ""),
+                "role": attrs.get("role", ""),
+                "aria-label": attrs.get("aria-label", ""),
+            }
+        )
+        if len(self._element_stack) > _MAX_CONTEXT_DEPTH:
+            del self._element_stack[: len(self._element_stack) - _MAX_CONTEXT_DEPTH]
+
+    def _pop_context(self, tag: str) -> None:
+        for index in range(len(self._element_stack) - 1, -1, -1):
+            if self._element_stack[index]["tag"] == tag:
+                del self._element_stack[index:]
+                return
+
+    def _is_decorative_context(self, attrs: Mapping[str, str]) -> bool:
+        parts: list[str] = []
+        for entry in self._element_stack[-8:]:
+            parts.extend(
+                entry.get(key, "")
+                for key in ("class", "id", "role", "aria-label")
+            )
+        parts.extend(
+            attrs.get(key, "")
+            for key in ("class", "id", "role", "aria-label")
+        )
+        return bool(
+            _DECORATIVE_CONTEXT_TOKEN.search(" ".join(parts))
+        )
 
     def handle_starttag(
         self,
@@ -191,6 +363,8 @@ class _ReadableHTMLParser(HTMLParser):
             return
         if self._skip_depth:
             return
+        if normalized not in _VOID_TAGS:
+            self._push_context(normalized, attr_map)
         if normalized == "script":
             self.script_count += 1
             self._in_script = True
@@ -199,6 +373,17 @@ class _ReadableHTMLParser(HTMLParser):
             if attr_map.get("type", "").casefold() == "application/ld+json":
                 self._in_json_ld = True
                 self._json_ld_parts = []
+            return
+        if normalized == "a" and self._in_body:
+            href = attr_map.get("href", "").strip()
+            if href:
+                self._anchor_stack.append(
+                    {
+                        "href": href,
+                        "rel": attr_map.get("rel", "").strip(),
+                        "parts": [],
+                    }
+                )
             return
         if normalized == "head":
             self._in_head = True
@@ -241,6 +426,21 @@ class _ReadableHTMLParser(HTMLParser):
                 self._in_json_ld = False
                 self._json_ld_parts = []
             self._in_script = False
+            self._pop_context(normalized)
+            return
+        if normalized == "a":
+            if self._anchor_stack:
+                anchor = self._anchor_stack.pop()
+                self.raw_links.append(
+                    {
+                        "url": str(anchor["href"]),
+                        "text": _normalize_whitespace(
+                            "".join(anchor["parts"])
+                        )[:300],
+                        "rel": str(anchor["rel"]),
+                    }
+                )
+            self._pop_context(normalized)
             return
         if normalized == "title":
             self._in_title = False
@@ -250,10 +450,13 @@ class _ReadableHTMLParser(HTMLParser):
             self._in_body = False
         elif normalized in self._BLOCK_TAGS:
             self.body_parts.append(" ")
+        self._pop_context(normalized)
 
     def handle_data(self, data: str) -> None:
         if self._skip_depth:
             return
+        if self._anchor_stack and self._in_body and not self._in_script:
+            self._anchor_stack[-1]["parts"].append(data)
         if self._in_script:
             self.script_bytes += len(data)
             if self._in_json_ld:
@@ -279,6 +482,7 @@ class _ReadableHTMLParser(HTMLParser):
         attrs: Mapping[str, str],
     ) -> None:
         if tag == "img":
+            decorative = self._is_decorative_context(attrs)
             for key in ("src", "data-src", "data-original"):
                 value = attrs.get(key, "").strip()
                 if value:
@@ -292,6 +496,7 @@ class _ReadableHTMLParser(HTMLParser):
                                 or ""
                             ),
                             "kind": "image",
+                            "decorative": decorative,
                         }
                     )
             return
@@ -303,6 +508,7 @@ class _ReadableHTMLParser(HTMLParser):
                     "source": tag,
                     "title": attrs.get("title", ""),
                     "kind": "video",
+                    "decorative": False,
                 }
             )
 
@@ -328,7 +534,44 @@ class _SafeRedirectHandler(urllib.request.HTTPRedirectHandler):
             raise WebFetchError(f"重定向次数超过上限 {MAX_REDIRECTS}")
         target = urllib.parse.urljoin(req.full_url, newurl)
         _validate_remote_url(target)
-        return super().redirect_request(req, fp, code, msg, headers, target)
+        redirected = super().redirect_request(
+            req,
+            fp,
+            code,
+            msg,
+            headers,
+            target,
+        )
+        if redirected is not None:
+            _remove_request_header(redirected, "Cookie")
+            _remove_request_header(redirected, "Referer")
+            _apply_authenticated_headers(redirected, target)
+        return redirected
+
+
+def _remove_request_header(
+    request: urllib.request.Request,
+    name: str,
+) -> None:
+    key = name.title()
+    request.headers.pop(key, None)
+    request.unredirected_hdrs.pop(key, None)
+
+
+def _apply_authenticated_headers(
+    request: urllib.request.Request,
+    url: str,
+    *,
+    referer: str | None = None,
+) -> WebAuthProfile | None:
+    profile = current_web_auth_profile(url)
+    if profile is not None:
+        request.add_unredirected_header("Cookie", profile.cookie_header)
+    if referer:
+        clean_referer = str(referer).strip()
+        if clean_referer and not re.search(r"[\x00-\x1f\x7f]", clean_referer):
+            request.add_unredirected_header("Referer", clean_referer)
+    return profile
 
 
 def _normalize_whitespace(value: str) -> str:
@@ -370,15 +613,49 @@ def _resolve_media_url(value: str, base_url: str) -> str:
     )
 
 
+def _resolve_page_link(value: str, base_url: str) -> str:
+    raw = str(value or "").strip()
+    if not raw or raw.startswith("#"):
+        return ""
+    candidate = urllib.parse.urljoin(base_url, raw)
+    try:
+        parsed = urllib.parse.urlsplit(candidate)
+        parsed.port
+    except ValueError:
+        return ""
+    if (
+        parsed.scheme.lower() not in ALLOWED_SCHEMES
+        or not parsed.hostname
+        or parsed.username is not None
+        or parsed.password is not None
+    ):
+        return ""
+    return urllib.parse.urlunsplit(
+        (
+            parsed.scheme.lower(),
+            parsed.netloc,
+            parsed.path or "/",
+            parsed.query,
+            "",
+        )
+    )
+
+
 def _json_ld_assets(
     value: Any,
     *,
     base_url: str,
     assets: list[dict[str, Any]],
+    decorative: bool = False,
 ) -> None:
     if isinstance(value, list):
         for item in value:
-            _json_ld_assets(item, base_url=base_url, assets=assets)
+            _json_ld_assets(
+                item,
+                base_url=base_url,
+                assets=assets,
+                decorative=decorative,
+            )
         return
     if not isinstance(value, Mapping):
         return
@@ -386,6 +663,9 @@ def _json_ld_assets(
     raw_type = value.get("@type")
     types = raw_type if isinstance(raw_type, list) else [raw_type]
     type_names = {str(item).casefold() for item in types if item}
+    node_decorative = bool(
+        decorative or (type_names & _PROFILE_JSON_LD_TYPES)
+    )
     title = str(
         value.get("name")
         or value.get("headline")
@@ -398,6 +678,8 @@ def _json_ld_assets(
         media_keys.append(("image", "image"))
     if "thumbnailUrl" in value or "thumbnail" in value:
         media_keys.append(("thumbnailUrl", "image"))
+    if "logo" in value:
+        media_keys.append(("logo", "image"))
     if "video" in value:
         media_keys.append(("video", "video"))
     if type_names & {"imageobject", "videoobject"}:
@@ -427,12 +709,14 @@ def _json_ld_assets(
                                 "source": f"json-ld:{key}",
                                 "title": nested_title,
                                 "kind": kind,
+                                "decorative": node_decorative,
                             }
                         )
                 _json_ld_assets(
                     item,
                     base_url=base_url,
                     assets=assets,
+                    decorative=node_decorative,
                 )
             elif isinstance(item, str) and item.strip():
                 assets.append(
@@ -441,6 +725,7 @@ def _json_ld_assets(
                         "source": f"json-ld:{key}",
                         "title": title,
                         "kind": kind,
+                        "decorative": node_decorative,
                     }
                 )
 
@@ -449,6 +734,7 @@ def _json_ld_assets(
             "image",
             "thumbnailUrl",
             "thumbnail",
+            "logo",
             "video",
             "contentUrl",
             "url",
@@ -459,6 +745,7 @@ def _json_ld_assets(
                 nested,
                 base_url=base_url,
                 assets=assets,
+                decorative=node_decorative,
             )
 
 
@@ -468,7 +755,11 @@ def _finalize_assets(
 ) -> list[dict[str, Any]]:
     assets: list[dict[str, Any]] = []
     seen: set[str] = set()
-    for raw in raw_assets:
+    ordered = sorted(
+        raw_assets,
+        key=lambda raw: bool(raw.get("decorative")),
+    )
+    for raw in ordered:
         url = _resolve_media_url(str(raw.get("url") or ""), base_url)
         if not url or url in seen:
             continue
@@ -480,6 +771,7 @@ def _finalize_assets(
                 "media_type": _media_type_from_url(url, kind),
                 "source": str(raw.get("source") or ""),
                 "title": str(raw.get("title") or ""),
+                "decorative": bool(raw.get("decorative")),
                 "verified": False,
                 "http_status": None,
                 "content_length": None,
@@ -488,6 +780,38 @@ def _finalize_assets(
         if len(assets) >= MAX_ASSETS:
             break
     return assets
+
+
+def _finalize_links(
+    raw_links: list[dict[str, str]],
+    base_url: str,
+) -> list[dict[str, str]]:
+    prioritized: list[dict[str, str]] = []
+    ordinary: list[dict[str, str]] = []
+    seen: set[str] = set()
+    for raw in raw_links:
+        url = _resolve_page_link(str(raw.get("url") or ""), base_url)
+        if not url or url in seen:
+            continue
+        seen.add(url)
+        link = {
+            "url": url,
+            "text": _normalize_whitespace(
+                str(raw.get("text") or "")
+            )[:300],
+            "rel": _normalize_whitespace(
+                str(raw.get("rel") or "")
+            )[:100],
+        }
+        if _PAGE_LINK_HINT.search(
+            f"{url} {link['text']} {link['rel']}"
+        ):
+            prioritized.append(link)
+        else:
+            ordinary.append(link)
+        if len(prioritized) + len(ordinary) >= MAX_PAGE_LINKS * 5:
+            break
+    return (prioritized + ordinary)[:MAX_PAGE_LINKS]
 
 
 def _extract_html_page(value: str, base_url: str) -> ParsedHTML:
@@ -545,6 +869,7 @@ def _extract_html_page(value: str, base_url: str) -> ParsedHTML:
         content=body,
         metadata=metadata,
         assets=_finalize_assets(raw_assets, base_url),
+        links=_finalize_links(parser.raw_links, base_url),
         script_count=parser.script_count,
         script_bytes=parser.script_bytes,
         app_container=parser.app_container,
@@ -583,7 +908,7 @@ def _validate_public_address(raw_address: str) -> None:
     try:
         address = ipaddress.ip_address(normalized)
     except ValueError as error:
-        raise WebFetchError("DNS 返回了无效地址") from error
+        raise WebFetchSecurityError("DNS 返回了无效地址") from error
 
     if isinstance(address, ipaddress.IPv4Address):
         if (
@@ -596,7 +921,7 @@ def _validate_public_address(raw_address: str) -> None:
             or address.is_reserved
             or address.is_unspecified
         ):
-            raise WebFetchError("拒绝访问私网、回环或云元数据地址")
+            raise WebFetchSecurityError("拒绝访问私网、回环或云元数据地址")
         return
 
     if (
@@ -609,7 +934,7 @@ def _validate_public_address(raw_address: str) -> None:
         or address.is_unspecified
         or address.is_site_local
     ):
-        raise WebFetchError("拒绝访问私网、回环或云元数据地址")
+        raise WebFetchSecurityError("拒绝访问私网、回环或云元数据地址")
 
 
 def _parse_ip_literal(
@@ -623,28 +948,28 @@ def _parse_ip_literal(
 
 def _validate_remote_url(url: str) -> urllib.parse.SplitResult:
     if not isinstance(url, str) or not url.strip():
-        raise WebFetchError("url 必须是非空字符串")
+        raise WebFetchSecurityError("url 必须是非空字符串")
 
     parsed = urllib.parse.urlsplit(url.strip())
     if parsed.scheme.lower() not in ALLOWED_SCHEMES:
-        raise WebFetchError("仅支持 http/https 网页地址")
+        raise WebFetchSecurityError("仅支持 http/https 网页地址")
     if parsed.username is not None or parsed.password is not None:
-        raise WebFetchError("网页地址不能包含用户名或密码")
+        raise WebFetchSecurityError("网页地址不能包含用户名或密码")
     hostname = parsed.hostname
     if not hostname:
-        raise WebFetchError("网页地址缺少主机名")
+        raise WebFetchSecurityError("网页地址缺少主机名")
 
     normalized_host = hostname.rstrip(".").lower()
     if (
         normalized_host in BLOCKED_HOSTNAMES
         or normalized_host.endswith(BLOCKED_HOST_SUFFIXES)
     ):
-        raise WebFetchError("拒绝访问本机或云元数据地址")
+        raise WebFetchSecurityError("拒绝访问本机或云元数据地址")
 
     try:
         port = parsed.port or (443 if parsed.scheme.lower() == "https" else 80)
     except ValueError as error:
-        raise WebFetchError("网页地址端口无效") from error
+        raise WebFetchSecurityError("网页地址端口无效") from error
 
     trusted_proxy = _trusted_proxy_policy()
     bypass_proxy = False
@@ -666,9 +991,9 @@ def _validate_remote_url(url: str) -> urllib.parse.SplitResult:
             type=socket.SOCK_STREAM,
         )
     except OSError as error:
-        raise WebFetchError(f"无法解析网页域名：{error}") from error
+        raise WebFetchSecurityError(f"无法解析网页域名：{error}") from error
     if not resolved:
-        raise WebFetchError("网页域名没有可用地址")
+        raise WebFetchSecurityError("网页域名没有可用地址")
     for entry in resolved:
         _validate_public_address(entry[4][0])
     return parsed
@@ -698,7 +1023,9 @@ def _decode_payload(raw: bytes, content_type: str) -> tuple[str, str]:
         or media_type.endswith("+xml")
     )
     if not supported:
-        raise WebFetchError(f"不支持的网页类型：{media_type or '未声明'}")
+        raise UnsupportedWebContentError(
+            f"不支持的网页类型：{media_type or '未声明'}"
+        )
 
     try:
         return media_type, raw.decode(charset, errors="replace")
@@ -718,6 +1045,46 @@ def _readable_content(media_type: str, text: str) -> tuple[str, str]:
 
 def _is_media_type(media_type: str) -> bool:
     return media_type.startswith(("image/", "video/"))
+
+
+def _is_supported_text_media_type(media_type: str) -> bool:
+    return bool(
+        media_type.startswith("text/")
+        or media_type in {
+            "application/json",
+            "application/xhtml+xml",
+            "application/xml",
+        }
+        or media_type.endswith("+json")
+        or media_type.endswith("+xml")
+    )
+
+
+def _looks_like_login_wall(
+    final_url: str,
+    *,
+    html: str = "",
+    content: str = "",
+) -> bool:
+    try:
+        parsed = urllib.parse.urlsplit(final_url)
+    except ValueError:
+        parsed = None
+    if parsed is not None:
+        hostname = (parsed.hostname or "").casefold()
+        if hostname.startswith(("login.", "signin.", "passport.")):
+            return True
+        if _LOGIN_PATH.search(parsed.path or ""):
+            if (
+                parsed.query
+                or len(content.strip()) < 1200
+                or _LOGIN_TEXT.search(content)
+            ):
+                return True
+    if html and _PASSWORD_INPUT.search(html):
+        if _LOGIN_TEXT.search(content) or len(content.strip()) < 1200:
+            return True
+    return False
 
 
 def _content_length(headers: Mapping[str, str]) -> int | None:
@@ -779,8 +1146,12 @@ def _head_media(asset: Mapping[str, Any]) -> dict[str, Any]:
             "Accept": "image/*, video/*;q=0.9, */*;q=0.1",
         },
     )
+    _apply_authenticated_headers(request, url)
     opener = urllib.request.build_opener(_SafeRedirectHandler())
-    with opener.open(request, timeout=MEDIA_HEAD_TIMEOUT_SECONDS) as response:
+    with opener.open(
+        request,
+        timeout=_effective_timeout(MEDIA_HEAD_TIMEOUT_SECONDS),
+    ) as response:
         status = getattr(response, "status", 200)
         final_url = response.geturl() or url
         _validate_remote_url(final_url)
@@ -843,6 +1214,7 @@ def _render_with_playwright(
     url: str,
     *,
     playwright_factory: Callable[[], Any] | None = None,
+    final_url_sink: Callable[[str], None] | None = None,
 ) -> str:
     factory = playwright_factory or _default_playwright_factory
     with factory() as playwright:
@@ -850,6 +1222,26 @@ def _render_with_playwright(
         try:
             context = browser.new_context()
             try:
+                profile = current_web_auth_profile(url)
+                if profile is not None:
+                    add_cookies = getattr(context, "add_cookies", None)
+                    if not callable(add_cookies):
+                        raise WebFetchError(
+                            "Playwright 上下文不支持登录态 Cookie 注入"
+                        )
+                    cookies = [
+                        {
+                            "name": name,
+                            "value": value,
+                            "domain": "." + domain,
+                            "path": "/",
+                            "secure": True,
+                            "sameSite": "Lax",
+                        }
+                        for domain in profile.domains
+                        for name, value in profile.cookie_pairs
+                    ]
+                    add_cookies(cookies)
                 page = context.new_page()
                 route_context = contextvars.copy_context()
 
@@ -868,8 +1260,21 @@ def _render_with_playwright(
                 page.goto(
                     url,
                     wait_until="domcontentloaded",
-                    timeout=PLAYWRIGHT_TIMEOUT_MS,
+                    timeout=max(
+                        1,
+                        int(
+                            _effective_timeout(
+                                PLAYWRIGHT_TIMEOUT_MS / 1000
+                            )
+                            * 1000
+                        ),
+                    ),
                 )
+                if final_url_sink is not None:
+                    current_url = str(getattr(page, "url", "") or "").strip()
+                    if current_url:
+                        _validate_remote_url(current_url)
+                        final_url_sink(current_url)
                 return str(page.content())
             finally:
                 context.close()
@@ -884,7 +1289,63 @@ def _parse_rendered_html(
     return _extract_html_page(html, final_url)
 
 
-def _open_url(url: str) -> Any:
+def _access_boundary_error(
+    url: str,
+    *,
+    initial_profile: WebAuthProfile | None = None,
+) -> WebAccessBoundaryError:
+    profile = current_web_auth_profile(url) or initial_profile
+    if profile is not None:
+        return WebAccessBoundaryError(
+            "目标页面在已配置登录态下仍要求登录或访问权限；"
+            "已停止，不继续绕过",
+            access_mode="authenticated",
+            auth_profile=profile.platform,
+        )
+    return WebAccessBoundaryError(
+        "目标页面需要登录或访问权限；未配置对应登录态，"
+        "已停止，未继续绕过",
+        access_mode="anonymous",
+        auth_profile="",
+    )
+
+
+def _attach_evidence_metadata(
+    result: dict[str, Any],
+    *,
+    transport: str,
+) -> dict[str, Any]:
+    metadata = result.get("metadata")
+    if not isinstance(metadata, dict):
+        metadata = {}
+        result["metadata"] = metadata
+    final_url = str(
+        result.get("final_url") or result.get("url") or ""
+    )
+    if transport == "firecrawl":
+        access_mode = "anonymous"
+        auth_profile = ""
+    else:
+        profile = current_web_auth_profile(final_url)
+        access_mode = "authenticated" if profile else "anonymous"
+        auth_profile = profile.platform if profile else ""
+    metadata["evidence_source"] = normalize_evidence_source(
+        metadata.get("evidence_source"),
+        fallback_url=final_url,
+        fallback_transport=transport,
+        fallback_access_mode=access_mode,
+        fallback_auth_profile=auth_profile,
+        title=str(result.get("title") or ""),
+        content_type=str(result.get("content_type") or ""),
+    )
+    return result
+
+
+def _open_url(
+    url: str,
+    *,
+    referer: str | None = None,
+) -> Any:
     request = urllib.request.Request(
         url,
         headers={
@@ -893,8 +1354,16 @@ def _open_url(url: str) -> Any:
             "Accept-Language": "zh-CN,zh;q=0.9,en;q=0.7",
         },
     )
+    _apply_authenticated_headers(
+        request,
+        url,
+        referer=referer,
+    )
     opener = urllib.request.build_opener(_SafeRedirectHandler())
-    return opener.open(request, timeout=REQUEST_TIMEOUT_SECONDS)
+    return opener.open(
+        request,
+        timeout=_effective_timeout(REQUEST_TIMEOUT_SECONDS),
+    )
 
 
 def _fetch_web_once(
@@ -905,8 +1374,14 @@ def _fetch_web_once(
     playwright_factory: Callable[[], Any] | None = None,
 ) -> dict[str, Any]:
     _validate_remote_url(url)
+    initial_profile = current_web_auth_profile(url)
     with _open_url(url) as response:
         status = getattr(response, "status", 200)
+        if status == 401:
+            raise _access_boundary_error(
+                url,
+                initial_profile=initial_profile,
+            )
         if not 200 <= status < 300:
             raise WebFetchError(f"网页返回 HTTP {status}")
 
@@ -919,11 +1394,14 @@ def _fetch_web_once(
         _validate_remote_url(final_url)
         response_media_type = _content_type_parts(content_type)[0]
         if _is_media_type(response_media_type):
-            return _direct_media_result(
-                url=url,
-                final_url=final_url,
-                media_type=response_media_type,
-                content_length=_content_length(headers),
+            return _attach_evidence_metadata(
+                _direct_media_result(
+                    url=url,
+                    final_url=final_url,
+                    media_type=response_media_type,
+                    content_length=_content_length(headers),
+                ),
+                transport="static",
             )
         raw = response.read(MAX_RESPONSE_BYTES + 1)
 
@@ -931,23 +1409,50 @@ def _fetch_web_once(
     if byte_limited:
         raw = raw[:MAX_RESPONSE_BYTES]
     media_type, text = _decode_payload(raw, content_type)
-    metadata: dict[str, str] = {}
+    metadata: dict[str, Any] = {}
     assets: list[dict[str, Any]] = []
+    links: list[dict[str, str]] = []
     renderer = "static"
     renderer_error = ""
+    fallback_reason = ""
     if media_type in {"text/html", "application/xhtml+xml"}:
         parsed = _extract_html_page(text, final_url)
-        needs_browser = is_spa_shell(text) or (
+        if _looks_like_login_wall(
+            final_url,
+            html=text,
+            content=parsed.content,
+        ):
+            raise _access_boundary_error(
+                final_url,
+                initial_profile=initial_profile,
+            )
+        source_is_shell = is_spa_shell(text)
+        needs_browser = source_is_shell or (
             media_intent and not parsed.assets
         )
         if needs_browser and _browser_fallback_enabled():
             try:
+                rendered_final_urls: list[str] = []
                 rendered_html = _render_with_playwright(
                     url,
                     playwright_factory=playwright_factory,
+                    final_url_sink=rendered_final_urls.append,
                 )
+                if rendered_final_urls:
+                    final_url = rendered_final_urls[-1]
                 rendered = _parse_rendered_html(rendered_html, final_url)
+                if _looks_like_login_wall(
+                    final_url,
+                    html=rendered_html,
+                    content=rendered.content,
+                ):
+                    raise _access_boundary_error(
+                        final_url,
+                        initial_profile=initial_profile,
+                    )
             except Exception as error:
+                if isinstance(error, WebAccessBoundaryError):
+                    raise
                 renderer_error = (
                     f"{type(error).__name__}: {error}"
                 )[:500]
@@ -960,10 +1465,19 @@ def _fetch_web_once(
         if renderer_error:
             metadata["renderer_error"] = renderer_error
         assets = parsed.assets
+        links = parsed.links
         if media_intent:
             assets = _verify_media_assets(assets)
+        if not content.strip():
+            fallback_reason = "empty_body"
+        elif renderer_error and needs_browser:
+            fallback_reason = "browser_failed"
+        elif source_is_shell and renderer != "playwright":
+            fallback_reason = "js_shell"
     else:
         title, content = _readable_content(media_type, text)
+        if not content.strip():
+            fallback_reason = "empty_body"
     truncated = byte_limited or len(content) > max_chars
     if truncated:
         content = content[:max_chars]
@@ -972,7 +1486,9 @@ def _fetch_web_once(
         for asset in assets
         if asset.get("verified") is True and asset.get("url")
     ]
-    return {
+    if links:
+        metadata["page_links"] = links
+    result = {
         "ok": True,
         "url": url.strip(),
         "final_url": final_url,
@@ -986,6 +1502,164 @@ def _fetch_web_once(
         "verified_asset_urls": verified_asset_urls,
         "artifact": None,
     }
+    if fallback_reason:
+        result["_fallback_reason"] = fallback_reason
+    return _attach_evidence_metadata(
+        result,
+        transport=renderer,
+    )
+
+
+def _public_error_detail(error: Any) -> str:
+    detail = f"{type(error).__name__}: {error}"
+    if isinstance(error, WebAccessBoundaryError):
+        detail += (
+            f" [access_mode={error.access_mode}; "
+            f"auth_profile={error.auth_profile or '-'}]"
+        )
+    return redact_sensitive_text(
+        detail,
+        secrets=current_web_auth_secret_values(),
+    )
+
+
+def _firecrawl_result(
+    url: str,
+    max_chars: int,
+    *,
+    media_intent: bool,
+) -> dict[str, Any]:
+    timeout = _effective_timeout(FIRECRAWL_TIMEOUT_SECONDS)
+    scraped = fetch_firecrawl_public(
+        url,
+        max_chars,
+        timeout_seconds=timeout,
+        validate_url=_validate_remote_url,
+    )
+    final_url = str(scraped.get("final_url") or url).strip()
+    _validate_remote_url(final_url)
+    content_type = _content_type_parts(
+        str(scraped.get("content_type") or "text/html")
+    )[0]
+    if not _is_supported_text_media_type(content_type):
+        raise UnsupportedWebContentError(
+            f"Firecrawl 返回不支持的网页类型：{content_type or '未声明'}"
+        )
+
+    html = str(scraped.get("html") or "")
+    parsed = (
+        _extract_html_page(html, final_url)
+        if html
+        else None
+    )
+    title = str(scraped.get("title") or "") or (
+        parsed.title if parsed is not None else ""
+    )
+    content = str(scraped.get("content") or "")
+    if not content.strip() and parsed is not None:
+        content = parsed.content
+    if _looks_like_login_wall(
+        final_url,
+        html=html,
+        content=content,
+    ):
+        raise WebAccessBoundaryError(
+            "Firecrawl 返回了登录页或访问权限边界；已停止，"
+            "未使用 Cookie 或继续绕过"
+        )
+    if not content.strip():
+        raise FirecrawlError("Firecrawl 后备返回空正文")
+
+    raw_assets: list[dict[str, Any]] = []
+    if parsed is not None:
+        for asset in parsed.assets:
+            raw_assets.append(
+                {
+                    "url": str(asset.get("url") or ""),
+                    "source": str(asset.get("source") or "html"),
+                    "title": str(asset.get("title") or ""),
+                    "kind": (
+                        "video"
+                        if str(asset.get("media_type") or "").startswith(
+                            "video/"
+                        )
+                        else "image"
+                    ),
+                    "decorative": bool(asset.get("decorative")),
+                }
+            )
+    for item in scraped.get("images") or []:
+        if isinstance(item, Mapping):
+            raw_assets.append(
+                {
+                    "url": str(item.get("url") or ""),
+                    "source": "firecrawl:image",
+                    "title": str(item.get("title") or ""),
+                    "kind": "image",
+                }
+            )
+    assets = _finalize_assets(raw_assets, final_url)
+    if media_intent:
+        assets = _verify_media_assets(assets)
+
+    raw_links: list[dict[str, str]] = []
+    if parsed is not None:
+        raw_links.extend(parsed.links)
+    for item in scraped.get("links") or []:
+        if isinstance(item, Mapping):
+            raw_links.append(
+                {
+                    "url": str(item.get("url") or ""),
+                    "text": str(item.get("title") or ""),
+                    "rel": "",
+                }
+            )
+    links = _finalize_links(raw_links, final_url)
+
+    truncated = bool(scraped.get("truncated")) or len(content) > max_chars
+    if truncated:
+        content = content[:max_chars]
+    metadata: dict[str, Any] = {}
+    raw_metadata = scraped.get("metadata")
+    if isinstance(raw_metadata, Mapping):
+        metadata.update(
+            {
+                str(key): str(value)
+                for key, value in raw_metadata.items()
+                if isinstance(key, str)
+                and isinstance(value, (str, int, float))
+                and not isinstance(value, bool)
+            }
+        )
+    if parsed is not None:
+        for key, value in parsed.metadata.items():
+            metadata.setdefault(key, value)
+    if links:
+        metadata["page_links"] = links
+    metadata["primary_renderer"] = "static_or_playwright"
+    verified_asset_urls = [
+        str(asset.get("url") or "")
+        for asset in assets
+        if asset.get("verified") is True and asset.get("url")
+    ]
+    result = {
+        "ok": True,
+        "url": url.strip(),
+        "final_url": final_url,
+        "title": title,
+        "content": content,
+        "truncated": truncated,
+        "content_type": content_type,
+        "renderer": "firecrawl",
+        "metadata": metadata,
+        "assets": assets,
+        "verified_asset_urls": verified_asset_urls,
+        "artifact": None,
+    }
+    return _attach_evidence_metadata(
+        result,
+        transport="firecrawl",
+    )
 
 
 def fetch_web_safe(
@@ -999,11 +1673,89 @@ def fetch_web_safe(
 
     try:
         _validate_max_chars(max_chars)
-        return _fetch_web_once(
+        _validate_remote_url(url)
+    except Exception as error:
+        return None, _public_error_detail(error)
+
+    primary: dict[str, Any] | None = None
+    primary_error: Exception | None = None
+    try:
+        primary = _fetch_web_once(
             url,
             max_chars,
             media_intent=media_intent,
             playwright_factory=playwright_factory,
-        ), ""
+        )
+    except WebAccessBoundaryError as error:
+        return None, _public_error_detail(error)
+    except urllib.error.HTTPError as error:
+        if error.code == 401:
+            return None, _public_error_detail(
+                _access_boundary_error(url)
+            )
+        if not getattr(error, "fallback_eligible", True):
+            return None, _public_error_detail(error)
+        primary_error = error
     except Exception as error:
-        return None, f"{type(error).__name__}: {error}"
+        if not getattr(error, "fallback_eligible", True):
+            return None, _public_error_detail(error)
+        primary_error = error
+
+    fallback_reason = ""
+    if primary is not None:
+        fallback_reason = str(primary.pop("_fallback_reason", ""))
+        if not fallback_reason:
+            return primary, ""
+
+    if not firecrawl_fallback_enabled():
+        if primary is not None:
+            return primary, ""
+        assert primary_error is not None
+        return None, _public_error_detail(primary_error)
+
+    try:
+        result = _firecrawl_result(
+            url,
+            max_chars,
+            media_intent=media_intent,
+        )
+    except FirecrawlAccessBoundaryError as error:
+        return None, _public_error_detail(
+            WebAccessBoundaryError(str(error))
+        )
+    except WebAccessBoundaryError as error:
+        return None, _public_error_detail(error)
+    except Exception as fallback_error:
+        if primary_error is not None:
+            primary_detail = _public_error_detail(primary_error)
+        else:
+            source_renderer = (
+                str(primary.get("renderer") or "static")
+                if primary is not None
+                else "static"
+            )
+            primary_detail = (
+                f"{fallback_reason or 'empty'} "
+                f"(renderer={source_renderer})"
+            )
+        return (
+            None,
+            "主抓取未取得可读正文："
+            f"{primary_detail}；Firecrawl 后备失败："
+            f"{_public_error_detail(fallback_error)}",
+        )
+
+    metadata = result.get("metadata")
+    if not isinstance(metadata, dict):
+        metadata = {}
+        result["metadata"] = metadata
+    metadata["firecrawl_fallback"] = "success"
+    if primary is not None:
+        metadata["primary_renderer"] = str(
+            primary.get("renderer") or "static"
+        )
+        metadata["primary_fallback_reason"] = fallback_reason
+    elif primary_error is not None:
+        metadata["primary_renderer"] = "static_or_playwright"
+        metadata["primary_error"] = _public_error_detail(primary_error)
+    return result, ""

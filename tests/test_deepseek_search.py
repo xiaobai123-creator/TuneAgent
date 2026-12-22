@@ -104,6 +104,7 @@ def _run_search(
         "DEEPSEEK_SEARCH_ENABLED": "true",
         "TAVILY_ENABLED": "false",
         "TAVILY_API_KEY": "",
+        "FIRECRAWL_API_KEY": "",
     }
     if env:
         values.update(env)

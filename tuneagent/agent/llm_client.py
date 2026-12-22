@@ -405,14 +405,16 @@ class LLMClient:
 
     def complete_vision(
         self,
-        image_reference: str,
+        image_reference: str | list[str],
         question: str = "",
         *,
         max_tokens: int = VISION_MAX_TOKENS,
         temperature: float = 0.0,
     ) -> LLMCompletion:
-        """Read one image using the active model's OpenAI image_url format.
+        """Read one or more images using the active model's OpenAI image_url
+        format.
 
+        ``image_reference`` may be a single reference or a list of references.
         ``choices[0].message.content`` is preferred. When it is empty, only
         the required ``answer``/``confidence`` JSON object may be extracted
         from ``message.reasoning_content``; raw reasoning is never returned.
@@ -420,9 +422,19 @@ class LLMClient:
 
         if not self.has_any_api_key():
             raise LLMNoModelsError("没有配置可用的模型 API Key")
-        if not isinstance(image_reference, str) or not image_reference.strip():
+        if isinstance(image_reference, str):
+            references = [image_reference]
+        elif isinstance(image_reference, list):
+            references = list(image_reference)
+        else:
+            raise LLMClientError("视觉输入图片地址必须是字符串或字符串列表")
+        references = [
+            str(ref).strip() for ref in references if str(ref).strip()
+        ]
+        if not references:
             raise LLMClientError("视觉输入图片地址不能为空")
-        if len(image_reference) > MAX_VISION_IMAGE_REFERENCE_CHARS:
+        total_chars = sum(len(ref) for ref in references)
+        if total_chars > MAX_VISION_IMAGE_REFERENCE_CHARS:
             raise LLMClientError(
                 "视觉输入内容超过大小上限："
                 f"{MAX_VISION_IMAGE_REFERENCE_CHARS} 字符"
@@ -432,18 +444,16 @@ class LLMClient:
             if isinstance(question, str) and question.strip()
             else "请读取图片中与当前问题直接相关的可见内容。"
         )
+        content_blocks: list[dict[str, Any]] = [
+            {"type": "text", "text": question_text},
+        ]
+        content_blocks.extend(
+            {"type": "image_url", "image_url": {"url": ref}}
+            for ref in references
+        )
         messages = [
             {"role": "system", "content": VISION_SYSTEM_PROMPT},
-            {
-                "role": "user",
-                "content": [
-                    {"type": "text", "text": question_text},
-                    {
-                        "type": "image_url",
-                        "image_url": {"url": image_reference.strip()},
-                    },
-                ],
-            },
+            {"role": "user", "content": content_blocks},
         ]
 
         original = self.current_model

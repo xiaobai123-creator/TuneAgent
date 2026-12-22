@@ -19,6 +19,7 @@ from interactive_cli import (  # noqa: E402
     display_download_path,
     interactive_login,
     permission_label,
+    persist_trace,
     render_event,
     render_trace_command,
 )
@@ -93,6 +94,44 @@ class InteractiveCLITests(unittest.TestCase):
         )
         for marker in forbidden:
             self.assertNotIn(marker.lower(), source.lower())
+
+    def test_persist_trace_writes_only_non_empty_trace(self) -> None:
+        output = io.StringIO()
+        console = Console(file=output, force_terminal=False, width=160)
+        trace = ({"type": "web_search", "step": 1, "query": "q"},)
+        with patch(
+            "interactive_cli.append_trace_turn",
+            return_value=PROJECT_ROOT
+            / "data"
+            / "traces"
+            / "recent_turns.jsonl",
+        ) as append_mock:
+            saved = persist_trace(
+                console,
+                "问题",
+                "答案",
+                trace,
+            )
+            skipped = persist_trace(console, "问题", "答案", ())
+        self.assertTrue(saved)
+        self.assertFalse(skipped)
+        append_mock.assert_called_once_with("问题", "答案", trace)
+
+    def test_persist_trace_failure_does_not_raise(self) -> None:
+        output = io.StringIO()
+        console = Console(file=output, force_terminal=False, width=160)
+        with patch(
+            "interactive_cli.append_trace_turn",
+            side_effect=OSError("disk full"),
+        ):
+            saved = persist_trace(
+                console,
+                "问题",
+                "答案",
+                ({"type": "web_search"},),
+            )
+        self.assertFalse(saved)
+        self.assertIn("检索过程保存失败", output.getvalue())
 
     def test_verbose_command_is_fully_removed(self) -> None:
         import interactive_cli

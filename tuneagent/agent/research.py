@@ -2,12 +2,21 @@
 
 from __future__ import annotations
 
+import json
 import re
+import threading
 import time
 import unicodedata
 import urllib.parse
 from dataclasses import dataclass, field
 from typing import Any, Iterable, Mapping
+
+from tuneagent.evidence import (
+    SOURCE_LABELS,
+    SOURCE_TIERS,
+    classify_evidence_source,
+    search_snippet_evidence,
+)
 
 
 @dataclass(frozen=True, slots=True)
@@ -24,12 +33,132 @@ class AgentLimits:
     max_web_searches_per_round: int | None = None
     max_web_fetches: int = 6
     max_key_source_fetch_attempts: int = 3
+    max_parallel_fetches: int = 3
+    fetch_domain_interval_seconds: float = 0.25
     max_image_inspections: int = 1
     reserve_final_model_call: bool = False
     max_turn_seconds: float = 90.0
     soft_search_budget: int = 2
     soft_fetch_budget: int = 2
     min_valid_content_chars: int = 80
+
+
+@dataclass(slots=True)
+class ResearchFetchTask:
+    """One deterministic, bounded public-page fetch task."""
+
+    task_id: str
+    url: str
+    normalized_url: str
+    provenance: str
+    relevant: bool = True
+    execution_mode: str = "single"
+    batch_size: int = 1
+    cache_hit: bool = False
+    status: str = "queued"
+    content_status: str = ""
+    final_url: str = ""
+    renderer: str = ""
+    content_chars: int = 0
+    evidence_summary: dict[str, Any] = field(default_factory=dict)
+    image_candidates: list[str] = field(default_factory=list)
+    navigation_links: list[dict[str, str]] = field(default_factory=list)
+    failure_reason: str = ""
+    source_class: str = "third_party"
+    source_tier: int = 4
+    source_label: str = SOURCE_LABELS["third_party"]
+    transport: str = "static"
+    access_mode: str = "anonymous"
+    auth_profile: str = ""
+
+    def to_trace(self) -> dict[str, Any]:
+        return {
+            "task_id": self.task_id,
+            "url": self.url,
+            "normalized_url": self.normalized_url,
+            "provenance": self.provenance,
+            "goal_relevant": self.relevant,
+            "execution_mode": self.execution_mode,
+            "batch_size": self.batch_size,
+            "cache_hit": self.cache_hit,
+            "status": self.status,
+            "content_status": self.content_status,
+            "final_url": self.final_url,
+            "renderer": self.renderer,
+            "content_chars": self.content_chars,
+            "evidence_summary": dict(self.evidence_summary),
+            "image_candidates": list(self.image_candidates),
+            "navigation_links": list(self.navigation_links),
+            "failure_reason": self.failure_reason,
+            "source_class": self.source_class,
+            "source_tier": self.source_tier,
+            "source_label": self.source_label,
+            "transport": self.transport,
+            "access_mode": self.access_mode,
+            "auth_profile": self.auth_profile,
+        }
+
+
+class DomainRateLimiter:
+    """Serialize request starts per host without blocking other domains."""
+
+    def __init__(
+        self,
+        min_interval_seconds: float,
+        *,
+        clock: Any = time.monotonic,
+        sleep: Any = time.sleep,
+    ) -> None:
+        self.min_interval_seconds = max(0.0, float(min_interval_seconds))
+        self._clock = clock
+        self._sleep = sleep
+        self._guard = threading.Lock()
+        self._domain_locks: dict[str, threading.Lock] = {}
+        self._last_started: dict[str, float] = {}
+
+    def _lock_for(self, hostname: str) -> threading.Lock:
+        with self._guard:
+            lock = self._domain_locks.get(hostname)
+            if lock is None:
+                lock = threading.Lock()
+                self._domain_locks[hostname] = lock
+            return lock
+
+    def wait(
+        self,
+        hostname: str,
+        *,
+        deadline_monotonic: float | None = None,
+    ) -> float:
+        """Wait until this host may start another request.
+
+        Returns the actual waited duration. Raises TimeoutError when waiting
+        would cross the caller's research deadline.
+        """
+
+        host = (hostname or "").strip().casefold() or "invalid"
+        lock = self._lock_for(host)
+        with lock:
+            now = float(self._clock())
+            if deadline_monotonic is not None and now >= deadline_monotonic:
+                raise TimeoutError("已达到本轮检索时间安全上限")
+            earliest = (
+                self._last_started.get(host, float("-inf"))
+                + self.min_interval_seconds
+            )
+            delay = max(0.0, earliest - now)
+            if delay > 0:
+                if (
+                    deadline_monotonic is not None
+                    and now + delay >= deadline_monotonic
+                ):
+                    raise TimeoutError("等待单域名限速会超过本轮时间上限")
+                self._sleep(delay)
+                now = float(self._clock())
+            if deadline_monotonic is not None and now >= deadline_monotonic:
+                raise TimeoutError("已达到本轮检索时间安全上限")
+            self._last_started[host] = now
+            return delay
 
 
 STOP_REASON_MESSAGES = {
@@ -58,6 +187,7 @@ _TRACKING_QUERY_KEYS = {
     "structureclickid",
     "structureid",
     "structureitemid",
+    "trk",
 }
 _SEMANTIC_QUERY_TOKEN = re.compile(
     r"[a-z0-9][a-z0-9_.-]*|[\u4e00-\u9fff]+"
@@ -102,7 +232,8 @@ _DATE_QUERY_KEYS = {
     "year",
 }
 _PAGINATION_TEXT = re.compile(
-    r"(?:第\s*\d+\s*页|下一页|上一页|翻页|分页|"
+    r"(?:第\s*\d+\s*页|下一页|上一页|下页|尾页|末页|翻页|分页|"
+    r"\b(?:next|previous|prev)\s+page\b|"
     r"\bpage\s*[=:\-]?\s*\d+\b|\bp\.\s*\d+\b)",
     re.IGNORECASE,
 )
@@ -124,7 +255,8 @@ _DATE_NAV_TEXT = re.compile(
     re.IGNORECASE,
 )
 _PAGE_PATH = re.compile(
-    r"(?:^|/)(?:page|pages|p)(?:/|-)?\d+(?:/|$)",
+    r"(?:^|/)(?:(?:page|pages|p)(?:/|-)?\d+(?:/|$)|"
+    r"(?:index|list|news)[_-]\d+\.s?html?$)",
     re.IGNORECASE,
 )
 _ARCHIVE_PATH = re.compile(
@@ -191,6 +323,14 @@ _RANKING_LIST_BODY = re.compile(
     r"[^\s，。；,;]{2,}|"
     r"\btop\s*\d+\s*[:：]\s*\S+)",
     re.IGNORECASE | re.MULTILINE,
+)
+_DECORATIVE_IMAGE_TOKEN = re.compile(
+    r"(?:^|[/_.-])(?:avatar|userpic|profile[-_]?(?:pic|photo)?|"
+    r"favicon|logo|sprite|emoji|badge)(?:[/_.-]|$)|"
+    r"/crop\.\d|"
+    r"/default/|"
+    r"(?:头像|用户头像|个人头像|网站标志|站点图标)",
+    re.IGNORECASE,
 )
 _GOAL_HANDLE = re.compile(
     r"(?<![A-Za-z0-9_])@([A-Za-z0-9][A-Za-z0-9_.-]{1,63})"
@@ -382,6 +522,11 @@ def _body_contains_ranking_list(content: str) -> bool:
     return bool(_RANKING_LIST_BODY.search(str(content or "")))
 
 
+def _is_decorative_image(url: str, title: str = "") -> bool:
+    text = f"{url or ''} {title or ''}".strip()
+    return bool(text and _DECORATIVE_IMAGE_TOKEN.search(text))
+
+
 def _normalize_anchor_text(value: Any) -> str:
     text = str(value or "").replace("’", "'").replace("‘", "'")
     text = text.casefold()
@@ -532,6 +677,36 @@ def _url_matches_goal_anchors(url: str, goal: str) -> bool:
     return False
 
 
+def _query_supports_partial_anchor_match(
+    anchors: _GoalAnchors,
+    *,
+    query: str,
+    title: str,
+    snippet: str,
+) -> bool:
+    """Allow a query-backed title variant with at least two shared terms."""
+
+    if anchors.handles or anchors.domains or not anchors.phrases:
+        return False
+    compact_query = _normalize_anchor_text(query).replace(" ", "")
+    if not compact_query:
+        return False
+    anchor_in_query = any(
+        len(phrase.replace(" ", "")) >= 2
+        and phrase.replace(" ", "") in compact_query
+        for phrase in anchors.phrases
+    )
+    query_tokens = _search_semantic_tokens(query)
+    result_tokens = _search_semantic_tokens(f"{title} {snippet}")
+    shared = {
+        token
+        for token in query_tokens & result_tokens
+        if token not in _SEMANTIC_QUERY_FILLER
+        and not token.isdigit()
+    }
+    return len(shared) >= (2 if anchor_in_query else 3)
+
+
 def detect_navigation(value: str) -> str:
     """Classify pagination, archive/history, and date-navigation targets."""
 
@@ -629,10 +804,106 @@ def _text_contains_target_date(text: str, target_date: str) -> bool:
         pattern = (
             rf"(?<!\d){year}\s*(?:年|[-/.])\s*0?{month}(?!\d)"
         )
+        if re.search(pattern, text):
+            return True
+        explicit_target_month = re.findall(
+            rf"(?<!\d)((?:19|20)\d{{2}})\s*(?:年|[-/.])"
+            rf"\s*0?{month}(?!\d)",
+            text,
+        )
+        if explicit_target_month:
+            return year in {int(value) for value in explicit_target_month}
+        return bool(
+            re.search(rf"(?<!\d)0?{month}\s*月(?!\d)", text)
+        )
     else:
         year = parts[0]
         pattern = rf"(?<!\d){year}(?!\d)"
     return bool(re.search(pattern, text))
+
+
+_CN_NUMERAL_MONTHS = {
+    "一": 1,
+    "二": 2,
+    "三": 3,
+    "四": 4,
+    "五": 5,
+    "六": 6,
+    "七": 7,
+    "八": 8,
+    "九": 9,
+    "十": 10,
+    "十一": 11,
+    "十二": 12,
+}
+_RANKING_DECLARED_MONTH = re.compile(
+    r"(?:(?P<year>(?:19|20)\d{2})\s*年\s*)?"
+    r"(?P<month>1[0-2]|0?[1-9]|[一二三四五六七八九十]{1,3})\s*月"
+    r"(?:份)?\s*(?:的)?\s*"
+    r"(?:微博|抖音|小红书|微信公众号|公众号|b站|哔哩哔哩)?\s*"
+    r"(?:(?:粉丝|铁粉|互动|官方|月度)\s*){0,3}"
+    r"(?:互动榜(?:单)?|粉丝榜(?:单)?|排行榜|榜单|排行)",
+    re.IGNORECASE,
+)
+
+
+def _parse_declared_month(value: str) -> int | None:
+    text = str(value or "").strip()
+    if text in _CN_NUMERAL_MONTHS:
+        return _CN_NUMERAL_MONTHS[text]
+    if text.isdigit():
+        month = int(text)
+        if 1 <= month <= 12:
+            return month
+    return None
+
+
+def _extract_declared_ranking_period(
+    title: str,
+    content: str,
+) -> tuple[int | None, int] | None:
+    for text in (str(title or ""), str(content or "")[:4000]):
+        if not text:
+            continue
+        for match in _RANKING_DECLARED_MONTH.finditer(text):
+            month = _parse_declared_month(match.group("month"))
+            if month is None:
+                continue
+            year_value = match.group("year")
+            year = int(year_value) if year_value else None
+            return year, month
+    return None
+
+
+def _ranking_declared_period_matches(
+    target_date: str,
+    *,
+    title: str,
+    content: str,
+) -> bool | None:
+    if not target_date:
+        return None
+    declared = _extract_declared_ranking_period(title, content)
+    if declared is None:
+        return None
+    try:
+        parts = [int(part) for part in target_date.split("-")]
+    except ValueError:
+        return None
+    if not parts:
+        return None
+    declared_year, declared_month = declared
+    if len(parts) >= 2:
+        target_year, target_month = parts[0], parts[1]
+        if declared_month != target_month:
+            return False
+        if declared_year is not None and declared_year != target_year:
+            return False
+        return True
+    target_year = parts[0]
+    if declared_year is None:
+        return None
+    return declared_year == target_year
 
 
 def _key_source_reason(
@@ -703,16 +974,43 @@ class WebResearchState:
     steps: list[dict[str, Any]] = field(default_factory=list)
     stop_reason: str = ""
     known_url_sources: dict[str, set[str]] = field(default_factory=dict)
+    user_urls: set[str] = field(default_factory=set, repr=False)
+    page_links: dict[str, dict[str, str]] = field(
+        default_factory=dict,
+        repr=False,
+    )
+    fetch_tasks: list[ResearchFetchTask] = field(
+        default_factory=list,
+        repr=False,
+    )
+    fetch_cache_hits: int = 0
     key_source_urls: dict[str, str] = field(default_factory=dict)
     image_candidate_urls: dict[str, str] = field(default_factory=dict)
     visual_evidence_urls: list[str] = field(default_factory=list)
+    user_image_urls: set[str] = field(default_factory=set, repr=False)
+    _decorative_image_urls: set[str] = field(
+        default_factory=set,
+        repr=False,
+    )
     ranking_list_goal: bool = False
     social_post_urls: list[str] = field(default_factory=list)
     social_posts_missing_list_body: set[str] = field(
         default_factory=set,
         repr=False,
     )
+    ranking_post_period_mismatches: set[str] = field(
+        default_factory=set,
+        repr=False,
+    )
     ranking_post_image_candidates: dict[str, str] = field(
+        default_factory=dict,
+        repr=False,
+    )
+    image_candidate_origins: dict[str, dict[str, Any]] = field(
+        default_factory=dict,
+        repr=False,
+    )
+    url_evidence_sources: dict[str, dict[str, Any]] = field(
         default_factory=dict,
         repr=False,
     )
@@ -728,6 +1026,22 @@ class WebResearchState:
     )
     _search_keys: set[str] = field(default_factory=set, repr=False)
     _fetch_attempts: dict[str, int] = field(default_factory=dict, repr=False)
+    _url_relevance: dict[str, bool] = field(
+        default_factory=dict,
+        repr=False,
+    )
+    _url_authority_tiers: dict[str, str] = field(
+        default_factory=dict,
+        repr=False,
+    )
+    _fetch_cache: dict[str, dict[str, Any]] = field(
+        default_factory=dict,
+        repr=False,
+    )
+    _domain_rate_limiter: DomainRateLimiter = field(
+        init=False,
+        repr=False,
+    )
     _finished: bool = field(default=False, repr=False)
 
     def __post_init__(self) -> None:
@@ -736,6 +1050,13 @@ class WebResearchState:
         self.ranking_list_goal = bool(
             _RANKING_LIST_GOAL.search(self.goal or "")
         )
+        self._domain_rate_limiter = DomainRateLimiter(
+            self.limits.fetch_domain_interval_seconds
+        )
+
+    @property
+    def deadline_monotonic(self) -> float:
+        return self.started_at + self.limits.max_turn_seconds
 
     def elapsed_seconds(self) -> float:
         return max(0.0, time.monotonic() - self.started_at)
@@ -809,6 +1130,258 @@ class WebResearchState:
     def total_model_calls(self) -> int:
         return self.main_model_calls + self.vision_model_calls
 
+    @staticmethod
+    def _hostname(url: str) -> str:
+        try:
+            return (urllib.parse.urlsplit(url).hostname or "").casefold()
+        except ValueError:
+            return ""
+
+    def observe_user_urls(self, urls: Iterable[str]) -> tuple[str, ...]:
+        """Record URLs explicitly supplied by the user as fetch provenance."""
+
+        observed: list[str] = []
+        for raw_url in urls:
+            normalized = normalize_research_url(str(raw_url or ""))
+            if not normalized:
+                continue
+            self.user_urls.add(normalized)
+            self._url_relevance[normalized] = True
+            self.known_url_sources.setdefault(normalized, set()).add("user")
+            if normalized not in observed:
+                observed.append(normalized)
+        return tuple(observed)
+
+    def observe_page_links(
+        self,
+        links: Iterable[Mapping[str, Any]],
+        *,
+        source_url: str,
+        source_relevant: bool = True,
+    ) -> tuple[dict[str, str], ...]:
+        """Register real links discovered in an already read public page."""
+
+        normalized_source = normalize_research_url(source_url)
+        if not normalized_source:
+            return ()
+        source_host = self._hostname(normalized_source)
+        anchors = _extract_goal_anchors(self.goal)
+        observed: list[dict[str, str]] = []
+        for raw_link in links:
+            if not isinstance(raw_link, Mapping):
+                continue
+            raw_url = str(raw_link.get("url") or raw_link.get("href") or "")
+            if raw_url:
+                raw_url = urllib.parse.urljoin(
+                    normalized_source,
+                    raw_url,
+                )
+            normalized = normalize_research_url(raw_url)
+            if not normalized:
+                continue
+            text = " ".join(str(raw_link.get("text") or "").split())
+            nav_kind = (
+                detect_navigation(raw_url)
+                or detect_navigation(text)
+            )
+            hostname = self._hostname(normalized)
+            goal_matches = (
+                not anchors.has_any
+                or _url_matches_goal_anchors(normalized, self.goal)
+                or _goal_anchors_match_result(
+                    anchors,
+                    title=text,
+                    snippet="",
+                    hostname=hostname,
+                )
+            )
+            same_site = bool(
+                source_host
+                and hostname
+                and _host_matches(hostname, source_host)
+            )
+            relevant = bool(
+                source_relevant
+                and (goal_matches or same_site or bool(nav_kind))
+            )
+            previous_relevant = self._url_relevance.get(normalized, False)
+            self._url_relevance[normalized] = previous_relevant or relevant
+            self.known_url_sources.setdefault(normalized, set()).add(
+                f"page_link:{nav_kind or 'reference'}"
+            )
+            detail = {
+                "url": normalized,
+                "text": text[:300],
+                "rel": str(raw_link.get("rel") or "")[:100],
+                "navigation_kind": nav_kind,
+                "source_url": normalized_source,
+            }
+            self.page_links[normalized] = detail
+            if all(item["url"] != normalized for item in observed):
+                observed.append(detail)
+        return tuple(observed)
+
+    def url_is_goal_relevant(self, url: str) -> bool:
+        normalized = normalize_research_url(url) or str(url or "").strip()
+        return bool(self._url_relevance.get(normalized, True))
+
+    def evidence_source_for_url(self, url: str) -> dict[str, Any]:
+        normalized = normalize_research_url(url) or str(url or "").strip()
+        configured = self.url_evidence_sources.get(normalized)
+        if isinstance(configured, Mapping):
+            return dict(configured)
+        evidence = classify_evidence_source(
+            normalized or str(url or ""),
+            transport="static",
+            access_mode="anonymous",
+        )
+        authority = self._url_authority_tiers.get(normalized, "")
+        if authority == "official" and int(evidence["tier"]) > 1:
+            evidence.update(
+                {
+                    "class": "official_origin",
+                    "tier": SOURCE_TIERS["official_origin"],
+                    "label": SOURCE_LABELS["official_origin"],
+                }
+            )
+        elif authority == "trusted" and int(evidence["tier"]) > 3:
+            evidence.update(
+                {
+                    "class": "authoritative_repost",
+                    "tier": SOURCE_TIERS["authoritative_repost"],
+                    "label": SOURCE_LABELS["authoritative_repost"],
+                }
+            )
+        return evidence
+
+    def observe_url_evidence_source(
+        self,
+        url: str,
+        evidence_source: Mapping[str, Any],
+    ) -> None:
+        normalized = normalize_research_url(url) or str(url or "").strip()
+        if normalized and isinstance(evidence_source, Mapping):
+            self.url_evidence_sources[normalized] = dict(evidence_source)
+
+    def fetch_candidate_reason(
+        self,
+        url: str,
+        *,
+        allow_undiscovered_single: bool = False,
+    ) -> tuple[str, str]:
+        """Return (block reason, provenance) for a deterministic fetch task."""
+
+        normalized = normalize_research_url(url)
+        if not normalized:
+            return "网页 URL 必须是合法的 http/https 地址", "invalid_url"
+        sources = self.known_url_sources.get(normalized, set())
+        if not sources:
+            if allow_undiscovered_single:
+                return "", "explicit_tool"
+            return (
+                "该 URL 未由用户消息、搜索或已读正文发现，不进入研究队列",
+                "undiscovered_url",
+            )
+        if normalized in self.user_urls or "user" in sources:
+            return "", "user"
+        if normalized in self.key_source_urls:
+            return "", "key_source"
+        if self._url_relevance.get(normalized, True):
+            ordered = sorted(sources)
+            return "", ordered[0] if ordered else "discovered"
+        return (
+            "该 URL 与本轮 goal 不相关，不进入受控研究队列",
+            "goal_mismatch",
+        )
+
+    def create_fetch_task(
+        self,
+        url: str,
+        *,
+        provenance: str,
+        execution_mode: str = "single",
+        batch_size: int = 1,
+        cache_hit: bool = False,
+    ) -> ResearchFetchTask:
+        normalized = normalize_research_url(url) or str(url or "").strip()
+        evidence = self.evidence_source_for_url(normalized)
+        task = ResearchFetchTask(
+            task_id=f"fetch-task-{len(self.fetch_tasks) + 1}",
+            url=str(url or "").strip(),
+            normalized_url=normalized,
+            provenance=provenance or "discovered",
+            relevant=self.url_is_goal_relevant(normalized),
+            execution_mode=execution_mode,
+            batch_size=max(1, int(batch_size)),
+            cache_hit=cache_hit,
+            source_class=str(evidence.get("class") or "third_party"),
+            source_tier=int(evidence.get("tier") or 4),
+            source_label=str(
+                evidence.get("label") or SOURCE_LABELS["third_party"]
+            ),
+            transport=str(evidence.get("transport") or "static"),
+            access_mode=str(evidence.get("access_mode") or "anonymous"),
+            auth_profile=str(evidence.get("auth_profile") or ""),
+        )
+        self.fetch_tasks.append(task)
+        return task
+
+    def cache_fetch_outcome(
+        self,
+        url: str,
+        *,
+        outcome: str,
+        final_url: str = "",
+        renderer: str = "",
+        content_chars: int = 0,
+        error: str = "",
+        evidence_source: Mapping[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        """Cache only a structural summary, never the page body."""
+
+        normalized = normalize_research_url(url) or str(url or "").strip()
+        summary = {
+            "outcome": outcome,
+            "final_url": final_url,
+            "renderer": renderer,
+            "content_chars": max(0, int(content_chars)),
+            "error": error[:300],
+        }
+        if isinstance(evidence_source, Mapping):
+            summary["evidence_source"] = dict(evidence_source)
+        if normalized:
+            self._fetch_cache[normalized] = summary
+        return dict(summary)
+
+    def cached_fetch_summary(self, url: str) -> dict[str, Any]:
+        normalized = normalize_research_url(url) or str(url or "").strip()
+        summary = self._fetch_cache.get(normalized)
+        return dict(summary) if summary else {}
+
+    def record_cache_hit(self, url: str) -> dict[str, Any]:
+        self.fetch_cache_hits += 1
+        summary = self.cached_fetch_summary(url)
+        summary["cache_hit"] = True
+        return summary
+
+    def wait_for_fetch_slot(
+        self,
+        url: str,
+        *,
+        deadline_monotonic: float | None = None,
+    ) -> float:
+        hostname = self._hostname(
+            normalize_research_url(url) or str(url or "")
+        )
+        return self._domain_rate_limiter.wait(
+            hostname,
+            deadline_monotonic=(
+                self.deadline_monotonic
+                if deadline_monotonic is None
+                else deadline_monotonic
+            ),
+        )
+
     def image_inspection_limit_reason(self, url: str) -> str:
         if self.image_inspection_calls >= max(
             1,
@@ -820,10 +1393,36 @@ class WebResearchState:
             return "duplicate_image"
         return ""
 
-    def observe_image_candidate(self, url: str, source: str) -> None:
+    def image_already_inspected(self, url: str) -> bool:
+        normalized = normalize_research_url(url) or str(url or "").strip()
+        return bool(normalized and normalized in self._inspected_image_urls)
+
+    def observe_image_candidate(
+        self,
+        url: str,
+        source: str,
+        *,
+        title: str = "",
+        decorative: bool = False,
+        origin: Mapping[str, Any] | None = None,
+    ) -> None:
         normalized = normalize_research_url(url) or str(url or "").strip()
         if normalized and normalized not in self.image_candidate_urls:
             self.image_candidate_urls[normalized] = source
+        if normalized and isinstance(origin, Mapping):
+            self.image_candidate_origins[normalized] = dict(origin)
+        if not normalized:
+            return
+        if source == "user":
+            self.user_image_urls.add(normalized)
+            self._decorative_image_urls.discard(normalized)
+            return
+        if source == "fetch_asset":
+            if decorative or _is_decorative_image(normalized, title):
+                if normalized not in self.user_image_urls:
+                    self._decorative_image_urls.add(normalized)
+            elif normalized in self._decorative_image_urls:
+                self._decorative_image_urls.discard(normalized)
 
     def observe_social_post_url(self, url: str) -> str:
         """Track a ranking-relevant social post URL for image guidance."""
@@ -859,17 +1458,85 @@ class WebResearchState:
             self.social_posts_missing_list_body.add(post_url)
         return post_url
 
-    def observe_ranking_post_image(self, image_url: str, post_url: str) -> None:
+    def observe_ranking_post_period(
+        self,
+        post_url: str,
+        *,
+        period_match: bool | None,
+    ) -> str:
+        if not self.ranking_list_goal or period_match is None:
+            return ""
+        normalized = self.observe_social_post_url(post_url)
+        if not normalized:
+            return ""
+        if period_match:
+            self.ranking_post_period_mismatches.discard(normalized)
+        else:
+            self.ranking_post_period_mismatches.add(normalized)
+        return normalized
+
+    def observe_ranking_post_period_from_content(
+        self,
+        post_url: str,
+        *,
+        title: str,
+        content: str,
+        readable: bool,
+        fallback: bool | None = None,
+    ) -> bool | None:
+        if not self.ranking_list_goal:
+            return fallback
+        declared = (
+            _ranking_declared_period_matches(
+                self.target_date,
+                title=title,
+                content=content,
+            )
+            if readable
+            else None
+        )
+        period_match = declared if declared is not None else fallback
+        self.last_target_date_present = period_match
+        self.observe_ranking_post_period(
+            post_url,
+            period_match=period_match,
+        )
+        return period_match
+
+    def observe_ranking_post_image(
+        self,
+        image_url: str,
+        post_url: str,
+        *,
+        decorative: bool = False,
+        period_match: bool = True,
+        source_evidence: Mapping[str, Any] | None = None,
+    ) -> None:
         if not self.ranking_list_goal:
             return
         normalized_image = (
             normalize_research_url(image_url) or str(image_url or "").strip()
         )
+        if (
+            normalized_image in self._decorative_image_urls
+            or decorative
+        ) and normalized_image not in self.user_image_urls:
+            return
         normalized_post = self.observe_social_post_url(post_url)
-        if normalized_image and normalized_post:
+        if normalized_image and normalized_post and period_match:
             self.ranking_post_image_candidates[normalized_image] = (
                 normalized_post
             )
+            origin = dict(
+                self.image_candidate_origins.get(normalized_image, {})
+            )
+            origin["source_url"] = normalized_post
+            origin["period_match"] = True
+            if isinstance(source_evidence, Mapping):
+                origin["evidence_source"] = dict(source_evidence)
+            self.image_candidate_origins[normalized_image] = origin
+        elif normalized_image:
+            self.ranking_post_image_candidates.pop(normalized_image, None)
 
     def ranking_post_image_ready(self, image_url: str) -> bool:
         if not self.ranking_list_goal:
@@ -882,11 +1549,74 @@ class WebResearchState:
             post_url and post_url in self.social_posts_missing_list_body
         )
 
+    def image_is_decorative(self, image_url: str) -> bool:
+        normalized = (
+            normalize_research_url(image_url) or str(image_url or "").strip()
+        )
+        return bool(
+            normalized in self._decorative_image_urls
+            and normalized not in self.user_image_urls
+        )
+
+    def image_period_mismatch(self, image_url: str) -> bool:
+        normalized = (
+            normalize_research_url(image_url) or str(image_url or "").strip()
+        )
+        origin = self.image_candidate_origins.get(normalized)
+        return bool(
+            self.ranking_list_goal
+            and isinstance(origin, Mapping)
+            and origin.get("period_match") is False
+        )
+
+    def image_candidate_origin(self, image_url: str) -> dict[str, Any]:
+        normalized = (
+            normalize_research_url(image_url) or str(image_url or "").strip()
+        )
+        origin = self.image_candidate_origins.get(normalized)
+        return dict(origin) if isinstance(origin, Mapping) else {}
+
+    def pending_ranking_image_urls(self) -> list[str]:
+        if (
+            not self.ranking_list_goal
+            or self.image_inspection_calls
+            >= max(1, self.limits.max_image_inspections)
+        ):
+            return []
+        return [
+            image_url
+            for image_url, post_url in (
+                self.ranking_post_image_candidates.items()
+            )
+            if image_url not in self._inspected_image_urls
+            and post_url in self.social_posts_missing_list_body
+        ]
+
+    def ranking_image_reservation_reason(self) -> str:
+        pending = self.pending_ranking_image_urls()
+        if not pending:
+            return ""
+        urls_json = json.dumps(pending, ensure_ascii=False)
+        return (
+            "已找到目标月份榜单帖且正文缺少名单；请调用一次 inspect_image，"
+            f"用 urls 数组传入该帖全部候选图 {urls_json}，"
+            "从多张图中找出前五名名单/第一名昵称，不要继续搜索"
+        )
+
     def register_image_inspection_attempt(self, url: str) -> None:
         self.image_inspection_calls += 1
         normalized = normalize_research_url(url) or str(url or "").strip()
         if normalized:
             self._inspected_image_urls.add(normalized)
+
+    def register_image_inspection_attempt_many(self, urls: list[str]) -> None:
+        self.image_inspection_calls += 1
+        for value in urls:
+            normalized = (
+                normalize_research_url(value) or str(value or "").strip()
+            )
+            if normalized:
+                self._inspected_image_urls.add(normalized)
 
     def observe_image_inspection(
         self,
@@ -990,12 +1720,44 @@ class WebResearchState:
 
         new_urls: list[str] = []
         source_changed = False
+        anchors = _extract_goal_anchors(self.goal)
         for item in results:
             if not isinstance(item, Mapping):
                 continue
             url = normalize_research_url(str(item.get("url") or ""))
             if not url:
                 continue
+            title = str(item.get("title") or "")
+            snippet = str(item.get("snippet") or "")
+            hostname = self._hostname(url)
+            relevant = bool(
+                not anchors.has_any
+                or _goal_anchors_match_result(
+                    anchors,
+                    title=title,
+                    snippet=snippet,
+                    hostname=hostname,
+                )
+                or _url_matches_goal_anchors(url, self.goal)
+                or _query_supports_partial_anchor_match(
+                    anchors,
+                    query=query,
+                    title=title,
+                    snippet=snippet,
+                )
+            )
+            self._url_relevance[url] = (
+                self._url_relevance.get(url, False) or relevant
+            )
+            authority_tier = str(
+                item.get("authority_tier") or ""
+            ).strip().casefold()
+            if authority_tier:
+                self._url_authority_tiers[url] = authority_tier
+            if url not in self.url_evidence_sources:
+                self.url_evidence_sources[url] = (
+                    search_snippet_evidence()
+                )
             key_reason = _key_source_reason(
                 item,
                 url,
@@ -1015,6 +1777,8 @@ class WebResearchState:
             else:
                 source = item.get("source")
                 sources = {str(source)} if source else set()
+            if not sources:
+                sources = {"search"}
             previous = self.known_url_sources.get(url)
             if previous is None:
                 self.known_url_sources[url] = set(sources)
@@ -1098,10 +1862,12 @@ class WebResearchState:
         content: str,
         *,
         readable: bool,
+        title: str = "",
     ) -> bool | None:
         if not self.target_date or not readable:
             return None
-        present = _text_contains_target_date(content, self.target_date)
+        text = f"{title}\n{content}" if title else content
+        present = _text_contains_target_date(text, self.target_date)
         self.last_target_date_present = present
         return present
 
@@ -1169,6 +1935,21 @@ class WebResearchState:
                 f"当前正文未出现目标日期 {self.target_date}；可转向历史页、"
                 "归档页或日期限定搜索，这类导航不计入无新增证据。"
             )
+        if (
+            self.search_calls
+            and self.fetch_calls == 0
+            and self.known_url_sources
+        ):
+            guidance_parts.append(
+                "已有候选来源但尚未读取正文：请先对最相关的原帖、官方页或"
+                "第三方资料页调用 web_fetch，再决定是否继续搜索；不要连续"
+                "多次只搜索不抓取。"
+            )
+        if self.search_limit_reason():
+            guidance_parts.append(
+                "搜索次数已达上限，不能再新增 web_search；请对已有候选 URL "
+                "调用 web_fetch 读取正文或图片，或基于已有结果回答。"
+            )
         if self.last_navigation_kind:
             guidance_parts.append(
                 "本次属于分页/历史/日期导航，不增加无新增证据计数。"
@@ -1178,10 +1959,21 @@ class WebResearchState:
                 "该榜单问题已有微博/小红书/公众号类帖子 URL：该帖名单很可能"
                 "是图片，先 web_fetch 取图片候选，再 inspect_image。"
             )
-        if self.social_posts_missing_list_body:
+        pending_ranking_images = self.pending_ranking_image_urls()
+        if pending_ranking_images:
+            urls_json = json.dumps(pending_ranking_images, ensure_ascii=False)
             guidance_parts.append(
-                "已读取榜单帖子正文但正文未含名单文字；可对 web_fetch "
-                "返回的该帖图片候选调用 inspect_image。"
+                "已读取目标月份榜单帖且正文未含名单文字；请调用一次 "
+                f"inspect_image，用 urls 数组传入该帖全部候选图 {urls_json}，"
+                "从多张图中找出前五名名单/第一名昵称。"
+            )
+        elif (
+            self.ranking_list_goal
+            and self.ranking_post_period_mismatches
+        ):
+            guidance_parts.append(
+                "当前读取的榜单帖月份与目标月份不匹配；不要用其配图"
+                "回答，应继续寻找目标月份的帖子。"
             )
         if soft_reached:
             guidance_parts.append(
@@ -1213,6 +2005,30 @@ class WebResearchState:
             "social_post_count": len(self.social_post_urls),
             "ranking_post_image_candidate_count": len(
                 self.ranking_post_image_candidates
+            ),
+            "pending_ranking_image_count": len(pending_ranking_images),
+            "ranking_period_mismatch_count": len(
+                self.ranking_post_period_mismatches
+            ),
+            "authenticated_fetch_count": sum(
+                1
+                for task in self.fetch_tasks
+                if task.access_mode == "authenticated"
+            ),
+            "third_party_fetch_count": sum(
+                1
+                for task in self.fetch_tasks
+                if task.source_class == "third_party"
+            ),
+            "fetch_cache_size": len(self._fetch_cache),
+            "fetch_cache_hits": self.fetch_cache_hits,
+            "fetch_task_count": len(self.fetch_tasks),
+            "fetch_parallel_limit": max(
+                1,
+                int(self.limits.max_parallel_fetches),
+            ),
+            "fetch_domain_interval_ms": int(
+                self.limits.fetch_domain_interval_seconds * 1000
             ),
             "unique_result_urls": len(self.known_url_sources),
             "key_sources_remaining": pending_keys[:3],
@@ -1249,6 +2065,8 @@ class WebResearchState:
                 "visual_evidence_count": self.visual_evidence_count,
                 "image_inspection_calls": self.image_inspection_calls,
                 "vision_model_calls": self.vision_model_calls,
+                "fetch_cache_hits": self.fetch_cache_hits,
+                "fetch_task_count": len(self.fetch_tasks),
                 "no_new_evidence_streak": self.no_new_evidence_streak,
                 "elapsed_ms": self.elapsed_ms(),
             }

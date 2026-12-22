@@ -84,6 +84,22 @@ class GroundingTests(unittest.TestCase):
             ("https://www.photopea.com/",),
         )
 
+    def test_markdown_url_keeps_balanced_parentheses_without_short_prefix(
+        self,
+    ) -> None:
+        url = (
+            "https://zh.wikipedia.org/wiki/"
+            "%E5%93%88%E5%9F%BA%E7%B1%B3_(%E7%BD%91%E7%BB%9C%E7%94%A8%E8%AF%AD)"
+        )
+        self.assertEqual(
+            extract_urls(f"[维基百科]({url})"),
+            (url,),
+        )
+        self.assertEqual(
+            extract_urls(f"来源：{url}；另见说明"),
+            (url,),
+        )
+
     def test_collects_search_fetch_user_and_previous_urls(self) -> None:
         urls = collect_tool_urls(
             _trace(),
@@ -168,6 +184,42 @@ class GroundingTests(unittest.TestCase):
             (),
         )
 
+    def test_trace_page_links_and_scheme_variants_are_grounded(self) -> None:
+        trace = [
+            {
+                "type": "web_fetch",
+                "url": "http://example.com/article",
+                "final_url": "http://example.com/article",
+                "outcome": "success",
+                "valid_content": True,
+                "page_links": [
+                    {
+                        "url": (
+                            "http://example.com/files/attachment.pdf"
+                        ),
+                        "text": "attachment",
+                    },
+                    {
+                        "url": (
+                            "https://api-docs.example/news/item"
+                            "?trk=public_post-text"
+                        ),
+                        "text": "news",
+                    },
+                ],
+            },
+            {
+                "type": "stop",
+                "valid_content_count": 1,
+            },
+        ]
+        answer = (
+            "[正文](https://example.com/article) "
+            "[附件](https://example.com/files/attachment.pdf) "
+            "[新闻](https://api-docs.example/news/item)"
+        )
+        self.assertEqual(check_grounded(answer, trace, "问题"), ())
+
     def test_body_claim_without_valid_content_is_reported(self) -> None:
         trace = [
             {
@@ -200,6 +252,14 @@ class GroundingTests(unittest.TestCase):
 
         self.assertEqual(
             check_grounded("未读取正文，无法确认。", trace, "问题"),
+            (),
+        )
+        self.assertEqual(
+            check_grounded(
+                "页面玩法没有从正文核实，仅能读到页面元数据。",
+                trace,
+                "问题",
+            ),
             (),
         )
 

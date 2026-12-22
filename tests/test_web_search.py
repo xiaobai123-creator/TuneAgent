@@ -52,6 +52,7 @@ def _bing_only_urlopen(payload: bytes):
                 "TAVILY_API_KEY": "",
                 "DEEPSEEK_SEARCH_ENABLED": "false",
                 "DEEPSEEK_API_KEY": "",
+                "FIRECRAWL_API_KEY": "",
             },
             clear=False,
         ),

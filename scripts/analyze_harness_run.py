@@ -171,6 +171,8 @@ def _extract_usage(record: Mapping[str, Any]) -> tuple[int, int, int] | None:
 def _trace_task_label(path: Path) -> str:
     if path.parent.name == ".harness-bench":
         return path.parent.parent.name or "task"
+    if path.parent.parent.name == "harness_runs":
+        return path.stem or "task"
     return path.parent.name or "task"
 
 
@@ -340,6 +342,21 @@ def analyze_trace(path: str | Path) -> TaskAnalysis:
     )
 
 
+def _looks_like_trace(path: Path) -> bool:
+    """Return True when ``path`` is a legacy or new per-task trace file."""
+    if path.suffix != ".jsonl":
+        return False
+    if path.name == "trace.jsonl" and path.parent.name == ".harness-bench":
+        return True
+    # New per-task traces live under data/harness_runs/<run_dir>/<file>.jsonl
+    parent = path.parent
+    while parent != parent.parent:
+        if parent.name == "harness_runs" and parent.parent.name == "data":
+            return True
+        parent = parent.parent
+    return False
+
+
 def discover_traces(
     inputs: Sequence[str | Path],
 ) -> tuple[list[Path], list[str]]:
@@ -351,20 +368,18 @@ def discover_traces(
             warnings.append(f"输入不存在：{path}")
             continue
         if path.is_file():
-            if path.name != "trace.jsonl":
+            if not _looks_like_trace(path):
                 warnings.append(f"忽略非 trace 文件：{path}")
                 continue
             traces.append(path)
             continue
         candidates = sorted(
-            [
-                candidate.resolve()
-                for candidate in path.rglob("trace.jsonl")
-                if candidate.parent.name == ".harness-bench"
-            ]
+            candidate.resolve()
+            for candidate in path.rglob("*.jsonl")
+            if _looks_like_trace(candidate)
         )
         if not candidates:
-            warnings.append(f"目录中未找到 .harness-bench/trace.jsonl：{path}")
+            warnings.append(f"目录中未找到 trace 文件：{path}")
             continue
         traces.extend(candidates)
 

@@ -45,6 +45,7 @@ from tuneagent.agent.session_view import (
     trace_summary,
 )
 from tuneagent.agent.tool_executor import MusicToolExecutor
+from tuneagent.agent.trace_store import append_trace_turn
 from tuneagent.cleaning.models import Song, fee_label
 from tuneagent.platforms.netease_auth import NeteaseAuthService
 from tuneagent.platforms.real_download import RealDownloadError
@@ -337,6 +338,22 @@ def interactive_login(
     console.print(f"[green]Cookie 已安全保存到 {display_path}[/green]")
 
 
+def persist_trace(
+    console: Console,
+    question: str,
+    final_text: str,
+    research_trace: Any,
+) -> bool:
+    if not research_trace:
+        return False
+    try:
+        saved = append_trace_turn(question, final_text, research_trace)
+    except Exception:
+        console.print("[yellow]检索过程保存失败，已跳过。[/yellow]")
+        return False
+    return saved is not None
+
+
 def main() -> int:
     load_dotenv(
         dotenv_path=PROJECT_ROOT / ".env",
@@ -534,6 +551,12 @@ def main() -> int:
                     Markdown(final_text or "请求已处理完成。"),
                     border_style="bright_blue",
                 )
+            )
+            persist_trace(
+                console,
+                user_text,
+                final_text,
+                turn_result.research_trace,
             )
 
 

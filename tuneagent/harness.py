@@ -3,9 +3,11 @@
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import os
 import re
+import shutil
 import ssl
 import sys
 import time
@@ -28,6 +30,16 @@ from tuneagent.agent.tool_executor import (
     WEB_FETCH_TOOL,
     WEB_SEARCH_TOOL,
 )
+from tuneagent.platforms.firecrawl_fetch import (
+    FIRECRAWL_KEY_ENV,
+    firecrawl_runtime_context,
+    load_firecrawl_config,
+    redact_sensitive_text,
+)
+from tuneagent.platforms.web_auth import (
+    load_web_auth_config,
+    web_auth_runtime_context,
+)
 from tuneagent.platforms.web_fetch import harness_trusted_proxy_context
 
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
@@ -39,6 +51,9 @@ MAX_OUTPUT_FILES = 100
 MAX_OUTPUT_BYTES = 12 * 1024 * 1024
 MAX_TRACE_BYTES = 4 * 1024 * 1024
 MAX_TRACE_STRING = 100000
+HARNESS_RUNS_DIR = PROJECT_ROOT / "data" / "harness_runs"
+HARNESS_RUN_GAP_SECONDS = 30 * 60
+HARNESS_MAX_RUN_DIRS = 3
 HARNESS_REQUEST_TIMEOUT_SECONDS = 30.0
 HARNESS_AGENT_LIMITS = AgentLimits(
     max_tool_rounds=6,
@@ -420,20 +435,76 @@ def _assert_harness_baseurl(client: Any, baseurl: str) -> None:
         )
 
 
-def _trace_value(value: Any) -> Any:
+def _runtime_redaction_secrets(
+    *,
+    extra: tuple[str, ...] = (),
+) -> tuple[str, ...]:
+    values = list(extra)
+    for name in (
+        HARNESS_KEY_ENV,
+        FIRECRAWL_KEY_ENV,
+        "HTTP_PROXY",
+        "HTTPS_PROXY",
+        "ALL_PROXY",
+    ):
+        raw = os.getenv(name, "").strip()
+        if not raw:
+            continue
+        if raw not in values:
+            values.append(raw)
+        if name.endswith("_PROXY"):
+            try:
+                parsed = urlsplit(raw)
+            except ValueError:
+                continue
+            for item in (parsed.username, parsed.password):
+                if item and item not in values:
+                    values.append(item)
+    for value in load_web_auth_config().secret_values():
+        if value and value not in values:
+            values.append(value)
+    return tuple(values)
+
+
+def _redact_text(
+    value: str,
+    *,
+    secrets: tuple[str, ...],
+    max_chars: int | None,
+) -> str:
+    return redact_sensitive_text(
+        value,
+        secrets=secrets,
+        max_chars=max_chars,
+    )
+
+
+def _trace_value(
+    value: Any,
+    *,
+    secrets: tuple[str, ...] = (),
+) -> Any:
     if isinstance(value, str):
-        return _EMBEDDED_IMAGE_DATA.sub(
+        redacted = _EMBEDDED_IMAGE_DATA.sub(
             "[REDACTED_IMAGE_DATA]",
             value,
-        )[:MAX_TRACE_STRING]
+        )
+        return _redact_text(
+            redacted,
+            secrets=secrets,
+            max_chars=MAX_TRACE_STRING,
+        )
     if isinstance(value, list):
-        return [_trace_value(item) for item in value[:200]]
+        return [
+            _trace_value(item, secrets=secrets)
+            for item in value[:200]
+        ]
     if isinstance(value, Mapping):
         return {
             str(key): (
                 "[REDACTED_IMAGE_DATA]"
                 if str(key).casefold() in _SENSITIVE_IMAGE_KEYS
-                else _trace_value(item)
+                else _trace_value(item, secrets=secrets)
             )
             for key, item in list(value.items())[:200]
         }
@@ -459,9 +530,112 @@ def _attachment_placeholder(value: str, counter: list[int]) -> str:
     return _MARKDOWN_LINK.sub(link, sanitized)
 
 
+def _resolve_harness_run_dir(
+    runs_dir: Path | None = None,
+    now: float | None = None,
+) -> Path:
+    """Return the current run directory, reusing a fresh ``run_*`` directory.
+
+    A run directory is considered fresh when its last modification happened
+    within ``HARNESS_RUN_GAP_SECONDS``; otherwise a new directory is created.
+    """
+    base = runs_dir if runs_dir is not None else HARNESS_RUNS_DIR
+    timestamp = now if now is not None else time.time()
+    base.mkdir(parents=True, exist_ok=True)
+    latest: Path | None = None
+    latest_mtime = 0.0
+    for entry in base.iterdir():
+        if not entry.is_dir() or not entry.name.startswith("run_"):
+            continue
+        try:
+            mtime = entry.stat().st_mtime
+        except OSError:
+            continue
+        if mtime > latest_mtime:
+            latest_mtime = mtime
+            latest = entry
+    if latest is not None and (timestamp - latest_mtime) < HARNESS_RUN_GAP_SECONDS:
+        return latest
+    stamp = time.strftime("%Y%m%d_%H%M%S", time.localtime(timestamp))
+    run_dir = base / f"run_{stamp}"
+    run_dir.mkdir(parents=True, exist_ok=True)
+    return run_dir
+
+
+def _harness_trace_path(
+    prompt: str,
+    run_dir: Path,
+    now: float | None = None,
+) -> Path:
+    """Return a unique per-task trace path inside ``run_dir``."""
+    timestamp = now if now is not None else time.time()
+    stamp = time.strftime("%Y%m%d_%H%M%S", time.localtime(timestamp))
+    digest = hashlib.sha256(
+        prompt.encode("utf-8", errors="replace")
+    ).hexdigest()[:8]
+    return run_dir / f"{stamp}_{digest}.jsonl"
+
+
+def _prune_old_harness_runs(
+    runs_dir: Path | None = None,
+    max_dirs: int = HARNESS_MAX_RUN_DIRS,
+) -> None:
+    """Keep only the ``max_dirs`` most recent ``run_*`` directories."""
+    base = runs_dir if runs_dir is not None else HARNESS_RUNS_DIR
+    if not base.is_dir():
+        return
+    run_dirs = [
+        entry
+        for entry in base.iterdir()
+        if entry.is_dir() and entry.name.startswith("run_")
+    ]
+    if len(run_dirs) <= max_dirs:
+        return
+    run_dirs.sort(key=lambda path: path.stat().st_mtime, reverse=True)
+    for entry in run_dirs[max_dirs:]:
+        shutil.rmtree(entry, ignore_errors=True)
+
+
+def _write_harness_trace(
+    messages: list[dict[str, Any]],
+    prompt: str,
+    task_workspace: Path,
+    *,
+    redaction_secrets: tuple[str, ...] = (),
+    runs_dir: Path | None = None,
+) -> Path:
+    """Write a per-task trace under ``data/harness_runs`` and prune old runs.
+
+    Falls back to the legacy single-file path when the new store cannot be
+    resolved, so trace writing never breaks a submission.
+    """
+    legacy_path = task_workspace / ".harness-bench" / "trace.jsonl"
+    try:
+        run_dir = _resolve_harness_run_dir(runs_dir=runs_dir)
+        trace_path = build_trace(
+            messages,
+            _harness_trace_path(prompt, run_dir),
+            redaction_secrets=redaction_secrets,
+        )
+        _prune_old_harness_runs(runs_dir=runs_dir)
+        return trace_path
+    except Exception as error:  # noqa: BLE001 - trace is best-effort
+        print(
+            f"tuneagent-harness: 独立 trace 落盘失败，回退旧路径：{error}",
+            file=sys.stderr,
+        )
+        return build_trace(
+            messages,
+            legacy_path,
+            redaction_secrets=redaction_secrets,
+        )
+
+
 def build_trace(
     messages: list[dict[str, Any]],
     trace_path: Path,
+    *,
+    redaction_secrets: tuple[str, ...] = (),
 ) -> Path:
     trace_path.parent.mkdir(parents=True, exist_ok=True)
     results_by_id = {
@@ -484,6 +658,11 @@ def build_trace(
                 content,
                 attachment_counter,
             )
+        content = _redact_text(
+            content,
+            secrets=redaction_secrets,
+            max_chars=MAX_TRACE_STRING,
+        )
         records.append(
             {
                 "seq": len(records),
@@ -518,8 +697,14 @@ def build_trace(
                     "time": base_time + len(records),
                     "role": "tool",
                     "name": str(function.get("name") or ""),
-                    "arguments": _trace_value(arguments),
-                    "result": _trace_value(result),
+                    "arguments": _trace_value(
+                        arguments,
+                        secrets=redaction_secrets,
+                    ),
+                    "result": _trace_value(
+                        result,
+                        secrets=redaction_secrets,
+                    ),
                 }
             )
 
@@ -564,6 +749,9 @@ def run_harness_prompt(
         pass
 
     client = llm_client or build_harness_client(baseurl, key)
+    firecrawl_config = load_firecrawl_config()
+    web_auth_config = load_web_auth_config()
+    redaction_secrets = _runtime_redaction_secrets(extra=(key,))
     try:
         _assert_harness_baseurl(client, baseurl)
         tools = HarnessToolExecutor(task_workspace)
@@ -577,7 +765,11 @@ def run_harness_prompt(
         # Only the Harness platform proxy is trusted for egress isolation;
         # ordinary CLI/environment proxy variables never enable this mode.
         trusted_proxy_enabled = bool(_harness_proxy_url(baseurl))
-        with harness_trusted_proxy_context(enabled=trusted_proxy_enabled):
+        with (
+            firecrawl_runtime_context(firecrawl_config),
+            web_auth_runtime_context(web_auth_config),
+            harness_trusted_proxy_context(enabled=trusted_proxy_enabled),
+        ):
             result = engine.run_turn(prompt, event_sink=events.append)
     finally:
         os.environ.pop(HARNESS_KEY_ENV, None)
@@ -592,14 +784,20 @@ def run_harness_prompt(
             "模型不可用，拒绝提交离线降级结果：" + fallback_events[0]
         )
 
-    answer = result.final_text.strip()
+    answer = _redact_text(
+        result.final_text.strip(),
+        secrets=_runtime_redaction_secrets(extra=redaction_secrets),
+        max_chars=None,
+    )
     if not answer:
         raise ValueError("Agent 未生成最终答案")
     if len(answer.encode("utf-8")) > 1024 * 1024:
         raise ValueError("answer 超过 1 MiB 上限")
-    trace_path = build_trace(
+    trace_path = _write_harness_trace(
         engine.messages,
-        task_workspace / ".harness-bench" / "trace.jsonl",
+        prompt,
+        task_workspace,
+        redaction_secrets=redaction_secrets,
     )
     return HarnessTaskResult(
         answer=answer,
@@ -644,15 +842,24 @@ def main(argv: list[str] | None = None) -> int:
         return 0
     except Exception as error:
         message = f"{type(error).__name__}: {error}"
+        try:
+            if "args" in locals():
+                secrets = _runtime_redaction_secrets(
+                    extra=(str(args.key),)
+                )
+            else:
+                secrets = _runtime_redaction_secrets()
+        except Exception:
+            secrets = ()
         message = _EMBEDDED_IMAGE_DATA.sub(
             "[REDACTED_IMAGE_DATA]",
             message,
         )
-        try:
-            if "args" in locals():
-                message = message.replace(str(args.key), "[REDACTED]")
-        except Exception:
-            pass
+        message = _redact_text(
+            message,
+            secrets=secrets,
+            max_chars=None,
+        )
         print(f"tuneagent-harness: {message}", file=sys.stderr)
         return 1
 

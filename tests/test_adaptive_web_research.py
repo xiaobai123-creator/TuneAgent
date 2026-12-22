@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import threading
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
@@ -14,7 +15,11 @@ from tuneagent.agent.llm_client import (
     LLMCompletion,
     ToolCall,
 )
-from tuneagent.agent.research import AgentLimits, WebResearchState
+from tuneagent.agent.research import (
+    AgentLimits,
+    DomainRateLimiter,
+    WebResearchState,
+)
 from tuneagent.agent.session_view import trace_lines
 from tuneagent.agent.tool_executor import MusicToolExecutor
 from tuneagent.harness import HARNESS_AGENT_LIMITS
@@ -57,10 +62,15 @@ def _search_response(
     source: str = "tavily",
     sources_by_url: dict[str, list[str]] | None = None,
     authority_tiers: dict[str, str] | None = None,
+    titles_by_url: dict[str, str] | None = None,
 ) -> tuple[SearchResults, str]:
     items = [
         {
-            "title": f"来源 {index}",
+            "title": (
+                titles_by_url[url]
+                if titles_by_url and url in titles_by_url
+                else f"来源 {index}"
+            ),
             "url": url,
             "snippet": f"摘要 {index}",
             "published": "",
@@ -349,6 +359,356 @@ class AdaptiveResearchTests(unittest.TestCase):
         self.assertEqual(
             blocked_codes,
             {"duplicate_query", "duplicate_url"},
+        )
+
+    def test_research_queue_domain_rate_limit_is_per_host_and_deadline_bound(
+        self,
+    ) -> None:
+        now = [10.0]
+        sleeps: list[float] = []
+
+        def clock() -> float:
+            return now[0]
+
+        def sleeper(delay: float) -> None:
+            sleeps.append(delay)
+            now[0] += delay
+
+        limiter = DomainRateLimiter(
+            0.25,
+            clock=clock,
+            sleep=sleeper,
+        )
+        self.assertEqual(limiter.wait("a.example"), 0.0)
+        self.assertEqual(limiter.wait("b.example"), 0.0)
+        self.assertEqual(limiter.wait("a.example"), 0.25)
+        self.assertEqual(sleeps, [0.25])
+        with self.assertRaisesRegex(TimeoutError, "时间上限"):
+            limiter.wait(
+                "a.example",
+                deadline_monotonic=now[0] + 0.1,
+            )
+
+    def test_research_queue_requires_discovered_relevant_candidates(
+        self,
+    ) -> None:
+        state = WebResearchState(
+            goal="核对 @AlphaRecord 的公开版本",
+            limits=AgentLimits(fetch_domain_interval_seconds=0),
+        )
+        target = "https://target.example/alpha-record"
+        mirror = "https://mirror.example/alpha-record"
+        unrelated = "https://official.example/old-notice"
+        state.observe_search_results(
+            [
+                {
+                    "title": "@AlphaRecord official statement",
+                    "snippet": "Public statement for AlphaRecord.",
+                    "url": target,
+                    "authority_tier": "official",
+                },
+                {
+                    "title": "@AlphaRecord public mirror",
+                    "snippet": "Mirror copy of AlphaRecord statement.",
+                    "url": mirror,
+                },
+                {
+                    "title": "Unrelated official archive",
+                    "snippet": "Historic notices for another entity.",
+                    "url": unrelated,
+                    "authority_tier": "official",
+                },
+            ],
+            query="AlphaRecord official records",
+        )
+
+        self.assertEqual(
+            state.fetch_candidate_reason(target)[0],
+            "",
+        )
+        self.assertEqual(
+            state.fetch_candidate_reason(mirror)[0],
+            "",
+        )
+        self.assertIn(
+            "不相关",
+            state.fetch_candidate_reason(unrelated)[0],
+        )
+        guessed = "https://target.example/guessed-page"
+        self.assertIn(
+            "未由用户消息",
+            state.fetch_candidate_reason(
+                guessed,
+                allow_undiscovered_single=False,
+            )[0],
+        )
+
+        state.observe_page_links(
+            [
+                {
+                    "url": "/alpha-record?page=2",
+                    "text": "下一页",
+                }
+            ],
+            source_url=target,
+        )
+        pagination = "https://target.example/alpha-record?page=2"
+        self.assertEqual(
+            state.fetch_candidate_reason(pagination)[0],
+            "",
+        )
+        self.assertEqual(
+            state.page_links[pagination]["navigation_kind"],
+            "pagination",
+        )
+
+        cached = state.cache_fetch_outcome(
+            target,
+            outcome="success",
+            final_url=target,
+            renderer="static",
+            content_chars=125,
+        )
+        hit = state.record_cache_hit(target)
+        self.assertEqual(cached["outcome"], "success")
+        self.assertTrue(hit["cache_hit"])
+        self.assertEqual(state.fetch_cache_hits, 1)
+
+    def test_research_queue_keeps_relevant_title_variants(self) -> None:
+        state = WebResearchState(
+            goal='找一篇最早报道“大结果”这个说法的原始文章',
+            limits=AgentLimits(fetch_domain_interval_seconds=0),
+        )
+        article = "https://example.com/xin-cange-result"
+        unrelated = "https://example.com/unrelated"
+        state.observe_search_results(
+            [
+                {
+                    "title": "信参哥，没“结果”",
+                    "snippet": "一手采访回顾“拿大结果”说法的传播过程",
+                    "url": article,
+                },
+                {
+                    "title": "某地天气结果公告",
+                    "snippet": "与本主题无关的普通天气信息",
+                    "url": unrelated,
+                },
+            ],
+            query='字母榜 参哥 "拿大结果" 采访',
+        )
+
+        self.assertEqual(
+            state.fetch_candidate_reason(article)[0],
+            "",
+        )
+        self.assertIn(
+            "不相关",
+            state.fetch_candidate_reason(unrelated)[0],
+        )
+
+    def test_batch_fetches_related_urls_in_parallel_and_isolates_failure(
+        self,
+    ) -> None:
+        first = "https://first.example/report"
+        second = "https://second.example/report"
+        unrelated = "https://official.example/other-report"
+        barrier = threading.Barrier(2)
+
+        def fetch(url, max_chars):
+            del max_chars
+            barrier.wait(timeout=3)
+            if url == second:
+                return None, "TimeoutError: timed out"
+            return _fetch_response(url), ""
+
+        def handler(call_number, messages, tools):
+            del messages, tools
+            if call_number == 1:
+                return _completion(
+                    _tool_call(
+                        "search-1",
+                        "web_search",
+                        {"query": "AlphaRecord latest report"},
+                    )
+                )
+            if call_number == 2:
+                return _completion(
+                    _tool_call(
+                        "fetch-first",
+                        "web_fetch",
+                        {"url": first},
+                    ),
+                    _tool_call(
+                        "fetch-second",
+                        "web_fetch",
+                        {"url": second},
+                    ),
+                    _tool_call(
+                        "fetch-unrelated",
+                        "web_fetch",
+                        {"url": unrelated},
+                    ),
+                )
+            return _completion(
+                content=(
+                    "已并行尝试相关来源；第一个读取成功，第二个超时。"
+                    f"来源：{first}"
+                )
+            )
+
+        def search(query, max_results):
+            del query, max_results
+            return _search_response(
+                [first, second, unrelated],
+                authority_tiers={
+                    first: "official",
+                    unrelated: "official",
+                },
+                titles_by_url={
+                    first: "@AlphaRecord official report",
+                    second: "@AlphaRecord independent report",
+                    unrelated: "Unrelated official archive",
+                },
+            )
+
+        result, llm, _events, search_mock, fetch_mock = self._run(
+            handler,
+            user_text="查找 @AlphaRecord 的最新报告",
+            search_side_effect=search,
+            fetch_side_effect=fetch,
+            limits=AgentLimits(
+                max_web_fetches=2,
+                max_parallel_fetches=2,
+                fetch_domain_interval_seconds=0,
+            ),
+        )
+
+        self.assertEqual(search_mock.call_count, 1)
+        self.assertEqual(fetch_mock.call_count, 2)
+        self.assertEqual(llm.calls, 3)
+        fetch_steps = [
+            step
+            for step in result.research_trace
+            if step.get("type") == "web_fetch"
+        ]
+        ready_steps = [step for step in fetch_steps if not step.get("blocked")]
+        self.assertEqual(len(ready_steps), 2)
+        self.assertEqual(
+            {step["outcome"] for step in ready_steps},
+            {"success", "timeout"},
+        )
+        self.assertTrue(
+            all(
+                step["queue_task"]["execution_mode"] == "parallel"
+                and step["queue_task"]["batch_size"] == 3
+                for step in ready_steps
+            )
+        )
+        blocked = [
+            step for step in fetch_steps if step.get("blocked")
+        ]
+        self.assertEqual(blocked[0]["blocked"], "goal_mismatch")
+        self.assertTrue(blocked[0]["queue_blocked"])
+        self.assertIn("第一个读取成功，第二个超时", result.final_text)
+
+    def test_batch_fetch_hard_limit_is_enforced(self) -> None:
+        first = "https://first.example/page"
+        second = "https://second.example/page"
+
+        def handler(call_number, messages, tools):
+            del messages, tools
+            if call_number == 1:
+                return _completion(
+                    _tool_call(
+                        "fetch-first",
+                        "web_fetch",
+                        {"url": first},
+                    ),
+                    _tool_call(
+                        "fetch-second",
+                        "web_fetch",
+                        {"url": second},
+                    ),
+                )
+            return _completion(content="已达到抓取上限并结束。")
+
+        result, llm, _events, _search_mock, fetch_mock = self._run(
+            handler,
+            user_text=f"读取 {first} 和 {second}",
+            search_side_effect=lambda query, max_results: _search_response([]),
+            limits=AgentLimits(
+                max_web_fetches=1,
+                max_parallel_fetches=2,
+                fetch_domain_interval_seconds=0,
+            ),
+        )
+
+        self.assertEqual(fetch_mock.call_count, 1)
+        self.assertEqual(llm.calls, 2)
+        self.assertEqual(result.research_trace[-1]["fetch_calls"], 1)
+        blocked = [
+            step
+            for step in result.research_trace
+            if step.get("type") == "web_fetch" and step.get("blocked")
+        ]
+        self.assertEqual(blocked[0]["blocked"], "max_fetches")
+        self.assertEqual(result.research_trace[-1]["stop_reason"], "max_fetches")
+        self.assertIn("已达到抓取上限", result.final_text)
+
+    def test_fetch_cache_hit_is_recorded_for_duplicate_url(self) -> None:
+        first = "https://first.example/page"
+
+        def handler(call_number, messages, tools):
+            del messages, tools
+            if call_number == 1:
+                return _completion(
+                    _tool_call(
+                        "fetch-first",
+                        "web_fetch",
+                        {"url": first},
+                    )
+                )
+            if call_number == 2:
+                return _completion(
+                    _tool_call(
+                        "fetch-first-again",
+                        "web_fetch",
+                        {
+                            "url": (
+                                "https://first.example/page"
+                                "?utm_source=cache-check"
+                            )
+                        },
+                    )
+                )
+            return _completion(content="已命中本题缓存。")
+
+        result, llm, _events, _search_mock, fetch_mock = self._run(
+            handler,
+            user_text=f"读取 {first}",
+            search_side_effect=lambda query, max_results: _search_response([]),
+            limits=AgentLimits(
+                max_web_fetches=3,
+                fetch_domain_interval_seconds=0,
+            ),
+        )
+
+        self.assertEqual(fetch_mock.call_count, 1)
+        self.assertEqual(llm.calls, 3)
+        self.assertEqual(result.research_trace[-1]["fetch_calls"], 1)
+        self.assertEqual(result.research_trace[-1]["fetch_cache_hits"], 1)
+        blocked = [
+            step
+            for step in result.research_trace
+            if step.get("type") == "web_fetch" and step.get("blocked")
+        ]
+        self.assertEqual(len(blocked), 1)
+        self.assertEqual(blocked[0]["blocked"], "duplicate_url")
+        duplicate = blocked[0]
+        self.assertTrue(duplicate["cache_hit"])
+        self.assertEqual(
+            duplicate["cached_outcome"]["outcome"],
+            "success",
         )
 
     def test_semantically_duplicate_parallel_searches_do_not_consume_budget(
@@ -1551,11 +1911,105 @@ class AdaptiveResearchTests(unittest.TestCase):
         self.assertEqual(fetch_steps[0]["content_chars"], len(body.strip()))
         self.assertTrue(fetch_steps[0]["valid_content"])
 
+    def test_search_limit_in_same_batch_still_allows_fetch_and_answer(self) -> None:
+        def handler(call_number, messages, tools):
+            del messages
+            if call_number == 1:
+                return _completion(
+                    _tool_call(
+                        "search-1",
+                        "web_search",
+                        {"query": "q1"},
+                    ),
+                    _tool_call(
+                        "search-2",
+                        "web_search",
+                        {"query": "q2"},
+                    ),
+                    _tool_call(
+                        "search-3",
+                        "web_search",
+                        {"query": "q3"},
+                    ),
+                    _tool_call(
+                        "fetch-1",
+                        "web_fetch",
+                        {"url": "https://example.com/q1"},
+                    ),
+                )
+            if not tools:
+                return _completion(content="有限回答。")
+            return _completion(
+                content=(
+                    "已读取正文并给出回答。"
+                    "来源：https://example.com/q1"
+                )
+            )
+
+        result, llm, _events, search_mock, fetch_mock = self._run(
+            handler,
+            search_side_effect=lambda query, max_results: _search_response(
+                [f"https://example.com/{query}"]
+            ),
+            limits=AgentLimits(max_web_searches=2),
+            user_text="请搜索资料并读取 https://example.com/q1 的正文",
+        )
+
+        self.assertEqual(search_mock.call_count, 2)
+        self.assertEqual(fetch_mock.call_count, 1)
+        self.assertEqual(llm.calls, 2)
+        self.assertIn("已读取正文", result.final_text)
+        fetch_steps = [
+            step
+            for step in result.research_trace
+            if step.get("type") == "web_fetch"
+        ]
+        self.assertEqual(len(fetch_steps), 1)
+        self.assertEqual(fetch_steps[0]["outcome"], "success")
+        blocked_steps = [
+            step
+            for step in result.research_trace
+            if step.get("blocked") == "max_searches"
+        ]
+        self.assertEqual(len(blocked_steps), 1)
+        self.assertEqual(
+            result.research_trace[-1]["stop_reason"],
+            "model_finished",
+        )
+
+    def test_budget_guidance_prioritizes_fetch_and_marks_search_limit(self) -> None:
+        state = WebResearchState(
+            goal="查找公开资料",
+            limits=AgentLimits(max_web_searches=1),
+        )
+        state.observe_search_results(
+            [
+                {
+                    "title": "资料页",
+                    "url": "https://example.com/source",
+                    "snippet": "资料摘要",
+                }
+            ]
+        )
+        state.register_search("q1")
+        guidance = state.budget_context()["guidance"]
+        self.assertIn("不要连续多次只搜索不抓取", guidance)
+        state.register_search("q2")
+        guidance = state.budget_context()["guidance"]
+        self.assertIn("不能再新增 web_search", guidance)
+
     def test_web_stop_does_not_block_music_search_in_same_completion(self) -> None:
         def handler(call_number, messages, tools):
-            del call_number, messages
+            del messages
             if not tools:
                 return _completion(content="最终回答。")
+            if call_number > 1:
+                return _completion(
+                    content=(
+                        "已读取候选正文并回答。"
+                        "来源：https://example.com/q1"
+                    )
+                )
             return _completion(
                 _tool_call(
                     "search-a",
@@ -1592,7 +2046,7 @@ class AdaptiveResearchTests(unittest.TestCase):
         )
 
         self.assertEqual(search_mock.call_count, 1)
-        self.assertEqual(fetch_mock.call_count, 0)
+        self.assertEqual(fetch_mock.call_count, 1)
         self.assertTrue(
             any(event.kind == EventKind.SEARCH_RESULT for event in events)
         )
@@ -1603,7 +2057,7 @@ class AdaptiveResearchTests(unittest.TestCase):
             if message["role"] == "tool"
         }
         self.assertIn('"blocked": "max_searches"', tool_messages["search-b"])
-        self.assertIn('"blocked": "max_searches"', tool_messages["fetch-c"])
+        self.assertIn('"ok": true', tool_messages["fetch-c"])
         self.assertIn('"ok": true', tool_messages["music-d"])
 
         blocked_steps = [
@@ -1611,10 +2065,11 @@ class AdaptiveResearchTests(unittest.TestCase):
             for step in result.research_trace
             if step.get("blocked") == "max_searches"
         ]
-        self.assertEqual(len(blocked_steps), 2)
+        self.assertEqual(len(blocked_steps), 1)
+        self.assertIn("已读取候选正文", result.final_text)
         self.assertEqual(
             result.research_trace[-1]["stop_reason"],
-            "max_searches",
+            "model_finished",
         )
 
     def test_web_stop_does_not_bypass_cancelled_download_confirmation(self) -> None:

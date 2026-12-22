@@ -1,0 +1,50 @@
+# Deterministic source classification for public web evidence.
+# Lists are domain suffixes; they control weight and labeling, not hard access.
+
+[evidence_sources]
+primary_platforms = [
+  "weibo.com",
+  "weibo.cn",
+  "douyin.com",
+  "iesdouyin.com",
+  "zhihu.com",
+  "xiaohongshu.com",
+  "bilibili.com",
+]
+
+third_party = [
+  "chanmama.com",
+  "feigua.cn",
+  "newrank.cn",
+  "newrank.com",
+]
+
+public_mirrors = [
+  "archive.org",
+  "archive.ph",
+  "archive.today",
+  "webcache.googleusercontent.com",
+]
+
+mirror_path_hints = [
+  "/mirror/",
+  "/backup/",
+  "/cache/",
+]
+
+mirror_title_hints = [
+  "镜像",
+  "备份",
+  "mirror",
+  "backup",
+]
+
+api_path_hints = [
+  "/api/",
+  "/v1/",
+  "/v2/",
+  "/rss",
+  ".json",
+  ".xml",
+  ".rss",
+]

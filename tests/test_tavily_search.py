@@ -91,6 +91,7 @@ def _run_search(
     merged_env = {
         "DEEPSEEK_SEARCH_ENABLED": "false",
         "DEEPSEEK_API_KEY": "",
+        "FIRECRAWL_API_KEY": "",
     }
     merged_env.update(env)
     with (
@@ -261,7 +262,7 @@ class TavilySearchTests(unittest.TestCase):
         self.assertIn("bing", error)
         self.assertEqual(
             set(results.provider_status),
-            {"tavily", "deepseek", "bing"},
+            {"tavily", "deepseek", "bing", "firecrawl"},
         )
 
     def test_429_and_timeout_use_bounded_retry(self) -> None:

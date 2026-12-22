@@ -30,7 +30,7 @@ TuneAgent 要解决两件事：
         v
   MusicToolExecutor
         ├─> NeteaseAdapter / MockNeteaseAdapter
-        ├─> platforms/web_search.py（Tavily + DeepSeek + Bing）
+        ├─> platforms/web_search.py（Tavily + DeepSeek + Bing + 可选 Firecrawl Search）
         ├─> platforms/web_fetch.py（HTTP(S) 正文读取与安全校验）
         └─> RealNeteaseDownloader（可选，Cookie + 用户确认）
         │
@@ -69,7 +69,9 @@ TuneAgent 要解决两件事：
 | `tuneagent/agent/web_intent.py` | 确定性识别实时、新闻、梗、出处、图片/GIF/截图、链接和显式 URL 请求 |
 | `tuneagent/agent/grounding.py` | 从回答提取 URL，核对当前轮和会话历史中的工具 URL（含成功图片证据），并检查无正文证据声明 |
 | `tuneagent/agent/research.py` | 单次请求隔离的 `WebResearchState`、集中安全限额、软预算提示、去重、视觉证据计数和结构化检索轨迹 |
+| `tuneagent/evidence.py` | 确定性来源分级：官方原帖/主页、官方 API/RSS、权威媒体转载、第三方平台、公开镜像和搜索摘要 |
 | `tuneagent/agent/session_view.py` | 与 Rich 无关的 trace 摘要、中文步骤、Markdown 渲染、回答预览和 CLI 会话历史 |
+| `tuneagent/agent/trace_store.py` | 交互式 CLI 最近 10 题 trace 的脱敏、限长与原子轮转落盘 |
 | `tuneagent/agent/llm_client.py` | OpenAI 兼容客户端，默认锁定 `deepseek-flash`，工具调用解析和 `image_url` 视觉请求 |
 | `tuneagent/agent/tool_executor.py` | 工具定义、参数校验、音乐搜索/网页搜索/正文抓取/图片理解/下载执行 |
 | `tuneagent/agent/events.py` | 与展示层无关的事件对象（文本、工具开始/结束、错误等） |
@@ -78,8 +80,10 @@ TuneAgent 要解决两件事：
 | `tuneagent/platforms/netease.py` | 网易云公开搜索接口适配 |
 | `tuneagent/platforms/mock.py` | 本地 fixture 适配器，供离线演示和测试 |
 | `tuneagent/platforms/real_download.py` | 账号标准音质权限检测、受控下载、原子写入、SHA-256 清单 |
-| `tuneagent/platforms/web_search.py` | 并发融合 Tavily、DeepSeek Search 与 Bing；规范化 URL、去重并标注来源和 Provider 状态 |
-| `tuneagent/platforms/web_fetch.py` | 抓取公开网页，校验 URL/DNS/重定向，提取正文、元数据和媒体候选；支持可选 Playwright |
+| `tuneagent/platforms/web_search.py` | 并发融合 Tavily、DeepSeek Search、Bing 与可选 Firecrawl Search；规范化 URL、去重并标注来源和 Provider 状态 |
+| `tuneagent/platforms/web_fetch.py` | 抓取公开网页，校验 URL/DNS/重定向，提取正文、元数据和媒体候选；按 HTML 上下文识别头像/装饰图片并置后；支持可选 Playwright |
+| `tuneagent/platforms/web_auth.py` | 从白名单环境变量读取只读平台 Cookie，按 HTTPS 域名限制发送并在重定向时清除跨域 Cookie |
+| `tuneagent/platforms/firecrawl_fetch.py` | Firecrawl 配置与密钥管理：可选 Search API 搜索源（随 Key 默认启用）及默认关闭的公开网页 scrape 后备；封装有界请求、状态解析与凭据脱敏 |
 | `tuneagent/cleaning/models.py` | 平台无关的 `Song` 模型 |
 | `tuneagent/cleaning/pipeline.py` | 去重、免费/VIP/付费统计、all/free/playable 筛选和清洗报告 |
 | `tuneagent/collector/chart.py` | 网易云榜单抓取与解析 |
@@ -119,27 +123,40 @@ TuneAgent 要解决两件事：
 需要实时公开资料时，Agent 使用标准 OpenAI 工具调用完成两段式链路：
 
 1. 有可用 Key 时，`web_search(query, max_results)` 并行查询 Tavily Search、
-   DeepSeek 独立 Search API 和 Bing RSS。缺少某个 Key 或配置为 `false`
-   时跳过该 Provider，并在 `provider_status` 中标记 `disabled`。
+   DeepSeek Search、Bing RSS 和可选的 Firecrawl Search。缺少某个 Key 或
+   配置为 `false` 时跳过该 Provider，并在 `provider_status` 中标记
+   `disabled`；Firecrawl 搜索在 `FIRECRAWL_API_KEY` 非空且
+   `FIRECRAWL_SEARCH_ENABLED` 未显式禁用时启用，Harness 中沿用运行时
+   Firecrawl 配置上下文。
 2. DeepSeek Search 使用 `POST https://api.deepseek.com/v1/tools/search`，
    复用 `DEEPSEEK_API_KEY`，请求显式设置 `need_content=false`；映射
    `title/url/snippet/summary/date`，并保留 `rerank_score/authority` 作为
    Provider 内可选元数据。网页正文仍只由 `web_fetch` 读取。
-3. 各后端有独立超时和有限重试。Tavily 的 401/400/432/433、DeepSeek 的
-   401/402/400/403 属于不可重试错误；429、408、5xx 和网络超时做有限重试。
+3. Firecrawl 搜索使用 `POST https://api.firecrawl.dev/v2/search`，请求只含
+   `query`、`limit` 和 `sources=["web"]`，不请求 `scrapeOptions` 正文，也不
+   发送平台 Cookie；映射 `data.web` 或 `data` 数组中的
+   `title/url/description/date`，摘要按现有规则清洗和限长。搜索源与公开页面
+   scrape 后备相互独立，后者仍只由 `TUNEAGENT_FIRECRAWL_FALLBACK=true` 和
+   `FIRECRAWL_API_KEY` 条件触发。
+4. 各后端有独立超时和有限重试。Tavily 的 401/400/432/433、DeepSeek 的
+   401/402/400/403、Firecrawl 搜索的 401/403/402/400/404/413/422 属于不可
+   重试错误；429 和 5xx 做有限重试；Firecrawl 搜索超时不重试。超时约 8 秒，
+   单个后端失败只记录 `provider_status`，不阻断其他后端。
    `provider_status` 区分 `success`、`empty`、`disabled`、`error`，错误再带
-   `error_type`（`auth`、`quota`、`rate_limited`、`timeout`、`network` 等）。
-4. 结果 URL 统一协议与主机大小写、默认端口、末尾斜杠，移除常见跟踪参数，
+   `error_type`（`auth`、`quota`、`rate_limited`、`timeout`、`network` 等）；
+   禁用原因区分 `missing_api_key` 与 `disabled_by_config`。
+5. 结果 URL 统一协议与主机大小写、默认端口、末尾斜杠，移除常见跟踪参数，
    再按 URL 去重；Tavily 按其自身 score 排序，DeepSeek 按其自身
-   `rerank_score` 排序，Bing 保持原有顺序。不同 Provider 的分数不互相比较。
-5. 使用 Reciprocal Rank Fusion 合并三源排名：每条结果记录
+   `rerank_score` 排序，Bing 保持原有顺序，Firecrawl 保持返回顺序。不同
+   Provider 的分数不互相比较。
+6. 使用 Reciprocal Rank Fusion 合并多源排名：每条结果记录
    `provider_ranks` 和 `fusion_score`，同一 URL 的其他来源记录在 `sources`；
    时效、权威来源和域名软上限再参与最终排序。未知域名保持中性，不为任何
    Provider 保留固定优先槽位。
-6. 模型获得标题、URL、摘要、发布时间和来源，需要正文依据时选 URL 调用
+7. 模型获得标题、URL、摘要、发布时间和来源，需要正文依据时选 URL 调用
    `web_fetch(url, max_chars)`。
-7. 抓取工具校验地址和 DNS 后发出 HTTP(S) 请求，提取页面标题和可见正文。
-8. 结构化正文以 `tool` 消息回传模型，模型据此回答并保留来源链接。
+8. 抓取工具校验地址和 DNS 后发出 HTTP(S) 请求，提取页面标题和可见正文。
+9. 结构化正文以 `tool` 消息回传模型，模型据此回答并保留来源链接。
 
 ### 检索意图门与答案 grounding
 
@@ -161,7 +178,10 @@ TuneAgent 要解决两件事：
 不阻止调用。每次 Web 工具结果都会附带 `research` 状态：已调用次数、有效
 正文数、唯一来源数、连续无新增证据次数、关键来源、搜索/抓取结果分类、
 目标日期是否出现、剩余时间和剩余工具轮次，以及要求模型评估“证据是否
-足够、还缺什么、下一次调用预期带来什么新信息”的提示。
+足够、还缺什么、下一次调用预期带来什么新信息”的提示。搜索得到候选来源
+但尚未抓取时，`research` 会提示先对最相关的原帖、官方页或第三方资料页
+调用 `web_fetch`，避免连续只搜索不抓取；搜索上限耗尽后提示改用已有候选
+URL 抓取或读取图片。
 
 goal 命名实体锚点相关性门控位于关键来源识别最前面，对
 `official/trusted`、`site_match`、`document`、`official_text` 全部入口生效；
@@ -177,8 +197,114 @@ goal 命名实体锚点相关性门控位于关键来源识别最前面，对
 - 相同规范化查询不重复请求；已成功读取的规范化 URL 不重复抓取，关键来源
   失败在重试上限内除外；
 - 连续两次搜索/正文读取没有新增唯一 URL、来源集合变化或有效正文；
-- 搜索/抓取/轮次/时间安全上限；
+- 搜索/抓取/轮次/时间安全上限；其中搜索次数达到上限时只阻止新的
+  `web_search`，同批次中已请求的 `web_fetch`/`inspect_image` 仍可执行；
+  若该批次没有实际抓取或图片读取动作，则以 `max_searches` 收尾，避免只
+  重复搜索造成无效循环；抓取上限和时间上限保持原有停止语义；
 - 模型主动结束检索并回答。
+
+### 受控研究队列
+
+`WebResearchState` 在单题内保存研究任务、来源与相关性信息：
+
+- 用户消息、搜索结果和已读公开页面返回的真实 `<a>` 链接进入已发现集合；
+  页面链接放在既有 `metadata.page_links` 中，并区分为分页、归档、日期导航
+  或普通引用。系统不根据猜测枚举或批量生成站内 URL；
+- 搜索来源在登记时使用 goal 命名实体锚点判断相关性；已知但无关的
+  `official/trusted`、document 或 PDF 候选不会进入队列，也不会占用
+  `max_web_fetches`。用户直接提供的 URL 保留最高优先级，显式单条
+  `web_fetch` 继续兼容既有入口；
+- 同一 assistant 消息中的连续 `web_fetch` 调用由一个确定性批次调度，最多
+  并发 `max_parallel_fetches=3` 个任务。每个任务先做规范化 URL 去重、
+  goal 相关性筛选、预算与关键来源预留检查；
+- 同一域名使用独立锁和 `fetch_domain_interval_seconds=0.25` 限速，不同
+  域名可并行；静态抓取、Playwright、媒体 HEAD 与 Firecrawl 都受本轮总
+  deadline 约束，不会因并行获得额外时间；
+- 每题独立缓存只保存状态、最终 URL、renderer、字符数和错误等结构摘要，
+  不保存正文。规范化后相同的 URL 后续调用记录为缓存命中，不重复请求；
+  关键来源重试仍受既有 `max_key_source_fetch_attempts` 限制；
+- 每个执行任务在 trace 中记录 URL、搜索来源、证据等级、登录态/匿名状态、
+  传输方式、正文状态、证据摘要、图片候选、分页/归档链接和失败原因。
+  并行只减少等待时间，不增加 LLM 调用，也不引入会自行扩张任务的
+  LLM 子 Agent 或新的 Harness 工具。
+
+### 公开正文抓取后备
+
+`web_fetch` 的固定顺序为：静态 HTTP 抓取 → 适用的 Playwright 渲染 →
+可选 Firecrawl 后备。静态或 Playwright 已取得可读正文时不会调用
+Firecrawl；只有静态/渲染失败、正文为空或明确检测到 JS 空壳时才进入后备。
+Firecrawl 默认关闭，必须同时设置
+`TUNEAGENT_FIRECRAWL_FALLBACK=true` 和 `FIRECRAWL_API_KEY` 才会启用；
+搜索源与这个 scrape 后备独立，见上文。
+
+Firecrawl 只接收当前目标公开 URL，不扩展页面，不接收或发送 Harness
+临时模型 key，也不接收平台登录态 Cookie。Harness 显式构造只含 Firecrawl
+开关与 API key 的运行上下文；平台代理凭据只用于本机传输层，不进入
+Firecrawl 请求头或请求体。请求具备超时、响应字节上限、HTTP 状态校验与
+脱敏错误；Firecrawl 返回的 `final_url` 仍须通过统一 URL/DNS/私网校验：
+
+- 对外结果保持既有 `ok/url/final_url/title/content/truncated/content_type/
+  renderer/metadata/assets/verified_asset_urls/artifact` 字段，后备成功时
+  `renderer="firecrawl"`；
+- `metadata` 保留主抓取 renderer/错误和
+  `firecrawl_fallback=success`；后备失败时工具错误同时保留主路径与
+  Firecrawl 路径诊断，不把 403 或空正文伪造成成功；
+- 后备属于同一目标 URL 的一次 `web_fetch`，不绕过 `max_web_fetches`、
+  工具轮次、单域名限速或本轮 deadline，也不增加模型调用次数；
+- 401、重定向到登录页、密码表单或明确的“登录后查看”页面返回访问权限
+  边界；若已配置对应平台的只读 Cookie，会先按域限制携带再判断，仍遇到
+  登录墙时不调用 Firecrawl、不增加 Cookie，也不继续尝试绕过。
+
+工具结果、trace 与 Harness `hb_result` 对 Firecrawl key、平台 Cookie、
+Harness 临时 key、Authorization 头、代理 userinfo 和敏感查询参数执行
+脱敏；错误和 trace 不会保存这些值。
+
+### 只读登录态与多源证据分级
+
+登录态不是默认开启，也不通过额外提问或开关触发：`WEIBO_COOKIE`、
+`DOUYIN_COOKIE`、`ZHIHU_COOKIE`、`XIAOHONGSHU_COOKIE` 任一非空时，
+对应平台配置自动启用。环境值必须是完整 Cookie 请求头；控制字符、缺少
+名称/值或格式错误的配置会被忽略。`WEIBO_COOKIE` 仅覆盖 `weibo.com` /
+`weibo.cn`，`DOUYIN_COOKIE` 覆盖 `douyin.com` / `iesdouyin.com`，其他
+平台同理。Cookie 只在 HTTPS 且目标主机命中允许域名时发送；每次重定向
+都会清除旧 Cookie，并按新目标重新判断。Playwright 通过域名作用域写入
+Cookie，不设置全局 `extra_http_headers`。
+
+这些 Cookie 只用于只读 GET/HEAD/页面渲染，不用于发帖、关注、点赞、私信
+或修改账号状态。它们不得发送给 Firecrawl、搜索 Provider 或其他第三方；
+CLI 从不打印 Cookie 值，Harness 只将白名单变量绑定到单次运行上下文。
+`fetch_image_safe` 可从已发现候选的来源页继承证据分类，并把该来源页作为
+受控 `Referer`；若图片仍返回 401/403，则明确记录访问边界，不伪造来源或
+循环绕过。
+
+每个工具结果与 trace 都使用正交审计字段，避免把来源等级、访问方式和
+抓取传输混成一个开关：
+
+- `source_class/source_tier/source_label`：官方主页/原帖（1）、官方公开
+  API/RSS（2）、权威媒体转载（3）、第三方数据平台或其他第三方公开来源
+  （4）、公开镜像/备份（5）、搜索摘要（6）；
+- `access_mode`：`anonymous` 或 `authenticated`。后者只表示实际携带了
+  匹配域名的配置 Cookie，不保证服务端接受；`auth_profile` 记录平台名，
+  不记录 Cookie；
+- `transport`：`static`、`playwright` 或 `firecrawl`。Firecrawl 结果始终
+  为 `access_mode=anonymous`，不会继承平台 Cookie。
+
+来源等级是模型综合判断的权重而不是抓取开关。搜索摘要只作线索，不进入
+有效正文计数；第三方平台和公开镜像可被读取并作为候选，但必须保留等级
+标注、不得冒充官方主页字段。系统提示、最终整理指令、确定性候选修正和
+来源清单统一要求：官方来源与第三方或镜像冲突时列出双方的值、来源和
+差异，不静默择一；只有第三方来源时，第一句给出候选值，第二句明确
+“第三方标注，非官方主页直接读取”。客户端最终结果在模型遗漏时还会追加
+按等级排序的来源分级说明。
+
+榜单类问题还执行目标月份一致性门控：先读取榜单帖标题和正文前部自称的
+月份（如「10月互动榜单」「11月互动榜单来啦」「2026年9月粉丝互动榜」，
+支持中文数字和常见变体），与目标年月比较；没有月份声明时才回退到现有
+日期字符串判断，发布时间中的目标月份不能覆盖明确声明。相邻或错误月份
+榜单帖的配图不会进入 `ranking_post_image` 视觉证据链，其 origin 的
+`period_match=false` 并返回 `period_mismatch` 诊断；匹配目标月份且正文
+缺少名单的榜单帖会保留一个现有工具轮次，优先 `inspect_image`，防止继续
+消耗搜索额度。该限制不增加模型调用次数，也不改变 Harness 总预算。
 
 分页、历史/归档页和日期导航会单独标记，不累计连续无新增证据。搜索正常
 返回但无结果、搜索请求失败、已有来源但抓取失败/正文为空分别记录；抓取
@@ -233,10 +359,20 @@ goal 命名实体锚点相关性门控位于关键来源识别最前面，对
 - 限制重定向次数、请求超时、响应字节数和最终正文长度；
 - 接受文本、HTML、JSON、XML 和常见图片/视频媒体；不把 PDF 或未知二进制当作正文；
 - 用标准库 `HTMLParser` 去除 `script/style/noscript`，不执行网页中的命令；
-- 提取 OpenGraph、JSON-LD、懒加载图片和视频候选；
+- 提取 OpenGraph、JSON-LD、懒加载图片和视频候选；HTML 解析保留标签
+  class/id/role/aria-label 上下文栈，头像、用户资料图、图标、logo、徽章、
+  sprite、emoji、favicon、二维码等上下文图片以及 JSON-LD 中
+  Person/Organization/ProfilePage 的图片标记为 `decorative`；内容图在
+  截断 `MAX_ASSETS` 前排在装饰图之前，装饰图不会进入榜单图片候选，也不会
+  获得 `inspect_image` 预算；用户明确提供的图片仍按既有规则允许读取；
 - 媒体查询可对最多 3 个候选执行 HEAD，非媒体查询不做额外验证；
 - 默认静态抓取；安装可选 Playwright 后可渲染检测到的 SPA 空壳；
-- 不做登录、Cookie 注入或私有资源访问。
+- 默认匿名；配置对应平台的 `WEIBO_COOKIE`、`DOUYIN_COOKIE`、
+  `ZHIHU_COOKIE` 或 `XIAOHONGSHU_COOKIE` 后，自动以只读登录态访问允许的
+  HTTPS 域名；跨域重定向会清除 Cookie，媒体 CDN 不会自动继承平台 Cookie；
+- 可选 Firecrawl 后备只用于公开页面，默认关闭；静态与 Playwright 成功后不调用；
+- 不执行写操作，不绕过验证码、付费墙或超出用户配置登录态明确允许的范围；
+  登录墙或访问拒绝会作为能力边界返回。
 
 ### 检索过程事件
 
@@ -248,7 +384,12 @@ CLI 默认实时显示一行一个紧凑检索步骤和完成摘要，`/trace` �
 完整轨迹，`/trace <n>` 只展开指定步骤，
 `/history` 显示当前进程内最近 15 组问答。回答预览优先取第一个自然句，
 仅在首个自然句超过 60 字时截断。CLI 使用 `session_view.py` 的 trace 摘要和
-Markdown 渲染，不复制检索策略。
+Markdown 渲染，不复制检索策略。交互式 CLI 在带检索的成功问答后还会通过
+`trace_store.py` 将 `timestamp`、`question`、`final_answer` 和脱敏后的
+`research_trace` 原子写入 `data/traces/recent_turns.jsonl`，只保留最近 10
+条记录；写入前对 API key、平台 Cookie 等敏感值脱敏并限制问题/回答长度，
+损坏行会被忽略，写入失败只给出简短提示而不中断当前回答。`/trace` 仍显示
+当前进程内最近一次完整 trace 与单步详情。
 
 ## 6. 24 小时采集的数据流
 
@@ -293,7 +434,7 @@ Markdown 渲染，不复制检索策略。
 | Agent Loop | `AgentEngine` | 多轮模型/工具循环 |
 | LLM Provider | `LLMClient` | 默认锁定 `deepseek-flash` |
 | Tool Registry | `MusicToolExecutor` | `search_music`、`check_song_access`、`web_search`、`web_fetch`、`download_song` |
-| Web Provider | `platforms/web_search.py`、`platforms/web_fetch.py` | Tavily + DeepSeek + Bing 融合搜索与 HTTP(S) 正文读取 |
+| Web Provider | `platforms/web_search.py`、`platforms/web_fetch.py` | Tavily + DeepSeek + Bing + 可选 Firecrawl Search 融合搜索与 HTTP(S) 正文读取 |
 | 平台适配 | `platforms/netease.py` | 网易云公开搜索 |
 | 清洗 | `cleaning/pipeline.py` | 去重、收费分类、all/free/playable 筛选、排序回退 |
 | Bundle / Profile | `run.sh` / `run.bat` / `scripts` | 简化为脚本入口 |
@@ -305,20 +446,23 @@ TS 骨架中的 `apps/cli` 保留了一个可选桥接壳，可以转调 Python 
 测试目标是把网络和模型 API 都隔离掉：
 
 - `tests/test_agent_engine.py`：工具循环、搜索→抓取→回答、模型失败、离线回退、事件；
-- `tests/test_adaptive_web_research.py`：自适应继续/停止、并行调用去重、连续无新增、搜索/抓取/时间上限、最终整理只调用一次、摘要兜底；
+- `tests/test_adaptive_web_research.py`：自适应继续/停止、受控研究队列并行/限速/缓存、并行调用去重、连续无新增、搜索/抓取/时间上限、最终整理只调用一次、摘要兜底；
+- `tests/test_public_research_flows.py`：本地 HTTP fixture 覆盖动态表格、真实分页链接、榜单配图、无关权威源、公开镜像冲突、Firecrawl 403 后备/失败、逐点视觉和登录边界；
+- `tests/test_web_auth_evidence.py`：环境 Cookie 自动启用、HTTPS 域名作用域、重定向清除、Playwright 域限定 Cookie、认证边界、Firecrawl Cookie 隔离、图片 Referer、来源分级、官方/第三方冲突、月份门控和飞瓜候选不误跳过；
 - `tests/test_deepseek_search.py`：DeepSeek Search 字段映射、`need_content=false`、空结果、401/402/403/429/超时/网络、无 Key 与禁用、Provider 优先级；
-- `tests/test_web_search_fusion.py`：三 Provider 并发、URL 去重、来源标注、单源降级和全部失败；
+- `tests/test_web_search_fusion.py`：四 Provider（含 Firecrawl Search）并发、URL 去重、来源标注、单源降级、全部失败、运行时上下文继承和脱敏；
 - `tests/test_cleaning_pipeline.py`：去重、收费分类、免费筛选、排序回退；
 - `tests/test_music_permissions.py`：收费标签、playable 权限场景、权限工具和多首下载；
 - `tests/test_collector.py`：榜单解析、清洗指标、SQLite、增量对比、重试、调度；
 - `tests/test_netease_adapter.py` / `test_mock_adapter.py`：平台适配；
 - `tests/test_real_download.py`：Cookie、下载边界、原子写入；
 - `tests/test_web_search.py`：Bing RSS 解析和链接校验；
-- `tests/test_web_fetch.py`：标题/正文提取、脚本剔除、截断、HTTP/JSON 错误、协议和私网防护；
+- `tests/test_web_fetch.py`：标题/正文提取、脚本剔除、截断、HTTP/JSON 错误、协议和私网防护、头像上下文识别与装饰图排序、Firecrawl 搜索开关与抓取后备/预算/脱敏；
 - `tests/test_session_view.py`：trace 摘要、中文步骤、Markdown 转义/链接校验、回答预览、历史顺序与截断；
+- `tests/test_trace_store.py`：最近 10 条轮转、损坏行容错、密钥/Cookie 脱敏、字段截断、空 trace 忽略与原子替换失败清理；
 - `tests/test_fuzzy_research.py`：模糊查询提示字段和“不写死具体梗答案”；
 - `tests/test_harness.py`：跑分参数、文件沙箱、trace、结果块和 Key 脱敏；
-- `tests/test_interactive_cli.py`：命令、帮助、Cookie 隐藏输入和本地命令清理。
+- `tests/test_interactive_cli.py`：命令、帮助、Cookie 隐藏输入、trace 落盘调用与失败容错和本地命令清理。
 
 运行：
 
@@ -326,19 +470,20 @@ TS 骨架中的 `apps/cli` 保留了一个可选桥接壳，可以转调 Python 
 python -m pytest -q
 ```
 
-当前 227 个测试通过，全部使用本地 fixtures、Fake HTTP 响应、Mock 适配器、Fake 数据源和临时 SQLite。
+当前 353 个测试、126 个 subtests 通过，全部使用本地 fixtures、本地 HTTP
+fixture、Fake HTTP 响应、Mock 适配器、Fake 数据源和临时 SQLite。
 
 ## 10. 设计取舍与限制
 
 - **只接入网易云一个平台**：课程项目优先做深一条链路，而不是铺很多平台。
 - **检索不是长期学习**：`WebResearchState` 只服务当前用户请求，模型看到的是本轮工具状态和软预算提示；系统不声称模型拥有跨会话经验。
-- **Provider 固定为三种**：当前为 Tavily、DeepSeek Search、Bing RSS。DuckDuckGo 已作为历史 Provider 移除；DeepSeek Search 独立 API 成功且有结果时可能计费，不宣称免费。
+- **搜索 Provider 为可配置多源**：当前为 Tavily、DeepSeek Search、Bing RSS 与可选 Firecrawl Search（有 Key 且未显式禁用时启用）。DuckDuckGo 已作为历史 Provider 移除；Tavily 和 DeepSeek Search 独立 API 成功且有结果时可能计费，不宣称免费；Firecrawl 搜索仅在配置 Key 后发起请求。
 - **公开接口可能变化**：采集器有超时、重试和退避，但不能保证接口永远可用；失败会保留上一轮成功快照。
 - **UI 只演示 Mock 数据**：真实搜索和下载以交互式 CLI 为主，避免在浏览器里暴露 Cookie 或下载权限。
 - **抓取不执行 JavaScript**：只面向公开静态页面，复杂客户端渲染页面可能只能得到空正文或有限正文；工具会如实返回空正文。
 - **下载只支持标准音质 MP3**：不做 VIP/版权绕过，不做批量下载。
 - **采集器只存元数据**：不下载音频；原始 JSON 约 330 KB/轮，长期运行时可按文档清理旧原始数据。
-- **对话状态在进程内**：CLI 只持久化输入历史，退出后不保留完整会话；采集数据则持久化在 SQLite。
+- **对话状态在进程内**：CLI 持久化输入历史和最近 10 条脱敏检索 trace（`data/traces/recent_turns.jsonl`），更早的完整会话不保留；采集数据则持久化在 SQLite。
 - **排序指标有回退**：网易云公开接口不提供播放/点赞/收藏量，相关排序使用歌曲 ID 降序，并在报告中明确说明，不假装是真实热度。
 - **TS 骨架不是生产代码**：它用于说明初始架构，当前主流程不需要 Node/pnpm。
 

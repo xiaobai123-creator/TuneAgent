@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import io
+import json
 import os
 import socket
 import unittest
@@ -13,6 +14,16 @@ from urllib.request import Request
 from unittest.mock import Mock
 
 from tuneagent.agent.tool_executor import MusicToolExecutor, TOOL_DEFINITIONS
+from tuneagent.platforms import firecrawl_fetch
+from tuneagent.platforms.firecrawl_fetch import (
+    FIRECRAWL_MAX_RESPONSE_BYTES,
+    FirecrawlConfig,
+    firecrawl_runtime_context,
+    firecrawl_public_status,
+    firecrawl_search_status,
+    load_firecrawl_config,
+    redact_sensitive_text,
+)
 from tuneagent.platforms.web_fetch import (
     MAX_CONTENT_CHARS,
     MAX_REDIRECTS,
@@ -330,6 +341,110 @@ class WebFetchTests(unittest.TestCase):
         self.assertEqual(
             len({asset["url"] for asset in result["assets"]}),
             20,
+        )
+
+    def test_decorative_context_avatar_is_ranked_after_content_images(
+        self,
+    ) -> None:
+        avatars = "".join(
+            (
+                '<span class="user-avatar-wrap">'
+                f'<img src="/u/opaque-{index}.jpg">'
+                "</span>"
+            )
+            for index in range(18)
+        )
+        content = "".join(
+            f'<img src="/content/chart-{index}.png">'
+            for index in range(4)
+        )
+        payload = (
+            "<html><body>"
+            '<div class="profile-header">'
+            + avatars
+            + "</div>"
+            + "<article>加粗榜单正文<br>"
+            + content
+            + "</article></body></html>"
+        ).encode("utf-8")
+        response = FakeResponse(payload)
+        with (
+            patch("tuneagent.platforms.web_fetch._validate_remote_url"),
+            patch(
+                "tuneagent.platforms.web_fetch._open_url",
+                return_value=response,
+            ),
+        ):
+            result, error = fetch_web_safe("https://example.com/profile")
+
+        self.assertEqual(error, "")
+        assert result is not None
+        assets = result["assets"]
+        self.assertEqual(len(assets), 20)
+        urls = [asset["url"] for asset in assets]
+        for index in range(4):
+            self.assertIn(
+                f"https://example.com/content/chart-{index}.png",
+                urls,
+            )
+            self.assertLess(
+                urls.index(
+                    f"https://example.com/content/chart-{index}.png"
+                ),
+                4,
+            )
+        decorative = [
+            asset
+            for asset in assets
+            if asset["url"].startswith("https://example.com/u/")
+        ]
+        self.assertTrue(decorative)
+        self.assertTrue(all(asset["decorative"] for asset in decorative))
+        content_assets = [
+            asset
+            for asset in assets
+            if "/content/" in asset["url"]
+        ]
+        self.assertTrue(
+            all(not asset["decorative"] for asset in content_assets)
+        )
+
+    def test_json_ld_profile_images_are_marked_decorative(self) -> None:
+        payload = b"""
+        <html><head>
+          <script type="application/ld+json">
+            {"@graph":[
+              {"@type":"Article","image":"/article.jpg"},
+              {"@type":"Person","image":"/person.jpg"},
+              {"@type":"Organization","logo":"/org-logo.png"}
+            ]}
+          </script>
+        </head><body><article>JSON-LD page body</article></body></html>
+        """
+        response = FakeResponse(payload)
+        with (
+            patch("tuneagent.platforms.web_fetch._validate_remote_url"),
+            patch(
+                "tuneagent.platforms.web_fetch._open_url",
+                return_value=response,
+            ),
+        ):
+            result, error = fetch_web_safe("https://example.com/ld")
+
+        self.assertEqual(error, "")
+        assert result is not None
+        by_url = {
+            asset["url"]: asset
+            for asset in result["assets"]
+        }
+        self.assertFalse(
+            by_url["https://example.com/article.jpg"]["decorative"]
+        )
+        self.assertTrue(
+            by_url["https://example.com/person.jpg"]["decorative"]
+        )
+        self.assertTrue(
+            by_url["https://example.com/org-logo.png"]["decorative"]
         )
 
     def test_auto_head_only_runs_for_media_intent_and_limits_three(self) -> None:
@@ -889,6 +1004,449 @@ class WebFetchTests(unittest.TestCase):
                 {},
                 "/next",
             )
+
+    def test_firecrawl_requires_key_and_explicit_true_switch(self) -> None:
+        cases = (
+            ({"api_key": "fc-secret-key", "fallback_enabled": False}, False),
+            ({"api_key": "", "fallback_enabled": True}, False),
+            ({"api_key": "fc-secret-key", "fallback_enabled": True}, True),
+        )
+        for values, expected in cases:
+            with self.subTest(expected=expected):
+                config = FirecrawlConfig(**values)
+                with firecrawl_runtime_context(config):
+                    status = firecrawl_public_status()
+                self.assertEqual(status["enabled"], expected)
+                self.assertNotIn("fc-secret-key", repr(config))
+
+    def test_firecrawl_search_defaults_on_with_key_and_can_be_disabled(
+        self,
+    ) -> None:
+        base_env = {
+            "FIRECRAWL_API_KEY": "",
+            "TUNEAGENT_FIRECRAWL_FALLBACK": "",
+            "FIRECRAWL_SEARCH_ENABLED": "",
+        }
+        with patch.dict(os.environ, base_env, clear=False):
+            status = firecrawl_search_status()
+            config = load_firecrawl_config()
+        self.assertFalse(status["enabled"])
+        self.assertEqual(status["error_type"], "missing_api_key")
+        self.assertTrue(config.search_enabled)
+        self.assertFalse(config.fallback_enabled)
+
+        with patch.dict(
+            os.environ,
+            {
+                "FIRECRAWL_API_KEY": "fc-search-key",
+                "TUNEAGENT_FIRECRAWL_FALLBACK": "false",
+                "FIRECRAWL_SEARCH_ENABLED": "true",
+            },
+            clear=False,
+        ):
+            status = firecrawl_search_status()
+            config = load_firecrawl_config()
+        self.assertTrue(status["enabled"])
+        self.assertEqual(status["reason"], "")
+        self.assertTrue(config.search_enabled)
+        self.assertFalse(config.fallback_enabled)
+
+        with patch.dict(
+            os.environ,
+            {
+                "FIRECRAWL_API_KEY": "fc-search-key",
+                "FIRECRAWL_SEARCH_ENABLED": "false",
+            },
+            clear=False,
+        ):
+            status = firecrawl_search_status()
+            config = load_firecrawl_config()
+        self.assertFalse(status["enabled"])
+        self.assertEqual(status["error_type"], "disabled_by_config")
+        self.assertFalse(config.search_enabled)
+
+        runtime = FirecrawlConfig(
+            api_key="fc-search-key",
+            fallback_enabled=False,
+            search_enabled=True,
+        )
+        with firecrawl_runtime_context(runtime):
+            status = firecrawl_search_status()
+        self.assertTrue(status["enabled"])
+
+    def test_firecrawl_is_not_called_when_static_fetch_succeeds(self) -> None:
+        response = FakeResponse(
+            b"<html><body><article>Visible static body</article></body></html>"
+        )
+        config = FirecrawlConfig(
+            api_key="fc-secret-key",
+            fallback_enabled=True,
+        )
+        with (
+            firecrawl_runtime_context(config),
+            patch("tuneagent.platforms.web_fetch._validate_remote_url"),
+            patch(
+                "tuneagent.platforms.web_fetch._open_url",
+                return_value=response,
+            ),
+            patch(
+                "tuneagent.platforms.web_fetch.fetch_firecrawl_public"
+            ) as fallback_mock,
+        ):
+            result, error = fetch_web_safe("https://example.com/static")
+
+        self.assertEqual(error, "")
+        assert result is not None
+        self.assertEqual(result["renderer"], "static")
+        fallback_mock.assert_not_called()
+
+    def test_firecrawl_is_not_called_without_opt_in(self) -> None:
+        response = FakeResponse(b"<html><body></body></html>")
+        for config in (
+            FirecrawlConfig(
+                api_key="fc-secret-key",
+                fallback_enabled=False,
+            ),
+            FirecrawlConfig(api_key="", fallback_enabled=True),
+        ):
+            with self.subTest(config=config.fallback_enabled):
+                with (
+                    firecrawl_runtime_context(config),
+                    patch(
+                        "tuneagent.platforms.web_fetch._validate_remote_url"
+                    ),
+                    patch(
+                        "tuneagent.platforms.web_fetch._open_url",
+                        return_value=response,
+                    ),
+                    patch(
+                        "tuneagent.platforms.web_fetch.fetch_firecrawl_public"
+                    ) as fallback_mock,
+                ):
+                    result, error = fetch_web_safe(
+                        "https://example.com/empty"
+                    )
+                self.assertEqual(error, "")
+                assert result is not None
+                self.assertEqual(result["content"], "")
+                self.assertEqual(result["renderer"], "static")
+                fallback_mock.assert_not_called()
+
+    def test_403_empty_js_shell_and_timeout_trigger_one_fallback(
+        self,
+    ) -> None:
+        config = FirecrawlConfig(
+            api_key="fc-secret-key",
+            fallback_enabled=True,
+        )
+        fallback_value = {
+            "url": "https://example.com/page",
+            "final_url": "https://example.com/rendered",
+            "title": "Rendered title",
+            "content": "Rendered visible evidence.",
+            "truncated": False,
+            "content_type": "text/markdown",
+            "metadata": {"statusCode": "200"},
+            "images": [
+                {
+                    "url": "https://cdn.example/chart.png",
+                    "title": "chart",
+                }
+            ],
+            "links": [
+                {
+                    "url": "https://example.com/list?page=2",
+                    "title": "下一页",
+                }
+            ],
+            "html": "",
+        }
+        spa_shell = (
+            b"<html><head>"
+            b"<script src='/a.js'></script>"
+            b"<script src='/b.js'></script>"
+            b"<script>window.app = {}</script>"
+            b"</head><body><div id='root'></div></body></html>"
+        )
+        open_error = HTTPError(
+            "https://example.com/forbidden",
+            403,
+            "Forbidden",
+            Message(),
+            io.BytesIO(),
+        )
+        scenarios = (
+            ("403", open_error, None),
+            ("empty", None, FakeResponse(b"<html><body></body></html>")),
+            ("js_shell", None, FakeResponse(spa_shell)),
+            ("timeout", TimeoutError("timed out"), None),
+        )
+        for name, open_error_value, response_value in scenarios:
+            with self.subTest(case=name):
+                open_kwargs: dict[str, object] = {}
+                if open_error_value is not None:
+                    open_kwargs["side_effect"] = open_error_value
+                else:
+                    open_kwargs["return_value"] = response_value
+                with (
+                    firecrawl_runtime_context(config),
+                    patch(
+                        "tuneagent.platforms.web_fetch._validate_remote_url"
+                    ),
+                    patch(
+                        "tuneagent.platforms.web_fetch._browser_fallback_enabled",
+                        return_value=False,
+                    ),
+                    patch(
+                        "tuneagent.platforms.web_fetch._open_url",
+                        **open_kwargs,
+                    ),
+                    patch(
+                        "tuneagent.platforms.web_fetch.fetch_firecrawl_public",
+                        return_value=dict(fallback_value),
+                    ) as fallback_mock,
+                ):
+                    result, error = fetch_web_safe(
+                        "https://example.com/page"
+                    )
+
+                self.assertEqual(error, "")
+                assert result is not None
+                fallback_mock.assert_called_once()
+                self.assertEqual(result["renderer"], "firecrawl")
+                self.assertEqual(
+                    result["final_url"],
+                    "https://example.com/rendered",
+                )
+                self.assertEqual(
+                    result["content"],
+                    "Rendered visible evidence.",
+                )
+                self.assertEqual(
+                    result["assets"][0]["url"],
+                    "https://cdn.example/chart.png",
+                )
+                self.assertEqual(
+                    result["metadata"]["page_links"][0]["url"],
+                    "https://example.com/list?page=2",
+                )
+                self.assertEqual(
+                    result["metadata"]["firecrawl_fallback"],
+                    "success",
+                )
+
+    def test_firecrawl_failure_keeps_both_diagnostics_and_redacts_secrets(
+        self,
+    ) -> None:
+        config = FirecrawlConfig(
+            api_key="fc-SECRET-FIRECRAWL-VALUE",
+            fallback_enabled=True,
+        )
+        primary_error = HTTPError(
+            "https://example.com/blocked",
+            403,
+            "Forbidden",
+            Message(),
+            io.BytesIO(),
+        )
+        with (
+            firecrawl_runtime_context(config),
+            patch.dict(
+                os.environ,
+                {
+                    "TUNEAGENT_HARNESS_TEMP_KEY": "TEMP-HARNESS-SECRET",
+                    "HTTP_PROXY": (
+                        "http://proxy-user:proxy-pass@proxy.example:8080"
+                    ),
+                },
+                clear=False,
+            ),
+            patch("tuneagent.platforms.web_fetch._validate_remote_url"),
+            patch(
+                "tuneagent.platforms.web_fetch._open_url",
+                side_effect=primary_error,
+            ),
+            patch(
+                "tuneagent.platforms.firecrawl_fetch._post_json",
+                side_effect=firecrawl_fetch.FirecrawlError(
+                    "Firecrawl HTTP 502: "
+                    "fc-SECRET-FIRECRAWL-VALUE "
+                    "http://proxy-user:proxy-pass@proxy.example"
+                ),
+            ),
+        ):
+            result, error = fetch_web_safe("https://example.com/blocked")
+
+        self.assertIsNone(result)
+        self.assertIn("403", error)
+        self.assertIn("Firecrawl 后备失败", error)
+        for secret in (
+            "fc-SECRET-FIRECRAWL-VALUE",
+            "TEMP-HARNESS-SECRET",
+            "proxy-user",
+            "proxy-pass",
+        ):
+            self.assertNotIn(secret, error)
+
+    def test_firecrawl_request_carries_only_public_target_and_api_key(
+        self,
+    ) -> None:
+        captured: dict[str, object] = {}
+
+        class FakeFirecrawlResponse:
+            status = 200
+            headers = {"Content-Type": "application/json"}
+
+            def read(self, size: int = -1) -> bytes:
+                del size
+                return json.dumps(
+                    {
+                        "success": True,
+                        "data": {
+                            "markdown": "Public rendered body.",
+                            "metadata": {
+                                "title": "Public page",
+                                "sourceURL": "https://example.com/public",
+                                "statusCode": 200,
+                                "contentType": "text/markdown",
+                            },
+                        },
+                    }
+                ).encode("utf-8")
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *args: object) -> None:
+                return None
+
+        def fake_urlopen(request, timeout):
+            del timeout
+            captured["headers"] = dict(request.header_items())
+            captured["body"] = request.data.decode("utf-8")
+            captured["url"] = request.full_url
+            return FakeFirecrawlResponse()
+
+        config = FirecrawlConfig(
+            api_key="fc-SECRET-FIRECRAWL-VALUE",
+            fallback_enabled=True,
+        )
+        with (
+            firecrawl_runtime_context(config),
+            patch.dict(
+                os.environ,
+                {
+                    "TUNEAGENT_HARNESS_TEMP_KEY": "TEMP-HARNESS-SECRET",
+                    "WEIBO_COOKIE": "SUB=weibo-cookie-secret-123",
+                    "HTTPS_PROXY": (
+                        "http://proxy-user:proxy-pass@proxy.example"
+                    ),
+                },
+                clear=True,
+            ),
+            patch("tuneagent.platforms.web_fetch._validate_remote_url"),
+            patch(
+                "tuneagent.platforms.web_fetch._open_url",
+                side_effect=HTTPError(
+                    "https://example.com/public",
+                    403,
+                    "Forbidden",
+                    Message(),
+                    io.BytesIO(),
+                ),
+            ),
+            patch(
+                "tuneagent.platforms.firecrawl_fetch.urllib.request.urlopen",
+                side_effect=fake_urlopen,
+            ),
+        ):
+            result, error = fetch_web_safe("https://example.com/public")
+
+        self.assertEqual(error, "")
+        assert result is not None
+        self.assertEqual(result["renderer"], "firecrawl")
+        headers = captured["headers"]
+        self.assertEqual(
+            headers["Authorization"],
+            "Bearer fc-SECRET-FIRECRAWL-VALUE",
+        )
+        body = json.loads(str(captured["body"]))
+        self.assertEqual(body["url"], "https://example.com/public")
+        serialized = json.dumps(body)
+        self.assertNotIn("TEMP-HARNESS-SECRET", serialized)
+        self.assertNotIn("proxy-user", serialized)
+        self.assertNotIn("proxy-pass", serialized)
+        self.assertNotIn("TUNEAGENT_HARNESS_TEMP_KEY", serialized)
+        self.assertNotIn("weibo-cookie-secret-123", serialized)
+        self.assertNotIn(
+            "weibo-cookie-secret-123",
+            json.dumps(headers),
+        )
+
+    def test_firecrawl_enforces_response_size_and_url_validation(self) -> None:
+        config = FirecrawlConfig(
+            api_key="fc-secret-key",
+            fallback_enabled=True,
+        )
+
+        class FakeOversizedFirecrawlResponse:
+            status = 200
+            headers = {
+                "Content-Type": "application/json",
+                "Content-Length": str(FIRECRAWL_MAX_RESPONSE_BYTES + 1),
+            }
+
+            def read(self, size: int = -1) -> bytes:
+                del size
+                return b"x" * (FIRECRAWL_MAX_RESPONSE_BYTES + 1)
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *args: object) -> None:
+                return None
+
+        with (
+            firecrawl_runtime_context(config),
+            patch(
+                "tuneagent.platforms.firecrawl_fetch.urllib.request.urlopen",
+                return_value=FakeOversizedFirecrawlResponse(),
+            ),
+            self.assertRaisesRegex(
+                firecrawl_fetch.FirecrawlError,
+                "大小上限",
+            ),
+        ):
+            firecrawl_fetch.fetch_firecrawl_public(
+                "https://example.com/public",
+                max_chars=1000,
+            )
+
+        with (
+            firecrawl_runtime_context(config),
+            patch(
+                "tuneagent.platforms.web_fetch._open_url"
+            ) as open_mock,
+            patch(
+                "tuneagent.platforms.web_fetch.fetch_firecrawl_public"
+            ) as fallback_mock,
+        ):
+            result, error = fetch_web_safe("http://127.0.0.1/private")
+        self.assertIsNone(result)
+        self.assertIn("私网", error)
+        open_mock.assert_not_called()
+        fallback_mock.assert_not_called()
+
+    def test_redacts_authorization_proxy_and_api_query_values(self) -> None:
+        value = (
+            "Authorization: Bearer abc.def.ghi "
+            "http://user:pass@proxy.example "
+            "https://site.example/?api_key=SECRET&x=1"
+        )
+        sanitized = redact_sensitive_text(value)
+        for secret in ("abc.def.ghi", "user", "pass", "SECRET"):
+            self.assertNotIn(secret, sanitized)
+        self.assertIn("[REDACTED]", sanitized)
 
     def test_executor_adds_web_fetch_tool_and_returns_json_content(self) -> None:
         fetched = {

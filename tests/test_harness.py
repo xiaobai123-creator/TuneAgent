@@ -27,6 +27,10 @@ from tuneagent.harness import (
 )
 from tuneagent.agent.events import AgentEvent, AgentTurnResult, EventKind
 from tuneagent.agent.llm_client import LLMCompletion, ToolCall
+from tuneagent.platforms.firecrawl_fetch import (
+    current_firecrawl_config,
+)
+from tuneagent.platforms.web_auth import current_web_auth_profile
 from tuneagent.platforms.web_fetch import _trusted_proxy_policy
 
 
@@ -252,6 +256,131 @@ class HarnessTraceTests(unittest.TestCase):
 
 
 class HarnessProtocolTests(unittest.TestCase):
+    def test_firecrawl_context_uses_only_public_config_and_redacts_secrets(
+        self,
+    ) -> None:
+        captured: dict[str, object] = {}
+        firecrawl_key = "fc-PUBLIC-FIRECRAWL-SECRET"
+        harness_key = "HARNESS-TEMP-MODEL-SECRET"
+        weibo_cookie = "SUB=WEIBO-COOKIE-SECRET-1; SUBP=WEIBO-COOKIE-SECRET-2"
+        proxy_user = "temporary-proxy-user"
+        proxy_pass = "temporary-proxy-pass"
+
+        class SecretTraceEngine:
+            def __init__(self, *args, **kwargs) -> None:
+                del args, kwargs
+                self.messages = [
+                    {"role": "system", "content": "system"},
+                    {
+                        "role": "assistant",
+                        "content": "tool",
+                        "tool_calls": [
+                            {
+                                "id": "call-1",
+                                "type": "function",
+                                "function": {
+                                    "name": "web_fetch",
+                                    "arguments": json.dumps(
+                                        {"url": "https://example.com/page"}
+                                    ),
+                                },
+                            }
+                        ],
+                    },
+                    {
+                        "role": "tool",
+                        "tool_call_id": "call-1",
+                        "content": json.dumps(
+                            {
+                                "ok": False,
+                                "error": (
+                                    f"Authorization: Bearer {firecrawl_key}; "
+                                    f"HTTP_PROXY=http://{proxy_user}:"
+                                    f"{proxy_pass}@proxy.example; "
+                                    f"temp={harness_key}; Cookie: {weibo_cookie}"
+                                ),
+                            },
+                            ensure_ascii=False,
+                        ),
+                    },
+                    {
+                        "role": "assistant",
+                        "content": (
+                            f"answer {firecrawl_key} {harness_key} "
+                            f"{weibo_cookie} "
+                            f"http://{proxy_user}:{proxy_pass}@proxy.example"
+                        ),
+                    },
+                ]
+
+            def run_turn(self, prompt, *, event_sink=None):
+                del prompt, event_sink
+                config = current_firecrawl_config()
+                captured["config"] = config
+                profile = current_web_auth_profile("https://weibo.com/post")
+                captured["auth_profile"] = (
+                    profile.platform if profile is not None else ""
+                )
+                return AgentTurnResult(
+                    final_text=self.messages[-1]["content"],
+                    events=(),
+                )
+
+        client = SimpleNamespace(
+            models=(
+                SimpleNamespace(base_url="https://bench.example/v1"),
+            )
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            with (
+                patch.dict(
+                    os.environ,
+                    {
+                        "FIRECRAWL_API_KEY": firecrawl_key,
+                        "TUNEAGENT_FIRECRAWL_FALLBACK": "true",
+                        "WEIBO_COOKIE": weibo_cookie,
+                        "TUNEAGENT_HARNESS_TEMP_KEY": harness_key,
+                        "HTTPS_PROXY": (
+                            f"http://{proxy_user}:{proxy_pass}"
+                            "@proxy.example:8080"
+                        ),
+                    },
+                    clear=True,
+                ),
+                patch(
+                    "tuneagent.harness.AgentEngine",
+                    SecretTraceEngine,
+                ),
+            ):
+                result = run_harness_prompt(
+                    baseurl="https://bench.example/v1",
+                    key="HARNESS-ARGUMENT-SECRET",
+                    prompt="读取页面",
+                    workspace=tmp,
+                    llm_client=client,  # type: ignore[arg-type]
+                )
+            trace_text = result.trace_path.read_text(encoding="utf-8")
+
+        self.assertEqual(captured["config"].api_key, firecrawl_key)
+        self.assertTrue(captured["config"].fallback_enabled)
+        self.assertEqual(captured["auth_profile"], "weibo")
+        self.assertNotIn(firecrawl_key, repr(captured["config"]))
+        self.assertNotIn("proxy", repr(captured["config"]).casefold())
+        for secret in (
+            firecrawl_key,
+            harness_key,
+            "WEIBO-COOKIE-SECRET-1",
+            "WEIBO-COOKIE-SECRET-2",
+            "HARNESS-ARGUMENT-SECRET",
+            proxy_user,
+            proxy_pass,
+        ):
+            with self.subTest(secret=secret):
+                self.assertNotIn(secret, result.answer)
+                self.assertNotIn(secret, trace_text)
+        self.assertIn("[REDACTED]", trace_text)
+        self.assertIn("[REDACTED]", result.answer)
+
     def test_run_enables_trusted_proxy_only_with_harness_proxy(self) -> None:
         seen_policy: list[bool] = []
 

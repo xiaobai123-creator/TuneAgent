@@ -1,6 +1,6 @@
 # TuneAgent 进度交接
 
-> 最后更新：2026-12-20（Asia/Shanghai）
+> 最后更新：2026-12-22（Asia/Shanghai）
 >
 > 这是给新会话恢复上下文用的交接文件，不是完整项目说明书。这里只记录
 > 无法从当前代码、现有 docs 和 Git 历史直接恢复的信息。开工前仍应检查
@@ -19,14 +19,32 @@
 
 ## 当前阶段
 
-- 阶段：六项通用修复已提交为 `a1525da`，视觉 `max_tokens=2048`、截断诊断
-  和受信代理网络策略收紧已提交为 `b600af9`。在 `b600af9` 之上完成了
-  关键来源全入口 goal 相关性门控、Harness reservation 全局不变量测试、
-  前 10 个整数 epoch 逐点视觉提示词和失败诊断保留，**尚未提交**。
-- 本轮基线为 **269 passed, 90 subtests passed**；六项修复后为
-  **282 passed, 98 subtests passed**；视觉预算与网络策略收紧后全量测试为
-  **289 passed, 98 subtests passed**；当前全入口门控和逐点视觉约束后为
-  **293 passed, 105 subtests passed**。
+- 阶段：`f1aa71a`（关键来源全入口门控、Harness reservation 不变量和逐点
+  视觉提示词）已提交并与 `origin/main` 同步。在 `f1aa71a` 之上完成了
+  可选 Firecrawl 公开正文后备、受控研究队列、公开访问边界、8 组本地
+  HTTP 合成回归和只读公开网页预检脚本；随后按用户要求增加环境变量驱动的
+  只读登录态、多源证据分级/冲突处理，并修复跨月份榜单图片误触发和飞瓜
+  候选误跳过；2026-12-22 又接入 Firecrawl Search 作为第 4 个搜索源、增加
+  CLI 最近 10 题 trace 落盘，并修复头像误占视觉预算、榜单自称月份判定和
+  搜索上限连带拦截抓取的问题；同日晚又按用户要求新增 Harness 逐题 trace
+  独立落盘（`data/harness_runs/` 按轮归组、保留最近 3 轮、失败回退旧路径）
+  并最小适配只读分析器识别新文件；2026-12-23 又针对「答案藏在帖子配图且
+  一帖多图」的榜单/互动榜类题做通用改造：`inspect_image` 支持 `urls` 一次
+  读多张候选图（1 次视觉调用覆盖多图、不增模型预算），并补全 `/crop.` 头像
+  与 `/default/` 默认图的装饰识别，**全部改动尚未提交**，等待用户审阅。
+- 2026-12-23 榜单帖多图视觉改造后，全量离线测试为
+  **370 passed, 126 subtests passed**（以 `FIRECRAWL_API_KEY=""` 与
+  `FIRECRAWL_SEARCH_ENABLED=false` 覆盖运行时环境后）。默认 `.env` 环境因
+  已配置 `FIRECRAWL_API_KEY` + `FIRECRAWL_SEARCH_ENABLED=true`，会使
+  `tests/test_web_search.py::test_network_errors_are_returned_without_raising`
+  出现 Firecrawl 搜索源连带触发的 `urlopen` 计数翻倍失败（8 而非 4），属
+  测试隔离问题，非本轮改动引入，未计入故障。Linux 下其余全部通过；未重复
+  执行 Windows 上已知的 3 个环境差异失败。
+- 本轮之前公开访问链路完成后全量离线测试为
+  **331 passed, 126 subtests passed**。
+- 历史测试：六项修复后 `282 passed, 98 subtests passed`；视觉预算与网络
+  策略收紧后 `289 passed, 98 subtests passed`；`f1aa71a` 后
+  `293 passed, 105 subtests passed`。
 - 2026-12-14 已完成 Harness Bench 3072 新版协议适配，当前全量测试为
   **239 passed**。
 - 用户已在 3072 平台重新登录成功，参赛 ID 仍为 `HB-36FF1`，设备已绑定
@@ -68,11 +86,258 @@
 
 ## 进行中的任务
 
-当前目标是等待用户审阅关键来源全入口门控、Harness reservation 不变量测试
-和逐点视觉提示词改动；确认后再提交并推送。在拿到 Harness 临时凭据后用
-平台模型复核公开折线图。用户已提供 3072 第三轮执行通过确认和 v2 错题
-证据；第三轮 run ID、最终正确率、排名和完整逐题列表仍无仓库记录。3071
-的 7 题错题定位作为历史问题保留。
+当前目标是等待用户审阅公开网页访问链路、只读登录态、多源证据分级以及
+2026-12-22 的 Firecrawl 搜索源、CLI trace 落盘、头像/月份/搜索上限修复、
+Harness 逐题 trace 独立落盘和 2026-12-23 的榜单帖多图视觉读取；确认后再
+提交并推送。未经用户确认不创建正式 Harness 成绩。2026-12-22 的
+`websearch-bench@v2`（15 题）本轮执行已全部提交成功（见下节），但最终
+正确率、排名和逐题对错仍无仓库记录；3071 的 7 题错题定位作为历史问题保留。
+
+### 2026-12-23 榜单帖多图一次视觉读取 + 补全装饰图过滤（未提交）
+
+- **问题**：微博「BILE比乐宠食」9 月粉丝互动榜第一名本地复测仍失败。榜单帖
+  正文只写「前五名在这里」，名单在配图；帖子有 2 张内容图（第 1 张 10 月
+  海报、第 2 张 9 月名单），`inspect_image` 每题 1 次额度读错一张就耗尽，
+  读不到含答案的第 2 张。同类「帖子图藏答案」题通用存在此矛盾，且与具体
+  题目无关，故做机制层通用改造（不背答案）。
+- **多图一次读（A）**：`LLMClient.complete_vision` 的 `image_reference` 改为
+  `str | list[str]`，构造多个 `image_url` 内容块；`inspect_image_evidence`
+  新增 `urls` 入参逐图 `fetch_image_safe`（单图失败跳过、全失败才失败），
+  单图仍传 str 向后兼容；`INSPECT_IMAGE_TOOL` 新增 `urls` 数组参数；
+  `_execute_inspect_image` 合并去重 `url`+`urls`、逐图过滤装饰/错月份/已读/
+  不相关，`register_image_inspection_attempt_many` 使额度仍 +1、`on_model_call`
+  仅触发一次（多图=1 次视觉调用，不增模型预算）。榜单场景引导文本改为
+  「用 urls 一次传入该帖全部候选图」。
+- **补全装饰图过滤（B）**：`_DECORATIVE_IMAGE_TOKEN` 增补 `/crop\.\d`（sina
+  头像裁剪，如 `tvax*.sinaimg.cn/crop...`）与 `/default/`（sina 默认图，如
+  `n.sinaimg.cn/default/.../sina.png`），实测不误伤 `middle`/`orj360`/
+  `thumbnail` 内容图。
+- **边界**：多图仍 1 次 `inspect_image`、1 次视觉模型调用；不背答案、不引入
+  新依赖；单图/非榜单路径行为不变。新增 7 例回归（`test_image_inspect.py`
+  `MultiImageVisionTests`）。
+
+### 2026-12-22 Harness 逐题 trace 独立落盘（未提交）
+
+- **需求**：用户要求每次 Harness 跑分的每一题都独立落盘到本地，供后续回看、
+  分析错题、定位归因。此前 `build_trace` 固定写 `task_workspace/.harness-bench/
+  trace.jsonl`，同一轮 15 题互相覆盖，只剩最后一题（已实测验证）。
+- **实现**：`tuneagent/harness.py` 新增常量 `HARNESS_RUNS_DIR`
+  （`data/harness_runs`）、`HARNESS_RUN_GAP_SECONDS`（30 分钟）、
+  `HARNESS_MAX_RUN_DIRS`（3），以及 `_resolve_harness_run_dir`（按 30 分钟
+  时间窗口复用/新建 `run_*` 目录）、`_harness_trace_path`（`<时间戳>_<prompt
+  sha256 前 8 位>.jsonl`）、`_prune_old_harness_runs`（保留最近 3 轮）和
+  `_write_harness_trace`（写新路径、失败回退旧 `trace.jsonl`）四个函数；
+  `run_harness_prompt` 改为调用 `_write_harness_trace`。trace 内容与脱敏逻辑
+  复用 `build_trace` 不变；落盘失败只写 stderr 并回退，不影响 `answer` 返回
+  与平台提交。
+- **分析器适配**：`scripts/analyze_harness_run.py` 的 `discover_traces` 新增
+  `_looks_like_trace`，兼容旧 `trace.jsonl` 与新 `data/harness_runs/**/*.jsonl`
+  两种格式（渲染逻辑不变）；`_trace_task_label` 对新格式用文件名 stem 作标签。
+- **边界**：agent 每进程只处理一题、拿不到 run ID 与题号（题号只在 runner
+  stdout），故用 30 分钟时间窗口切分轮次；用户已确认不强求题号对齐，错题靠
+  题目内容识别。`data/` 已在 `.gitignore` 忽略，产物不进仓库。
+- **测试**：新增 `tests/test_harness_trace_store.py`（10 例），覆盖连续两题不
+  覆盖、时间窗口归组、保留最近 3 轮清理、discover 识别新文件、落盘失败回退。
+
+### 2026-12-22 websearch-bench@v2 跑分（15 题，用户提供 stdout）
+
+- 用户执行 `harness-bench run --data-id websearch-bench@v2 --rerun --
+  tuneagent-harness`，跑分 ID `run_agad5l46wfczqwuhu72kko3wrh`，参赛 ID
+  `HB-36FF1`；预检题 `image-001` 通过。
+- 15 题全部执行成功（超时 0、格式错误 0、执行失败 0），合计
+  **877,396 Token / 608.43s**；提交时平台评判中、已评判 14/15。
+- 题号顺序：`ws-5387D7`、`ws-FE2B97`、`ws-53635F`、`ws-5E1453`、
+  `ws-010D1C`、`ws-9B2E5D`、`ws-F7E369`、`ws-E696E1`、`ws-3E8731`、
+  `ws-C28A15`、`ws-20B32C`、`ws-693D0F`、`ws-A12F44`、`ws-695267`、
+  `ws-71EE20`。
+- 最终正确率、排名和逐题对错仍无仓库记录，不能把“执行通过”写成“答案全对”。
+
+### 2026-12-22 Firecrawl 搜索源、CLI trace 落盘与三项证据修复（未提交）
+
+- **Firecrawl Search 第 4 搜索源**：新增 Firecrawl Search API
+  （`/v2/search`）接入，与 Bing、DeepSeek、Tavily 并行查询并进入现有 RRF
+  融合；`provider_status` 增加 `firecrawl` 的 success/empty/disabled/error
+  状态。`FIRECRAWL_API_KEY` 非空且 `FIRECRAWL_SEARCH_ENABLED` 未显式禁用时
+  启用（缺 Key 为 `missing_api_key`，显式禁用为 `disabled_by_config`），
+  Harness 内沿用运行时 Firecrawl 配置上下文。请求仅含 query、limit、
+  `sources=["web"]`，不请求 scrapeOptions 正文、不发送平台 Cookie；兼容
+  `data.web` 与 `data` 数组响应，摘要清洗限长；超时约 8 秒且超时不重试，
+  401/403/402/400/404/413/422 不可重试，429 和 5xx 有限重试，错误文本脱敏。
+  与仍默认关闭的 Firecrawl scrape 后备相互独立。测试覆盖融合、来源标注、
+  禁用/缺 Key、错误分类、重试、脱敏、运行时上下文继承和无 Cookie 泄漏。
+- **CLI 最近 10 题 trace 落盘**：新增 `tuneagent/agent/trace_store.py`，
+  带检索的成功问答写入 `data/traces/recent_turns.jsonl`（已忽略目录），
+  每条包含 `timestamp`、`question`、`final_answer` 和脱敏后的
+  `research_trace`；只保留最新 10 条，忽略损坏行，问题/回答限长，API key、
+  Firecrawl/DeepSeek/Tavily key、Harness 临时 key 与平台 Cookie 统一脱敏，
+  通过同目录临时文件原子替换。交互 CLI 写入失败只提示不中断回答；现有
+  `/trace` 仍读进程内最近一次 trace。新增 `tests/test_trace_store.py` 和
+  CLI 集成测试。
+- **头像/装饰图不占视觉预算**：`web_fetch.py` 的 HTML 解析器增加轻量标签
+  上下文栈，记录 class/id/role/aria-label，识别头像、用户资料图、图标、
+  logo、徽章、sprite、emoji、favicon、二维码等上下文图片以及 JSON-LD 中
+  Person/Organization/ProfilePage 的图片/logo，标记 `decorative`；正文内容
+  图在 `MAX_ASSETS` 截断前排在装饰图之前。`engine.py` 把装饰标记传入研究
+  状态，装饰图不会进入榜单图片候选、不会获得 `inspect_image` 权限或消耗
+  每题视觉预算；用户明确提供的图片仍按既有规则允许。
+- **榜单帖子按自称月份判断**：`research.py` 从帖子标题和正文前部提取
+  「10月互动榜单」「11月互动榜单来啦」「2026年9月粉丝互动榜」等明确月份
+  声明（支持中文数字、平台词和重复“互动”变体），比较目标年月；无声明时
+  回退既有日期判断。`engine.py` 对社交帖子改用该判定覆盖仅基于发布时间的
+  `target_date_present`：10 月榜即使发布于 `2026-11-02` 也为周期不匹配，
+  其配图返回 `period_mismatch`，11 月榜跨月发布仍按声明月份匹配。
+- **搜索上限不再连带拦截抓取**：`max_searches` 只阻止新的 `web_search`，错误
+  提示说明仍可 `web_fetch` 已有候选或 `inspect_image`；同一 assistant 批次
+  中后续抓取/图片读取继续执行。若该批次命中搜索上限且没有实际执行的
+  `web_fetch`/`inspect_image`，则在执行完其他工具后以 `max_searches` 收尾，
+  保持现有模型调用次数和搜索-only 循环行为。系统提示和 `research.budget_context`
+  新增“搜索后先抓最相关候选页”“不要连续只搜索不抓取”和搜索上限后的
+  抓取引导；原有下载确认、音乐搜索不受检索停止影响。
+- **验证**：`.venv/bin/python -m pytest -q` → **353 passed, 126 subtests
+  passed**。当前运行环境仍无 `FIRECRAWL_API_KEY`、`TUNEAGENT_FIRECRAWL_FALLBACK`
+  和任何平台 Cookie，两套 Python 环境也仍未安装 `playwright`；因此
+  Firecrawl 真实搜索、真实登录态和浏览器渲染均未做线上验证，只由本地
+  mock/fixture 覆盖，必须如实记为 skipped。
+
+### 2026-12-21 只读登录态与多源证据分级（未提交）
+
+- **自动启用的只读登录态**：新增 `tuneagent/platforms/web_auth.py`。
+  `WEIBO_COOKIE`、`DOUYIN_COOKIE`、`ZHIHU_COOKIE`、
+  `XIAOHONGSHU_COOKIE` 任一非空时自动启用对应平台，不提问、不设额外
+  开关。Cookie 只在 HTTPS 且主机命中平台允许域名时发送；每次重定向
+  清除旧 Cookie 并重新判断；Playwright 通过域作用域 Cookie 注入，不设置
+  全局请求头。控制字符或非法格式直接忽略。
+- **禁止凭据外传与写操作**：Web Cookie 不发送给 Firecrawl、搜索 Provider
+  或其他第三方；Firecrawl 结果固定标记 `access_mode=anonymous`。
+  `web_auth` 仅用于 GET/HEAD/只读页面渲染。工具错误、trace、
+  `hb_result` 对平台 Cookie、Firecrawl key、Harness 临时 key 和代理
+  userinfo 统一脱敏。
+- **证据分级与审计**：新增 `tuneagent/evidence.py` 和
+  `config/evidence_sources.toml`。每个抓取/图片结果在工具 metadata 和
+  trace 中写入正交字段：
+  - `source_class/source_tier/source_label`：官方主页/原帖(1)、官方
+    公开 API/RSS(2)、权威媒体转载(3)、第三方公开平台(4)、公开镜像/
+    备份(5)、搜索摘要(6)；
+  - `access_mode`（`anonymous` / `authenticated`）与 `auth_profile`；
+  - `transport`（`static` / `playwright` / `firecrawl`）。
+  `authenticated` 仅表示请求携带了匹配域名的配置 Cookie，不保证服务端
+  接受；登录墙仍单独返回访问边界。
+- **多源冲突处理**：系统提示与最终整理指令加入来源优先级和冲突规则：
+  官方主页/原帖字段优先；第三方平台必须标注“第三方标注”；
+  搜索摘要不能冒充正文；官方与第三方/镜像冲突时列出双方值和来源，
+  不静默择一；只有第三方来源时先给候选值再说明非官方直接读取。确定性
+  答案修正与来源清单同步保留等级标签，模型遗漏时追加“证据来源分级”。
+- **图片来源与登录态**：`inspect_image` 从图片候选的来源页面继承证据
+  分类，并把该真实页面 URL 作为受控 `Referer`；图片 CDN 只接收明确配置
+  且域名匹配的 Cookie，否则仅带合法来源页 Referer。图片读取仍受原有大小、
+  类型、SSRF/重定向和每题 1 次限制。
+- **月份与队列修复**：
+  - 目标为明确月份时，相邻月份社交榜单帖的配图记录
+    `period_mismatch=true`，不会进入 `ranking_post_image` 或视觉证据链；
+    匹配月份的榜单帖正文缺名单时，优先锁定一个现有工具轮次执行
+    `inspect_image`，额外搜索返回 `reserve_image`，不增加模型调用或预算。
+  - 修复“马王堆堆花”实测中飞瓜页面被 goal 相关性门控误判的问题：
+    扩展查询词/结果标题摘要的中文语义重合判断，明显相关的中文改写候选
+    不再被误跳过；无关 official/trusted/document/PDF 的高权威结果仍不
+    占用关键抓取额度。
+- **新增回归**：`tests/test_web_auth_evidence.py` 覆盖环境 Cookie 自动
+  启用、HTTPS/域名作用域、重定向清除、Playwright 域限定 Cookie、401/
+  登录墙边界、Firecrawl 不继承 Cookie、图片 Referer、证据等级、官方与
+  第三方冲突、飞瓜候选保留、跨月份图片拦截和 `reserve_image`。
+- **验证状态**：全量离线测试 **331 passed, 126 subtests passed**。
+  当前运行环境未设置任何平台 Cookie，也没有可用的运行时 `FIRECRAWL_API_KEY`
+  （对话中出现的 key 未被写入仓库或日志，建议轮换后通过运行环境注入），
+  因此登录态和真实 Firecrawl 的线上调用未执行；本地 fixture/mock 全部通过。
+  `WEIBO_COOKIE` 等未配置时行为保持匿名，真实公开预检结果不变。
+- **30 题复测**：在忽略目录 `data/evals/20261221-auth-evidence/` 运行完整
+  30 题，`errors=0`、`valid_fetch_rate=0.933`、`gate_defied_cases=0`、
+  `media_candidate_rate=1.0`；唯一 grounding 告警来自回答原文
+  “没有从正文核实”被旧否定识别误判。已修正否定语境判断并补充单测，
+  单题复跑 `data/evals/20261221-ambiguous-grounding-check/` 为
+  `errors=0`、`grounding_violation_cases=0`。
+
+### 2026-12-21 公开访问链路与受控研究队列（未提交）
+
+- **Firecrawl 可选后备**：新增
+  `tuneagent/platforms/firecrawl_fetch.py`；只有
+  `TUNEAGENT_FIRECRAWL_FALLBACK=true` 且 `FIRECRAWL_API_KEY` 非空时启用。
+  `web_fetch` 顺序为静态抓取 → 适用的 Playwright → Firecrawl，静态或
+  Playwright 已取得可读正文时不调用 Firecrawl。后备保留统一顶层返回结构，
+  成功标记 `renderer="firecrawl"`，失败保留主路径与 Firecrawl 双路径诊断。
+  后备封装在单个 `ToolExecutionResult` 中，仍只记一次 `web_fetch` 预算；
+  不增加模型调用、工具轮次或 `max_web_fetches`。
+- **公开访问边界与脱敏**：Firecrawl 请求只含目标公开 URL 和 Firecrawl
+  自身 API key；Harness 只构造含 Firecrawl 开关与 key 的独立上下文，
+  Harness 临时模型 key/代理凭据不进入请求体。响应继续执行 URL、DNS、
+  私网、重定向、类型与大小校验。未配置平台 Cookie 时，401、登录跳转、
+  密码表单和“登录后查看”返回访问权限边界；后续新增的只读登录态仍遇
+  登录墙时也停止，不调用 Firecrawl、不增加 Cookie。工具错误、trace 和
+  `hb_result` 对 API key、Harness 临时 key、Authorization、代理 userinfo
+  和敏感查询参数统一脱敏；`web_fetch` 顶层字段保持不变，页面真实链接放在
+  既有 `metadata.page_links`。
+- **确定性研究队列**：同一 assistant 消息中的连续 `web_fetch` 最多并行
+  3 个任务，受 `max_web_fetches`、per-domain `0.25s` 限速、关键来源预留
+  和单题 deadline 约束。每题独立缓存只保存结构摘要；规范化 URL 不重复
+  抓取；搜索/已读页面来源先做 goal 相关性筛选，无关 official/trusted/
+  document/PDF 候选不占预算。每个任务在 trace 记录正文状态、证据摘要、
+  图片候选、分页/归档链接和失败原因；不引入 LLM 子 Agent。
+- **grounding 与链接边界**：已读页面真实返回的 `page_links` 参与 grounding
+  白名单；HTTP/HTTPS 视为等价来源；剥离 `trk` 等跟踪参数；Markdown 和裸
+  URL 均保留成对 ASCII 括号中的维基路径片段，不再把合法 URL 截成
+  `..._` 前缀。
+- **视觉完整性**：当问题要求前 10 个整数 epoch 的橙/蓝高低关系时，
+  `inspect_image` 校验结果必须覆盖 1–10 每一点；“无法辨认”可作为合法
+  逐点结论，但只返回图例/坐标轴会返回明确诊断并进入最终回答，不作为成功
+  视觉证据。
+- **离线回归**：新增 `tests/test_public_research_flows.py`，使用本地
+  HTTP fixture 覆盖动态表格、真实分页、榜单图片与头像排除、混合权威来源、
+  公开镜像冲突、Firecrawl 403/失败、逐点视觉和登录边界；Firecrawl 单元
+  测试集中在 `tests/test_web_fetch.py`，队列/限速/缓存测试在
+  `tests/test_adaptive_web_research.py`，Harness 脱敏测试在
+  `tests/test_harness.py`。
+
+#### 全量测试与 30 题通用回归
+
+- 全量离线测试：**331 passed, 126 subtests passed**。
+- 30 题内部回归（锁定 `deepseek-flash`，输出在被忽略目录
+  `data/evals/20261221-public-fetch-final/`）：**0 执行错误**，
+  `valid_fetch_rate=0.933`，`gate_defied_cases=0`，`media_candidate_rate=1.0`。
+  最后一轮整跑在裸维基括号 URL 修复前记录到 1 题 grounding 告警
+  （`meme-hajimi-origin`，URL 被截成 `..._`）；修复后单题复跑
+  `data/evals/20261221-hajimi-grounding-check/` 为 **0 执行错误、
+  valid_fetch_rate=1.0、grounding=0**。未为追求“全绿摘要”再次消耗一整轮
+  30 题模型调用。
+- 这组 30 题仅作通用机制回归，不是正式 Harness 成绩，也不代表历史题目的
+  正确率保证。
+
+#### 真实公开网页预检（只读，不是正式跑分）
+
+脚本：`scripts/preview_public_fetch.py`。不写 key、不提交成绩，每个目标
+只做少量请求。
+
+| 目标 | 结果 |
+| --- | --- |
+| fast.ai《AdamW and Super-convergence...》文章 | 静态读取成功；`12000` 字符（按上限截断）；`AdamW`、`weight decay`、`super-convergence`、`compare_acc.png` 均出现；4 个图片候选；约 1.46s |
+| fast.ai `compare_acc.png` 视觉逐点 | `deepseek-flash` 视觉请求失败：`content` 为空，reasoning 无合法 `answer/confidence` JSON，`finish_reason=length`、`max_tokens=2048`；未得到逐点答案，未自动重试 |
+| Cambridge Research News 分页 | 从真实链接依次读取 3 页（`?page=1`、`?page=2`）；2026-12 可见日期出现数为 10 + 6 + 0 = **16 次**；3 页均静态读取成功 |
+| YouTube `@ourislandTAIWAN/videos` | 失败：`URLError: [Errno 104] Connection reset by peer` |
+| Dove's Guide `tower/10180` | 失败：`HTTP 403 Forbidden` |
+| Firecrawl 文档公开页 | `https://docs.firecrawl.dev/` 静态读取成功且出现 `Firecrawl`；当前环境 Firecrawl 开关关闭、未配置 key，零后备调用 |
+| 图片-only 公共页面 | 未找到另一个可人工核验且稳定的公开图片-only 页面；由 8 组合成回归覆盖，不编造真实成功 |
+
+结论边界：
+
+- 网络连通、正文获取、目标字段出现和图片理解分别判断；fast.ai 正文和
+  Cambridge 分页成功，不等于视觉答题成功。
+- 当前环境无 `FIRECRAWL_API_KEY`，因此未对真实 Firecrawl 服务发起请求；
+  开关、四类触发、超时/大小限制、失败双诊断和脱敏由接入真实网络路径的
+  单元/集成 mock 覆盖。
+- 真实预检中仍无法稳定访问的类别包括：对端重置连接（YouTube）、直接
+  HTTP 403（Dove’s Guide）、部分境外站 `Network is unreachable`（30 题
+  回归中的 Hugging Face 等），以及 2048 tokens 下被截断的视觉响应。
+- 是否建议重跑 v2：建议用户先审阅并确认提交；确认后可在明确授权下重跑
+  一轮 3072/v2 验证。若平台不注入 Firecrawl 公开开关与凭据，该后备保持
+  关闭，本轮仍会验证队列、分页、链接 grounding 和公开访问边界的收益。
 
 ### 2026-12-20 六项通用修复（已提交 `a1525da`）
 
@@ -318,24 +583,36 @@
 
 ### 下一步顺序
 
-1. 等待用户审查关键来源全入口门控、Harness reservation 不变量测试和逐点
-   视觉提示词改动；确认后再提交并推送，不擅自推送。
-2. 在获得 Harness 临时凭据后，用真实 Harness 平台模型重跑
+1. 等待用户审查公开网页访问链路、只读登录态、多源证据分级、受控研究
+   队列、Firecrawl 第 4 搜索源、CLI 最近 10 题 trace 落盘、Harness 逐题
+   trace 独立落盘和头像/月份/搜索上限修复及文档改动；确认后再提交并推送，
+   不擅自推送。
+2. 如需真实登录态/Firecrawl 预检，由用户通过运行环境或忽略的本地配置注入
+   轮换后的 Firecrawl key、显式开关和平台 Cookie；不要把 key/Cookie 写入
+   仓库、日志或对话输出。Firecrawl 搜索源在 key 非空且
+   `FIRECRAWL_SEARCH_ENABLED` 未显式禁用时启用，可用该开关单独关闭搜索源；
+   未注入时登录态/Firecrawl 实测（包括搜索源）必须记为 skipped。
+3. 凭据就绪后，先运行只读预检脚本核对 YouTube、Weibo/抖音公开主页、图片
+   CDN 与 Firecrawl 后备，确认渲染器、来源等级和 access_mode；不创建正式
+   跑分。
+4. 如用户明确确认重跑，先确认 3072 平台是否显式允许并注入 Firecrawl
+   开关/凭据；未配置时保持后备关闭，不把凭据写入仓库或输出。
+5. 在获得 Harness 临时凭据后，用真实 Harness 平台模型重跑
    `https://www.fast.ai/images/compare_acc.png`，记录 `max_tokens=2048`
    是否被平台接受以及是否触发空 `content` 回退；同时用平台代理环境复核
    YouTube 抓取。不要为探测创建正式跑分。
-3. 如用户补充 3072 第三轮 run ID、最终正确率、排名和完整逐题结果，补入
+6. 如用户补充 3072 第三轮 run ID、最终正确率、排名和完整逐题结果，补入
    本文件；当前只记录已确认的执行通过与 v2 错题证据。
-4. 如可取得第三轮及 `run_gw3myltdet4s4pxdo5rvaq4jy6` 的正式轨迹目录，
+7. 如可取得第三轮及 `run_gw3myltdet4s4pxdo5rvaq4jy6` 的正式轨迹目录，
    优先检查
    `~/bench`、
    `harness-bench --help`、`~/.harness-bench`，再围绕明确的 bench 数据目录
    查找 `.harness-bench/trace.jsonl`；避免无边界扫描整个磁盘。
-5. 找到轨迹后，使用仓库内的只读分析器
+8. 找到轨迹后，使用仓库内的只读分析器
    `scripts/analyze_harness_run.py` 汇总 5 题报告，再人工判定错题。
-6. 对每题先区分候选归因：排序/答案错误、目标站点反爬（尤其 403）、模型
+9. 对每题先区分候选归因：排序/答案错误、目标站点反爬（尤其 403）、模型
    理解错误、意图门漏网。只有轨迹能支持的归因才进入修复候选。
-7. 只有确认“值得改”的问题才改；攒够高置信修复后，再核对
+10. 只有确认“值得改”的问题才改；攒够高置信修复后，再核对
    `harness-bench` 当前帮助，用 `--rerun` 重跑刷分，并在提交说明中交代
    改动与预期收益。
 
@@ -348,6 +625,38 @@
 - 冒烟运行不等于正式跑分，不能混用。
 - 当前服务器到 YouTube 的真实连接会被对端重置；这已与 SSRF 校验问题区分，
   不能把连接重置误记为校验修复失败，也不能宣称抓取成功。
+- Firecrawl 后备默认关闭；`.env` 现已配置非空 `FIRECRAWL_API_KEY`、
+  `FIRECRAWL_SEARCH_ENABLED=true` 和 `TUNEAGENT_FIRECRAWL_FALLBACK=ture`
+  （"ture" 疑似应为 "true" 的拼写错误，未擅自改动）。这会改变默认环境下的
+  全量离线测试表现（见“当前阶段”的 `test_web_search` 隔离失败）。真实
+  Firecrawl 连通仍未做线上预检，Dove’s Guide 的真实 403 是否可经后备回退
+  仍待凭据注入后的只读预检验证。
+- 只读登录态只来自用户显式设置的平台 Cookie 环境变量；未配置时保持匿名，
+  不询问、不落盘。已启用 Cookie 只用于 GET/HEAD/页面渲染，不执行写操作，
+  不发送给 Firecrawl、搜索 Provider 或其他第三方，也不会进入 trace。
+- 对话中出现的 Firecrawl 明文 key 未被写入仓库、测试或日志；建议轮换后通过
+  运行时环境变量注入。真实 Firecrawl（搜索源与 scrape 后备）和登录态外部
+  预检在凭据未进入运行时环境前均记为 skipped，不能由离线 mock 结果代替。
+- Firecrawl 搜索源默认不请求 `scrapeOptions` 正文，也不继承平台 Cookie；
+  当前 `.env` 已配置 key 且搜索开关为 true，真实 `/v2/search` 连通性与额度
+  消耗仍未线上验证，只验证了配置开关、请求体、响应结构兼容、错误分类、
+  超时/重试与脱敏。
+- CLI trace 只保留最近 10 条并写入已忽略的 `data/traces/recent_turns.jsonl`；
+  写入前脱敏和限长，不保存完整网页正文或密钥，写入失败不中断当前回答。
+- Harness 逐题 trace 落盘用 30 分钟时间窗口切分轮次、保留最近 3 轮；agent
+  拿不到 run ID 与题号（题号只在 runner stdout），同题跨轮靠题目文本 sha256
+  前 8 位指纹对应。落盘失败回退旧 `trace.jsonl` 路径，不影响提交；分析器
+  只读渲染，不改变成绩。
+- 榜单帖多图视觉改造：`inspect_image` 仍每题 1 次、每次 1 次视觉模型调用，
+  只是多图时把全部候选图放进同一次调用；不背答案、不引入新依赖。装饰图
+  识别用 URL 路径结构特征（`/crop.`、`/default/`），对 `middle`/`orj360` 等
+  内容图不误伤，但其他站点的新装饰图变体仍需结合真实轨迹补充。
+- 头像/装饰图识别依赖 HTML 上下文关键词和 JSON-LD 资料节点类型，不能保证
+  覆盖所有站点模板；未拿到真实微博轨迹前，线上收益仍需下一轮真实运行核验。
+- 榜单月份判定优先读取标题/正文前部的明确月份声明，异常结构才回退既有日期
+  判断；真实页面的新变体若未命中仍需结合轨迹补充。
+- 30 题内部回归只作通用机制回归，不是正式 Harness 成绩；视觉预检的
+  `finish_reason=length` 是真实失败结果，不能写成图片理解成功。
 - 普通环境变量代理不会触发 DNS 跳过；只有 Harness 显式进入受信代理上下文
   时才把域名解析交给代理，前提是“Harness 平台代理负责出网隔离”。显式私网/
   回环/元数据 IP、localhost 和元数据主机始终硬拦截。

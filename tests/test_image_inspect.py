@@ -1322,5 +1322,189 @@ class ImageEngineTests(unittest.TestCase):
         self.assertIn("[REDACTED_IMAGE_DATA]", text)
 
 
+class MultiImageVisionTests(unittest.TestCase):
+    def test_inspect_image_evidence_reads_multiple_urls_in_one_call(self) -> None:
+        vision = RecordingVisionClient()
+        calls: list[int] = []
+        second_url = "https://example.com/list.png"
+        with (
+            patch("tuneagent.platforms.web_fetch._validate_remote_url"),
+            patch(
+                "tuneagent.platforms.web_fetch._open_url",
+                return_value=FakeHTTPResponse(PNG_BYTES),
+            ),
+        ):
+            result = inspect_image_evidence(
+                url=IMAGE_URL,
+                urls=[second_url],
+                question="找出名单",
+                vision_client=vision,
+                request_mode="base64",
+                on_model_call=lambda: calls.append(1),
+            )
+
+        self.assertTrue(result["ok"])
+        self.assertEqual(result["image_url"], IMAGE_URL)
+        self.assertEqual(result["image_urls"], [IMAGE_URL, second_url])
+        self.assertEqual(calls, [1])
+        self.assertEqual(len(vision.references), 1)
+        references = vision.references[0]
+        self.assertIsInstance(references, list)
+        self.assertEqual(len(references), 2)
+        self.assertEqual(len(result["fetch_diagnostics"]), 2)
+
+    def test_inspect_image_evidence_skips_failed_fetch_in_multi(self) -> None:
+        vision = RecordingVisionClient()
+        second_url = "https://example.com/list.png"
+
+        def open_url(url, **_kwargs):
+            if "list.png" in str(url):
+                raise OSError("network down")
+            return FakeHTTPResponse(PNG_BYTES)
+
+        with (
+            patch("tuneagent.platforms.web_fetch._validate_remote_url"),
+            patch(
+                "tuneagent.platforms.web_fetch._open_url",
+                side_effect=open_url,
+            ),
+        ):
+            result = inspect_image_evidence(
+                url=IMAGE_URL,
+                urls=[second_url],
+                question="找出名单",
+                vision_client=vision,
+                request_mode="base64",
+            )
+
+        self.assertTrue(result["ok"])
+        self.assertEqual(len(result["fetch_diagnostics"]), 2)
+        self.assertTrue(result["fetch_diagnostics"][0]["ok"])
+        self.assertFalse(result["fetch_diagnostics"][1]["ok"])
+        self.assertEqual(len(vision.references), 1)
+        references = vision.references[0]
+        self.assertTrue(references.startswith("data:image/png;base64,"))
+
+    def test_inspect_image_evidence_fails_when_all_fetch_fail(self) -> None:
+        vision = RecordingVisionClient()
+
+        def open_url(_url, **_kwargs):
+            raise OSError("network down")
+
+        with (
+            patch("tuneagent.platforms.web_fetch._validate_remote_url"),
+            patch(
+                "tuneagent.platforms.web_fetch._open_url",
+                side_effect=open_url,
+            ),
+        ):
+            result = inspect_image_evidence(
+                url=IMAGE_URL,
+                urls=["https://example.com/list.png"],
+                question="找出名单",
+                vision_client=vision,
+                request_mode="base64",
+            )
+
+        self.assertFalse(result["ok"])
+        self.assertIn("抓取失败", result["error"])
+        self.assertEqual(vision.references, [])
+
+    def test_complete_vision_accepts_multiple_references(self) -> None:
+        captured: dict[str, object] = {}
+
+        def create(**kwargs):
+            captured["messages"] = kwargs["messages"]
+            return SimpleNamespace(
+                choices=[
+                    SimpleNamespace(
+                        message=SimpleNamespace(
+                            content='{"answer":"名单","confidence":0.9}'
+                        ),
+                        finish_reason="stop",
+                    )
+                ]
+            )
+
+        config = ModelConfig(
+            name="vision-model",
+            model="deepseek-v4.1-flash",
+            base_url="https://bench.example/v1",
+            api_key_env="VISION_PROBE_KEY",
+        )
+        client = LLMClient(
+            [config],
+            client_factory=lambda _config, _key: SimpleNamespace(
+                chat=SimpleNamespace(
+                    completions=SimpleNamespace(create=create)
+                )
+            ),
+        )
+        with patch.dict(
+            os.environ,
+            {"VISION_PROBE_KEY": "sk-secret-vision-key"},
+            clear=True,
+        ):
+            completion = client.complete_vision(
+                ["data:image/png;base64,AAAA", "data:image/png;base64,BBBB"],
+                "找出名单",
+            )
+
+        user_content = captured["messages"][1]["content"]
+        image_blocks = [
+            block
+            for block in user_content
+            if block.get("type") == "image_url"
+        ]
+        self.assertEqual(len(image_blocks), 2)
+        self.assertEqual(
+            completion.content,
+            '{"answer":"名单","confidence":0.9}',
+        )
+
+    def test_decorative_image_token_crop_and_default(self) -> None:
+        from tuneagent.agent.research import _is_decorative_image
+
+        self.assertTrue(
+            _is_decorative_image(
+                "https://tvax4.sinaimg.cn/crop.0.0.512.512.180/abc.jpg"
+            )
+        )
+        self.assertTrue(
+            _is_decorative_image(
+                "https://n.sinaimg.cn/default/7bd4e141/20251230/sina.png"
+            )
+        )
+        self.assertFalse(
+            _is_decorative_image(
+                "http://wx1.sinaimg.cn/middle/006y2Ctegy1ihuzebypk7j.jpg"
+            )
+        )
+        self.assertFalse(
+            _is_decorative_image(
+                "http://wx4.sinaimg.cn/orj360/006y2Ctegy1ihuzebzs8cj.jpg"
+            )
+        )
+
+    def test_register_image_inspection_attempt_many_counts_once(self) -> None:
+        from tuneagent.agent.research import WebResearchState
+
+        state = WebResearchState()
+        state.register_image_inspection_attempt_many(
+            ["https://a.com/1.jpg", "https://a.com/2.jpg"]
+        )
+
+        self.assertEqual(state.image_inspection_calls, 1)
+        self.assertTrue(state.image_already_inspected("https://a.com/1.jpg"))
+        self.assertTrue(state.image_already_inspected("https://a.com/2.jpg"))
+        self.assertFalse(state.image_already_inspected("https://a.com/3.jpg"))
+
+    def test_inspect_image_tool_exposes_urls_array(self) -> None:
+        properties = INSPECT_IMAGE_TOOL["function"]["parameters"]["properties"]
+        self.assertIn("urls", properties)
+        self.assertEqual(properties["urls"]["type"], "array")
+        self.assertEqual(properties["urls"]["items"], {"type": "string"})
+
+
 if __name__ == "__main__":
     unittest.main()

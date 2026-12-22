@@ -5,21 +5,35 @@ from __future__ import annotations
 import re
 from collections.abc import Iterable, Mapping
 from typing import Any
+from urllib.parse import urlsplit, urlunsplit
 
 from tuneagent.agent.research import normalize_research_url
 
+_URL_WITH_BALANCED_PARENS = (
+    r"(?:[^()\s<>]|\([^()\s<>]*\))+"
+)
 _MARKDOWN_URL = re.compile(
-    r"\[[^\]\n]*\]\(\s*<?(https?://[^)\s>]+)>?(?:\s+[\"'][^\"']*[\"'])?\s*\)",
+    r"\[[^\]\n]*\]\(\s*<?"
+    + r"(https?://"
+    + _URL_WITH_BALANCED_PARENS
+    + r")>?(?:\s+[\"'][^\"']*[\"'])?\s*\)",
     re.IGNORECASE,
 )
 _ANGLE_URL = re.compile(r"<(https?://[^>\s]+)>", re.IGNORECASE)
+_BARE_URL_CHAR = r"[^\s<>\[\]()（）`*、，。；：！？“”‘’\"']"
 _BARE_URL = re.compile(
-    r"https?://[^\s<>\[\]()（）`*、，。；：！？“”‘’\"']+",
+    r"https?://(?:"
+    + _BARE_URL_CHAR
+    + r"|\([^\s<>()（）`*、，。；：！？“”‘’\"']*\))+",
     re.IGNORECASE,
 )
 _BODY_CLAIM = re.compile(
     r"(?:已(?:经)?阅读|已(?:经)?读取(?:了)?(?:网页|页面|原文)?正文|"
     r"正文(?:已|已经)?(?:确认|核实)|原文(?:已|已经)?(?:确认|核实))"
+)
+_BODY_CLAIM_NEGATION = re.compile(
+    r"(?:未|没有|尚未|并未|未能|无法|不能|不可|并非|不是|不)"
+    r"(?:能|曾|经|从|在|对|直接|实际)?[^。；;，,\n]{0,6}$"
 )
 
 
@@ -28,23 +42,48 @@ def _normalize_url(value: Any) -> str:
     return variants[0] if variants else ""
 
 
+def _trim_url_trailing_punctuation(value: str) -> str:
+    text = value.strip()
+    while text and text[-1] in ".,;:!?，。；：！？}]}`*\"'“”‘’":
+        text = text[:-1].rstrip()
+    for opening, closing in (("(", ")"), ("（", "）")):
+        while (
+            text.endswith(closing)
+            and text.count(opening) < text.count(closing)
+        ):
+            text = text[:-1].rstrip()
+    return text
+
+
 def _normalize_url_variants(value: Any) -> tuple[str, ...]:
-    text = str(value or "").strip().rstrip(
-        ".,;:!?，。；：！？）)]}`*\"'“”‘’"
-    )
+    text = _trim_url_trailing_punctuation(str(value or ""))
     if not text:
         return ()
     stripped = normalize_research_url(text)
     if not stripped:
         return ()
     raw_query = normalize_research_url(text, strip_tracking=False)
-    return tuple(
-        dict.fromkeys(
-            candidate
-            for candidate in (stripped, raw_query)
-            if candidate
-        )
-    )
+    variants: list[str] = []
+    for candidate in (stripped, raw_query):
+        if not candidate:
+            continue
+        if candidate not in variants:
+            variants.append(candidate)
+        parsed = urlsplit(candidate)
+        if parsed.scheme in {"http", "https"}:
+            alternate = "https" if parsed.scheme == "http" else "http"
+            changed = urlunsplit(
+                (
+                    alternate,
+                    parsed.netloc,
+                    parsed.path,
+                    parsed.query,
+                    "",
+                )
+            )
+            if changed not in variants:
+                variants.append(changed)
+    return tuple(variants)
 
 
 def _add_url_variants(target: set[str], value: Any) -> None:
@@ -58,8 +97,17 @@ def _extract_url_groups(
         return ()
     groups: list[tuple[str, set[str]]] = []
     seen: set[str] = set()
+    markdown_spans = [
+        (match.start(), match.end())
+        for match in _MARKDOWN_URL.finditer(final_text)
+    ]
     for pattern in (_MARKDOWN_URL, _ANGLE_URL, _BARE_URL):
         for match in pattern.finditer(final_text):
+            if pattern is _BARE_URL and any(
+                start <= match.start() and match.end() <= end
+                for start, end in markdown_spans
+            ):
+                continue
             value = (
                 match.group(1)
                 if match.lastindex is not None
@@ -109,6 +157,9 @@ def _trace_urls(trace: Iterable[Mapping[str, Any]] | None) -> set[str]:
                 _add_url_variants(urls, step.get(key))
             for value in step.get("asset_urls") or ():
                 _add_url_variants(urls, value)
+            for item in step.get("page_links") or ():
+                if isinstance(item, Mapping):
+                    _add_url_variants(urls, item.get("url"))
         elif step_type == "inspect_image":
             if step.get("outcome") != "success":
                 continue
@@ -176,10 +227,19 @@ def check_grounded(
         else valid_content_count_from_trace(trace)
     )
     if valid_count <= 0:
-        match = _BODY_CLAIM.search(final_text or "")
+        match = _first_unsupported_body_claim(final_text or "")
         if match:
             violations.append(
                 "unsupported_body_claim: "
                 f"valid_content_count=0，但回答声称“{match.group(0)}”"
             )
     return tuple(violations)
+
+
+def _first_unsupported_body_claim(text: str) -> re.Match[str] | None:
+    for match in _BODY_CLAIM.finditer(text):
+        prefix = text[max(0, match.start() - 24) : match.start()]
+        if _BODY_CLAIM_NEGATION.search(prefix):
+            continue
+        return match
+    return None
