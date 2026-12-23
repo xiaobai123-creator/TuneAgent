@@ -635,13 +635,13 @@ class HarnessProtocolTests(unittest.TestCase):
                 )
 
         llm = BudgetLLM()
-        self.assertEqual(HARNESS_AGENT_LIMITS.max_tool_rounds, 6)
-        self.assertEqual(HARNESS_AGENT_LIMITS.max_web_searches, 3)
+        self.assertEqual(HARNESS_AGENT_LIMITS.max_tool_rounds, 12)
+        self.assertEqual(HARNESS_AGENT_LIMITS.max_web_searches, 5)
         self.assertEqual(
             HARNESS_AGENT_LIMITS.max_web_searches_per_round,
             1,
         )
-        self.assertEqual(HARNESS_AGENT_LIMITS.max_web_fetches, 4)
+        self.assertEqual(HARNESS_AGENT_LIMITS.max_web_fetches, 8)
         self.assertEqual(HARNESS_AGENT_LIMITS.max_image_inspections, 1)
         self.assertTrue(HARNESS_AGENT_LIMITS.reserve_final_model_call)
 
@@ -655,9 +655,9 @@ class HarnessProtocolTests(unittest.TestCase):
             )
 
         self.assertIn("最终答案", result.answer)
-        self.assertEqual(llm.calls, 6)
-        self.assertEqual(len(llm.tools_seen), 6)
-        self.assertTrue(all(llm.tools_seen[:5]))
+        self.assertEqual(llm.calls, 12)
+        self.assertEqual(len(llm.tools_seen), 12)
+        self.assertTrue(all(llm.tools_seen[:11]))
         self.assertEqual(llm.tools_seen[-1], [])
 
 

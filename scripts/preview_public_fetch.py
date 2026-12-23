@@ -123,6 +123,8 @@ def _redaction_secrets() -> tuple[str, ...]:
         "DOUYIN_COOKIE",
         "ZHIHU_COOKIE",
         "XIAOHONGSHU_COOKIE",
+        "BILIBILI_COOKIE",
+        "KUAISHOU_COOKIE",
         "HTTP_PROXY",
         "HTTPS_PROXY",
         "ALL_PROXY",

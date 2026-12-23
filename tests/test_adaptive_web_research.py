@@ -19,6 +19,10 @@ from tuneagent.agent.research import (
     AgentLimits,
     DomainRateLimiter,
     WebResearchState,
+    _key_source_reason,
+    _url_date_parts,
+    _url_out_of_target_period,
+    detect_navigation,
 )
 from tuneagent.agent.session_view import trace_lines
 from tuneagent.agent.tool_executor import MusicToolExecutor
@@ -1041,7 +1045,13 @@ class AdaptiveResearchTests(unittest.TestCase):
                 [official_url, other_url],
                 authority_tiers={official_url: "official"},
             ),
-            limits=HARNESS_AGENT_LIMITS,
+            limits=AgentLimits(
+                max_tool_rounds=6,
+                max_web_searches=3,
+                max_web_searches_per_round=1,
+                max_web_fetches=4,
+                reserve_final_model_call=True,
+            ),
         )
 
         self.assertEqual(search_mock.call_count, 1)
@@ -1088,6 +1098,168 @@ class AdaptiveResearchTests(unittest.TestCase):
 
         self.assertIn(target, state.key_source_urls)
         self.assertNotIn(unrelated, state.key_source_urls)
+
+    def test_url_date_parts_extracts_path_date_segments(self) -> None:
+        self.assertEqual(
+            _url_date_parts(
+                "https://www2.scut.edu.cn/cs/_t2382/2026/0423/"
+                "c45217a625376/page.psp"
+            ),
+            (2026, 4, 23),
+        )
+        self.assertEqual(
+            _url_date_parts(
+                "https://www2.scut.edu.cn/cs/2024/0829/c22291a560486/page.psp"
+            ),
+            (2024, 8, 29),
+        )
+        self.assertEqual(
+            _url_date_parts(
+                "https://www2.scut.edu.cn/cs/2024/0905/c22291a561117/page.htm"
+            ),
+            (2024, 9, 5),
+        )
+        self.assertEqual(
+            _url_date_parts("https://example.com/cs/2024-08-29/page.htm"),
+            (2024, 8, 29),
+        )
+        self.assertEqual(
+            _url_date_parts("https://example.com/cs/2024/08/"),
+            (2024, 8, None),
+        )
+        self.assertIsNone(
+            _url_date_parts(
+                "https://www2.scut.edu.cn/cs/_t2382/22291/list13.htm"
+            )
+        )
+
+    def test_url_out_of_target_period_compares_year_only(self) -> None:
+        out_of_period = (
+            "https://www2.scut.edu.cn/cs/_t2382/2026/0423/"
+            "c45217a625376/page.psp"
+        )
+        in_period = (
+            "https://www2.scut.edu.cn/cs/2024/0829/c22291a560486/page.psp"
+        )
+        undated = "https://www2.scut.edu.cn/cs/_t2382/22291/list13.htm"
+        self.assertTrue(_url_out_of_target_period(out_of_period, "2024-08-01"))
+        self.assertFalse(_url_out_of_target_period(in_period, "2024-08-01"))
+        self.assertFalse(_url_out_of_target_period(out_of_period, ""))
+        self.assertFalse(_url_out_of_target_period(undated, "2024-08-01"))
+
+    def test_key_source_reason_rejects_out_of_period_url(self) -> None:
+        goal = "统计 2024 年 8 月的本科生通知数量"
+        item = {
+            "title": "本科生通知",
+            "snippet": "计算机科学与工程学院本科生通知",
+            "authority_tier": "official",
+        }
+        in_period = (
+            "https://www2.scut.edu.cn/cs/2024/0829/c22291a560486/page.psp"
+        )
+        out_of_period = (
+            "https://www2.scut.edu.cn/cs/_t2382/2026/0423/"
+            "c45217a625376/page.psp"
+        )
+        self.assertEqual(
+            _key_source_reason(
+                item,
+                in_period,
+                "本科生通知",
+                goal=goal,
+                target_date="2024-08-01",
+            ),
+            "official",
+        )
+        self.assertEqual(
+            _key_source_reason(
+                item,
+                out_of_period,
+                "本科生通知",
+                goal=goal,
+                target_date="2024-08-01",
+            ),
+            "",
+        )
+
+    def test_out_of_period_key_source_is_excluded_from_reservation(
+        self,
+    ) -> None:
+        state = WebResearchState(
+            goal="统计 2024 年 8 月的本科生通知数量",
+            limits=HARNESS_AGENT_LIMITS,
+        )
+        out_of_period = (
+            "https://www2.scut.edu.cn/cs/_t2382/2026/0423/"
+            "c45217a625376/page.psp"
+        )
+        in_period = (
+            "https://www2.scut.edu.cn/cs/2024/0829/c22291a560486/page.psp"
+        )
+        state.key_source_urls[out_of_period] = "official"
+        state.key_source_urls[in_period] = "official"
+
+        self.assertEqual(state.pending_key_source_urls(), [in_period])
+        self.assertNotIn(out_of_period, state.pending_key_source_urls())
+        self.assertEqual(state.exhausted_key_source_urls(), [])
+
+    def test_out_of_period_key_source_does_not_reserve_fetch(self) -> None:
+        state = WebResearchState(
+            goal="统计 2024 年 8 月的本科生通知数量",
+            limits=HARNESS_AGENT_LIMITS,
+        )
+        out_of_period = (
+            "https://www2.scut.edu.cn/cs/_t2382/2026/0423/"
+            "c45217a625376/page.psp"
+        )
+        state.key_source_urls[out_of_period] = "official"
+
+        self.assertEqual(
+            state.fetch_reservation_reason("https://example.com/other"),
+            "",
+        )
+        self.assertEqual(
+            state.search_reservation_reason(
+                "本科生通知",
+                tool_rounds_remaining=1,
+            ),
+            "",
+        )
+
+    def test_page_path_recognizes_numeric_list_pages(self) -> None:
+        for url in (
+            "https://www2.scut.edu.cn/cs/p39840c44910/list30.htm",
+            "https://www2.scut.edu.cn/cs/p39840c44910/list34.htm",
+            "https://example.com/news/index5.html",
+            "https://example.com/news3.htm",
+            "https://example.com/news/list_30.htm",
+        ):
+            self.assertEqual(detect_navigation(url), "pagination", url)
+        self.assertEqual(
+            detect_navigation("https://example.com/notices/page.htm"),
+            "",
+        )
+
+    def test_navigation_fetch_is_exempt_from_reservation(self) -> None:
+        state = WebResearchState(
+            goal="统计 2024 年 8 月的本科生通知数量",
+            limits=HARNESS_AGENT_LIMITS,
+        )
+        key_source = "https://example.com/notices/official-record"
+        state.key_source_urls[key_source] = "official"
+        state.fetch_calls = state.limits.max_web_fetches - 1
+
+        # 分页列表页即使存在未读关键来源，也不被保留拦截
+        self.assertEqual(
+            state.fetch_reservation_reason(
+                "https://www2.scut.edu.cn/cs/p39840c44910/list30.htm"
+            ),
+            "",
+        )
+        # 非导航 URL 仍按原逻辑保留
+        self.assertTrue(
+            state.fetch_reservation_reason("https://example.com/other")
+        )
 
     def test_key_source_relevance_gate_precedes_all_reason_entries(
         self,
@@ -1352,7 +1524,13 @@ class AdaptiveResearchTests(unittest.TestCase):
         result, llm, _events, search_mock, fetch_mock = self._run(
             handler,
             search_side_effect=search,
-            limits=HARNESS_AGENT_LIMITS,
+            limits=AgentLimits(
+                max_tool_rounds=6,
+                max_web_searches=3,
+                max_web_searches_per_round=1,
+                max_web_fetches=4,
+                reserve_final_model_call=True,
+            ),
         )
 
         self.assertEqual(search_mock.call_count, 3)

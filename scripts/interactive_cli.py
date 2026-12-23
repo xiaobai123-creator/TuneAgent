@@ -34,6 +34,7 @@ except ImportError as error:
 
 from tuneagent.agent.engine import AgentEngine
 from tuneagent.agent.events import AgentEvent, EventKind
+from tuneagent.agent.research import AgentLimits
 from tuneagent.agent.llm_client import (
     LLMClient,
     LLMClientError,
@@ -373,7 +374,15 @@ def main() -> int:
         llm_client = None
 
     tools = MusicToolExecutor(PROJECT_ROOT, adapter_mode="auto")
-    engine = AgentEngine(llm_client, tools)
+    engine = AgentEngine(
+        llm_client,
+        tools,
+        limits=AgentLimits(
+            max_web_fetches=8,
+            max_web_searches=5,
+            max_turn_seconds=150,
+        ),
+    )
     auth_service = NeteaseAuthService(PROJECT_ROOT)
     render_banner(console, engine)
     session_state = SessionState()

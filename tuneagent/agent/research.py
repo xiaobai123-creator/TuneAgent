@@ -256,7 +256,7 @@ _DATE_NAV_TEXT = re.compile(
 )
 _PAGE_PATH = re.compile(
     r"(?:^|/)(?:(?:page|pages|p)(?:/|-)?\d+(?:/|$)|"
-    r"(?:index|list|news)[_-]\d+\.s?html?$)",
+    r"(?:index|list|news)[_-]?\d+\.s?html?$)",
     re.IGNORECASE,
 )
 _ARCHIVE_PATH = re.compile(
@@ -297,11 +297,14 @@ _COMMUNITY_HOSTS = {
     "baike.baidu.com",
     "bilibili.com",
     "douyin.com",
+    "kuaishou.com",
     "weibo.com",
     "xiaohongshu.com",
     "zhihu.com",
 }
 _SOCIAL_POST_HOSTS = {
+    "bilibili.com",
+    "kuaishou.com",
     "mp.weixin.qq.com",
     "weibo.cn",
     "weibo.com",
@@ -822,6 +825,77 @@ def _text_contains_target_date(text: str, target_date: str) -> bool:
     return bool(re.search(pattern, text))
 
 
+_URL_DATE_PATTERNS: tuple[re.Pattern[str], ...] = (
+    # /YYYY/MM/DD/ or /YYYY/MM/  (separate path segments)
+    re.compile(
+        r"/(?P<year>(?:19|20)\d{2})"
+        r"/(?P<month>0?[1-9]|1[0-2])"
+        r"(?:/(?P<day>0?[1-9]|[12]\d|3[01]))?"
+        r"(?=/|\.|$)"
+    ),
+    # /YYYY/MMDD/  (month and day concatenated into one segment)
+    re.compile(
+        r"/(?P<year>(?:19|20)\d{2})"
+        r"/(?P<month>0?[1-9]|1[0-2])(?P<day>0?[1-9]|[12]\d|3[01])"
+        r"(?=/|\.|$)"
+    ),
+    # /YYYY-MM-DD/ or /YYYY-MM/  (dash-separated)
+    re.compile(
+        r"/(?P<year>(?:19|20)\d{2})"
+        r"-(?P<month>0?[1-9]|1[0-2])"
+        r"(?:-(?P<day>0?[1-9]|[12]\d|3[01]))?"
+        r"(?=/|\.|$)"
+    ),
+)
+
+
+def _url_date_parts(url: str) -> tuple[int, int, int | None] | None:
+    """Extract ``(year, month, day|None)`` from a date segment in a URL path.
+
+    Recognizes ``/2026/0423/``, ``/2024/08/29/``, ``/2024-08-29/`` and
+    ``/2024/08/`` style segments. Returns ``None`` when no valid date is
+    present, so undated URLs (e.g. list pages) are never filtered.
+    """
+
+    try:
+        path = urllib.parse.urlsplit(str(url or "").strip()).path
+    except ValueError:
+        return None
+    if not path:
+        return None
+    for pattern in _URL_DATE_PATTERNS:
+        match = pattern.search(path)
+        if not match:
+            continue
+        year = int(match.group("year"))
+        month = int(match.group("month"))
+        day_value = match.group("day")
+        day = int(day_value) if day_value else None
+        if 1 <= month <= 12 and (day is None or 1 <= day <= 31):
+            return year, month, day
+    return None
+
+
+def _url_out_of_target_period(url: str, target_date: str) -> bool:
+    """True when a URL carries an explicit year that disagrees with the goal.
+
+    Deliberately conservative: only a clear year mismatch counts as
+    out-of-period, so same-year pagination links and undated URLs are
+    unaffected.
+    """
+
+    if not target_date:
+        return False
+    try:
+        target_year = int(str(target_date).split("-", 1)[0])
+    except (TypeError, ValueError):
+        return False
+    parts = _url_date_parts(url)
+    if parts is None:
+        return False
+    return parts[0] != target_year
+
+
 _CN_NUMERAL_MONTHS = {
     "一": 1,
     "二": 2,
@@ -911,7 +985,10 @@ def _key_source_reason(
     url: str,
     query: str,
     goal: str = "",
+    target_date: str = "",
 ) -> str:
+    if _url_out_of_target_period(url, target_date):
+        return ""
     parsed = urllib.parse.urlsplit(url)
     hostname = (parsed.hostname or "").casefold()
     title = str(item.get("title") or "")
@@ -1632,7 +1709,12 @@ class WebResearchState:
             self.visual_evidence_urls.append(normalized)
 
     def pending_key_source_urls(self) -> list[str]:
-        """Return unread key sources that still have retry capacity."""
+        """Return unread key sources that still have retry capacity.
+
+        Out-of-period URLs are skipped defensively so a clearly wrong
+        year (e.g. a current page while counting a past interval) cannot
+        consume the reserved fetch budget.
+        """
 
         max_attempts = max(1, self.limits.max_key_source_fetch_attempts)
         return [
@@ -1640,6 +1722,7 @@ class WebResearchState:
             for url in self.key_source_urls
             if url not in self._fetch_succeeded
             and self._fetch_attempts.get(url, 0) < max_attempts
+            and not _url_out_of_target_period(url, self.target_date)
         ]
 
     def exhausted_key_source_urls(self) -> list[str]:
@@ -1651,11 +1734,14 @@ class WebResearchState:
             for url in self.key_source_urls
             if url not in self._fetch_succeeded
             and self._fetch_attempts.get(url, 0) >= max_attempts
+            and not _url_out_of_target_period(url, self.target_date)
         ]
 
     def fetch_reservation_reason(self, url: str) -> str:
         """Protect enough fetch slots to finish an unread key source."""
 
+        if detect_navigation(url):
+            return ""
         pending = self.pending_key_source_urls()
         if not pending:
             return ""
@@ -1763,6 +1849,7 @@ class WebResearchState:
                 url,
                 query,
                 goal=self.goal,
+                target_date=self.target_date,
             )
             if key_reason and url not in self.key_source_urls:
                 self.key_source_urls[url] = key_reason

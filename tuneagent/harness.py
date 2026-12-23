@@ -56,11 +56,12 @@ HARNESS_RUN_GAP_SECONDS = 30 * 60
 HARNESS_MAX_RUN_DIRS = 3
 HARNESS_REQUEST_TIMEOUT_SECONDS = 30.0
 HARNESS_AGENT_LIMITS = AgentLimits(
-    max_tool_rounds=6,
-    max_web_searches=3,
+    max_tool_rounds=12,
+    max_web_searches=5,
     max_web_searches_per_round=1,
-    max_web_fetches=4,
+    max_web_fetches=8,
     reserve_final_model_call=True,
+    max_turn_seconds=150,
 )
 
 _MARKDOWN_IMAGE = re.compile(r"!\[[^\]]*\]\((https?://[^)]+)\)")

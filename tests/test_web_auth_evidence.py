@@ -210,6 +210,50 @@ class WebAuthenticationTests(unittest.TestCase):
         )
         self.assertEqual(invalid.profiles, ())
 
+    def test_cookie_parser_skips_trailing_placeholder_segment(self) -> None:
+        config = load_web_auth_config(
+            {"WEIBO_COOKIE": "SUB=secret-a; SUBP=secret-b; ..."}
+        )
+        self.assertEqual(
+            [profile.platform for profile in config.profiles],
+            ["weibo"],
+        )
+        self.assertEqual(
+            config.profiles[0].cookie_header,
+            "SUB=secret-a; SUBP=secret-b",
+        )
+
+    def test_cookie_parser_rejects_bare_token_without_name(self) -> None:
+        config = load_web_auth_config(
+            {"ZHIHU_COOKIE": "2|1:0|10:1797927224|token-tail"}
+        )
+        self.assertEqual(config.profiles, ())
+
+    def test_bilibili_and_kuaishou_cookies_enable_profiles(self) -> None:
+        config = load_web_auth_config(
+            {
+                "BILIBILI_COOKIE": "SESSDATA=bili-secret; bili_jct=bili-jct",
+                "KUAISHOU_COOKIE": "did=ks-secret",
+            }
+        )
+        self.assertEqual(
+            [profile.platform for profile in config.profiles],
+            ["bilibili", "kuaishou"],
+        )
+        self.assertEqual(
+            config.profile_for_url(
+                "https://www.bilibili.com/video/BV1xx"
+            ).platform,
+            "bilibili",
+        )
+        self.assertEqual(
+            config.profile_for_url(
+                "https://www.kuaishou.com/profile/abc"
+            ).platform,
+            "kuaishou",
+        )
+        self.assertIsNone(config.profile_for_url("http://bilibili.com/video/1"))
+
     def test_auth_cookie_is_sent_only_to_matching_https_hosts(self) -> None:
         cookie = "SUB=weibo-secret-1; SUBP=weibo-secret-2"
         page = FakeResponse(

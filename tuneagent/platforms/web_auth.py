@@ -6,6 +6,7 @@ import contextlib
 import contextvars
 import os
 import re
+import sys
 import urllib.parse
 from dataclasses import dataclass, field
 from typing import Mapping
@@ -30,6 +31,16 @@ _AUTH_ENV_RULES: tuple[tuple[str, str, tuple[str, ...]], ...] = (
         "xiaohongshu",
         "XIAOHONGSHU_COOKIE",
         ("xiaohongshu.com",),
+    ),
+    (
+        "bilibili",
+        "BILIBILI_COOKIE",
+        ("bilibili.com",),
+    ),
+    (
+        "kuaishou",
+        "KUAISHOU_COOKIE",
+        ("kuaishou.com",),
     ),
 )
 _COOKIE_NAME = re.compile(r"^[!#$%&'*+\-.^_`|~0-9A-Za-z]+$")
@@ -137,10 +148,11 @@ def _parse_cookie_header(raw_value: str) -> tuple[str, tuple[tuple[str, str], ..
         part = raw_part.strip()
         if not part:
             continue
+        # Skip non-``name=value`` segments (e.g. a trailing ``...``
+        # placeholder or ``HttpOnly``/``Secure`` flags) instead of rejecting
+        # the whole header, so partially valid cookies still parse.
         if "=" not in part:
-            if part.casefold() in {"httponly", "secure"}:
-                continue
-            return None
+            continue
         name, value = part.split("=", 1)
         name = name.strip()
         value = value.strip()
@@ -158,6 +170,28 @@ def _parse_cookie_header(raw_value: str) -> tuple[str, tuple[tuple[str, str], ..
     return header, pairs
 
 
+_WARNED_INVALID_COOKIES: set[str] = set()
+
+
+def _warn_invalid_cookie(platform: str, raw_value: str) -> None:
+    """Emit a non-secret warning when a configured cookie fails to parse."""
+
+    if platform in _WARNED_INVALID_COOKIES:
+        return
+    _WARNED_INVALID_COOKIES.add(platform)
+    stripped = raw_value.strip()
+    hint = ""
+    if stripped.endswith("..."):
+        hint = "（疑似被截断，结尾为 \"...\"）"
+    elif "=" not in stripped:
+        hint = "（缺少 name=value 键值对，请写成 name=<token> 形式）"
+    print(
+        f"[tuneagent] 警告：平台 {platform} 的登录态 Cookie 未通过解析，"
+        f"将以匿名方式访问该平台{hint}。",
+        file=sys.stderr,
+    )
+
+
 def load_web_auth_config(
     environ: Mapping[str, str] | None = None,
 ) -> WebAuthConfig:
@@ -166,8 +200,11 @@ def load_web_auth_config(
     env = os.environ if environ is None else environ
     profiles: list[WebAuthProfile] = []
     for platform, env_name, domains in _AUTH_ENV_RULES:
-        parsed = _parse_cookie_header(str(env.get(env_name, "")))
+        raw_value = str(env.get(env_name, "") or "")
+        parsed = _parse_cookie_header(raw_value)
         if parsed is None:
+            if raw_value.strip():
+                _warn_invalid_cookie(platform, raw_value)
             continue
         cookie_header, cookie_pairs = parsed
         profiles.append(

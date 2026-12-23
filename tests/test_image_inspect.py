@@ -13,6 +13,7 @@ from unittest.mock import patch
 
 from tuneagent.agent.engine import AgentEngine, SYSTEM_PROMPT
 from tuneagent.agent.grounding import check_grounded
+from tuneagent.agent.research import AgentLimits
 from tuneagent.agent.image_inspect import (
     MAX_IMAGE_BYTES,
     MAX_VISION_IMAGE_REFERENCE_CHARS,
@@ -1153,13 +1154,17 @@ class ImageEngineTests(unittest.TestCase):
         _result, llm, _events = self._run(
             handler,
             user_text=f"请读取截图 {IMAGE_URL}",
+            limits=AgentLimits(
+                max_tool_rounds=6,
+                reserve_final_model_call=True,
+            ),
         )
 
         self.assertEqual(llm.vision_calls, 1)
         self.assertEqual(llm.complete_calls, 5)
         self.assertEqual(
             llm.complete_calls + llm.vision_calls,
-            HARNESS_AGENT_LIMITS.max_tool_rounds,
+            6,
         )
         self.assertEqual(llm.complete_tools_seen[-1], [])
 
@@ -1181,6 +1186,10 @@ class ImageEngineTests(unittest.TestCase):
         result, llm, _events = self._run(
             second_handler,
             user_text=f"请读取截图 {IMAGE_URL}",
+            limits=AgentLimits(
+                max_tool_rounds=6,
+                reserve_final_model_call=True,
+            ),
         )
         self.assertEqual(llm.vision_calls, 1)
         self.assertTrue(
@@ -1213,6 +1222,10 @@ class ImageEngineTests(unittest.TestCase):
         late_result, late_llm, _events = self._run(
             late_handler,
             user_text=f"请读取截图 {IMAGE_URL}",
+            limits=AgentLimits(
+                max_tool_rounds=6,
+                reserve_final_model_call=True,
+            ),
         )
         self.assertEqual(late_llm.complete_calls, 6)
         self.assertEqual(late_llm.vision_calls, 0)
