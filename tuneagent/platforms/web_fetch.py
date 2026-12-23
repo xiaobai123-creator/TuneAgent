@@ -1218,9 +1218,25 @@ def _render_with_playwright(
 ) -> str:
     factory = playwright_factory or _default_playwright_factory
     with factory() as playwright:
-        browser = playwright.chromium.launch(headless=True)
+        browser = playwright.chromium.launch(
+            headless=True,
+            args=[
+                "--no-sandbox",
+                "--disable-dev-shm-usage",
+                "--disable-blink-features=AutomationControlled",
+            ],
+        )
         try:
-            context = browser.new_context()
+            context = browser.new_context(
+                user_agent=USER_AGENT,
+                viewport={"width": 1280, "height": 800},
+                locale="zh-CN",
+                timezone_id="Asia/Shanghai",
+            )
+            context.add_init_script(
+                "Object.defineProperty(navigator, 'webdriver', "
+                "{get: () => undefined});"
+            )
             try:
                 profile = current_web_auth_profile(url)
                 if profile is not None:
@@ -1257,25 +1273,42 @@ def _render_with_playwright(
                         route.continue_()
 
                 page.route("**/*", route_handler)
-                page.goto(
-                    url,
-                    wait_until="domcontentloaded",
-                    timeout=max(
-                        1,
-                        int(
-                            _effective_timeout(
-                                PLAYWRIGHT_TIMEOUT_MS / 1000
-                            )
-                            * 1000
-                        ),
+                timeout_ms = max(
+                    1,
+                    int(
+                        _effective_timeout(
+                            PLAYWRIGHT_TIMEOUT_MS / 1000
+                        )
+                        * 1000
                     ),
                 )
+                page.goto(
+                    url,
+                    wait_until="load",
+                    timeout=timeout_ms,
+                )
+                # SPAs (e.g. Zhihu) often trigger client-side redirects or
+                # renders after the load event; settle briefly before reading.
+                try:
+                    page.wait_for_load_state(
+                        "networkidle",
+                        timeout=min(timeout_ms, 6000),
+                    )
+                except Exception:
+                    pass
                 if final_url_sink is not None:
                     current_url = str(getattr(page, "url", "") or "").strip()
                     if current_url:
                         _validate_remote_url(current_url)
                         final_url_sink(current_url)
-                return str(page.content())
+                content = ""
+                for _attempt in range(3):
+                    try:
+                        content = str(page.content())
+                        break
+                    except Exception:
+                        page.wait_for_timeout(500)
+                return content
             finally:
                 context.close()
         finally:

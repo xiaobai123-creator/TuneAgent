@@ -53,7 +53,7 @@ from tuneagent.platforms.real_download import RealDownloadError
 
 APP_VERSION = "0.1.0"
 DEFAULT_PROMPT = "国风 按热度 前15"
-COMMANDS = ("/help", "/model", "/login", "/trace", "/history", "/exit")
+COMMANDS = ("/help", "/model", "/login", "/trace", "/history", "/clear", "/exit")
 _BANNER_LINES = (
     " _____ _   _ _   _ _____    _    ____ _____ _   _ _____",
     "|_   _| | | | \\ | | ____|  / \\  / ___| ____| \\ | |_   _|",
@@ -100,7 +100,7 @@ def render_banner(console: Console, engine: AgentEngine) -> None:
         "Mode",
         "Netease live search" if engine.online else "Offline Mock fallback",
     )
-    status.add_row("Commands", "/model  /login  /trace  /history  /help  /exit")
+    status.add_row("Commands", "/model  /login  /trace  /history  /clear  /help  /exit")
     console.print(
         Panel(
             status,
@@ -444,6 +444,7 @@ def main() -> int:
                         "- `/login` 录入并验证网易云 Cookie\n"
                         "- `/trace` 查看完整过程，`/trace 3` 查看单步\n"
                         "- `/history` 查看最近 15 组问答\n"
+                        "- `/clear` 清屏并清空上下文与历史\n"
                         "- `/exit` 退出"
                     ),
                     border_style="bright_blue",
@@ -478,6 +479,15 @@ def main() -> int:
             continue
         if lowered == "/login":
             interactive_login(console, auth_service)
+            continue
+        if lowered == "/clear":
+            console.clear()
+            # 额外清掉滚动缓冲区（scrollback），达到 Linux `clear` 的效果
+            sys.stdout.write("\x1b[3J")
+            sys.stdout.flush()
+            engine.reset_conversation()
+            session_state = SessionState()
+            console.print("[dim]已清屏并清空上下文与历史，可重新提问。[/dim]")
             continue
         if user_text.startswith("/"):
             console.print("[red]未知命令，输入 /help 查看帮助。[/red]")

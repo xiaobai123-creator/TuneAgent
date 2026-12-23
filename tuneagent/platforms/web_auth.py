@@ -158,8 +158,10 @@ def _parse_cookie_header(raw_value: str) -> tuple[str, tuple[tuple[str, str], ..
         value = value.strip()
         if name.casefold() in _COOKIE_ATTRIBUTES:
             continue
-        if not name or not value or not _COOKIE_NAME.fullmatch(name):
+        if not name or not _COOKIE_NAME.fullmatch(name):
             return None
+        if not value:
+            continue  # skip empty-value fields (e.g. placeholder d_c0=)
         if _CONTROL_CHAR.search(value):
             return None
         parsed[name] = value

@@ -124,6 +124,9 @@ class FakePlaywrightContext:
     def new_page(self) -> FakePlaywrightPage:
         return self.page
 
+    def add_init_script(self, script: str) -> None:
+        del script
+
     def close(self) -> None:
         self.closed = True
 
@@ -137,7 +140,8 @@ class FakePlaywrightBrowser:
         self.context = FakePlaywrightContext(html, route_urls)
         self.closed = False
 
-    def new_context(self) -> FakePlaywrightContext:
+    def new_context(self, **kwargs) -> FakePlaywrightContext:
+        del kwargs
         return self.context
 
     def close(self) -> None:

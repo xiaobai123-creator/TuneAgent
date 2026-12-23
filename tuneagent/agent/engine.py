@@ -371,6 +371,11 @@ SYSTEM_PROMPT = """你是 TuneAgent，一个中文音乐搜索、下载与公开
      读多页时，在同一条消息里发出多个 web_fetch 并行读取相邻列表页（系统
      会并行执行、减少轮次消耗），不要一页一页串行翻页；只读与目标区间
      相关的页，年份明显不符（超期）的页面不要反复重试，以免占用保留额度；
+   - 网页返回登录墙、安全验证、403 或空正文时，可改试该平台的公开 API
+     （如知乎 api.zhihu.com/v4/...、微博 m.weibo.cn/api/...、B 站
+     api.bilibili.com/...），API 常返回结构化 JSON 且更少被反爬拦截；带登录态
+     的 API 请求可能返回更多字段，但部分字段（如知乎赞同数）可能已下线，
+     缺失时应结合搜索摘要与第三方转载交叉补全；
    - 已成功读取的规范化 URL 不重复抓取，完全相同查询不重复搜索；
      关键来源抓取失败时可重试，但不超过 3 次；
    - 连续两次没有新增唯一来源或有效正文时系统会停止检索（不含导航页和
@@ -498,6 +503,11 @@ class AgentEngine:
             {"role": "system", "content": system_prompt}
         ]
         self.session_tool_urls: set[str] = set()
+
+    def reset_conversation(self) -> None:
+        """Reset the conversation so the next turn starts fresh."""
+        self.messages = self.messages[:1]  # 仅保留系统提示
+        self.session_tool_urls = set()
 
     @property
     def online(self) -> bool:

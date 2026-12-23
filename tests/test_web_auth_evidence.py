@@ -223,6 +223,25 @@ class WebAuthenticationTests(unittest.TestCase):
             "SUB=secret-a; SUBP=secret-b",
         )
 
+    def test_cookie_parser_skips_empty_value_fields(self) -> None:
+        config = load_web_auth_config(
+            {"ZHIHU_COOKIE": "z_c0=secret-1; d_c0=; _zap=; _xsrf="}
+        )
+        self.assertEqual(
+            [profile.platform for profile in config.profiles],
+            ["zhihu"],
+        )
+        self.assertEqual(
+            config.profiles[0].cookie_header,
+            "z_c0=secret-1",
+        )
+
+    def test_cookie_parser_rejects_all_empty_fields(self) -> None:
+        config = load_web_auth_config(
+            {"ZHIHU_COOKIE": "d_c0=; _zap=; _xsrf="}
+        )
+        self.assertEqual(config.profiles, ())
+
     def test_cookie_parser_rejects_bare_token_without_name(self) -> None:
         config = load_web_auth_config(
             {"ZHIHU_COOKIE": "2|1:0|10:1797927224|token-tail"}
