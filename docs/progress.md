@@ -1,6 +1,6 @@
 # TuneAgent 进度交接
 
-> 最后更新：2026-12-22（Asia/Shanghai）
+> 最后更新：2026-12-26（Asia/Shanghai）
 >
 > 这是给新会话恢复上下文用的交接文件，不是完整项目说明书。这里只记录
 > 无法从当前代码、现有 docs 和 Git 历史直接恢复的信息。开工前仍应检查
@@ -31,7 +31,21 @@
   并最小适配只读分析器识别新文件；2026-12-23 又针对「答案藏在帖子配图且
   一帖多图」的榜单/互动榜类题做通用改造：`inspect_image` 支持 `urls` 一次
   读多张候选图（1 次视觉调用覆盖多图、不增模型预算），并补全 `/crop.` 头像
-  与 `/default/` 默认图的装饰识别，**全部改动尚未提交**，等待用户审阅。
+  与 `/default/` 默认图的装饰识别。此后又陆续完成多轮通用改进并已提交推送：
+  （1）超期 URL 不晋升关键来源 + 分页/列表页免于 `reserve_fetch` 拦截（修
+  华南理工「统计某时间段通知数量」分页计数题）；（2）把打分入口
+  `HARNESS_AGENT_LIMITS` 预算从 4 抓取/6 轮/3 搜索提高到 8/12/5 并显式
+  `max_turn_seconds=150`（仍低于老师 3 分钟限制），同步本地 CLI 口径；
+  （3）cookie 解析容错（跳过尾部 `...` 与空值字段、失败可见告警）、新增
+  bilibili/kuaishou 登录态平台并同步脱敏名单；（4）安装 Playwright + 伪装
+  （真实 UA/视口/关自动化标志）+ 修 SPA 渲染时序，使知乎可经
+  `api.zhihu.com/v4/...` 带登录态读取；（5）SYSTEM_PROMPT 增补「获赞最高
+  =赞同数」「网页被登录墙/安全验证拦截时改试公开 API」等判据，及 CLI `/clear`
+  清屏命令。2026-12-26 再修「王者世界包打听 11 月榜」：把 `fetch_reservation_reason`
+  的保留力度从「最多 3 次」降为「只留最后 1 次」，避免把剩余额度锁给无关
+  关键来源、误拦正确榜单转载页；并针对榜单图 OCR 做「新浪图片 middle/thumbnail
+  等小档自动升级到 large + 视觉提示词逐字转写/区分形近字」优化（不换模型）。
+  **本轮 reserve 放松 + 图片分辨率升级 + OCR 提示词 3 处改动尚未提交**。
 - 2026-12-23 榜单帖多图视觉改造后，全量离线测试为
   **370 passed, 126 subtests passed**（以 `FIRECRAWL_API_KEY=""` 与
   `FIRECRAWL_SEARCH_ENABLED=false` 覆盖运行时环境后）。默认 `.env` 环境因
@@ -92,6 +106,37 @@ Harness 逐题 trace 独立落盘和 2026-12-23 的榜单帖多图视觉读取�
 提交并推送。未经用户确认不创建正式 Harness 成绩。2026-12-22 的
 `websearch-bench@v2`（15 题）本轮执行已全部提交成功（见下节），但最终
 正确率、排名和逐题对错仍无仓库记录；3071 的 7 题错题定位作为历史问题保留。
+
+### 2026-12-26 reserve_fetch 放松 + 榜单图分辨率升级与 OCR 提示词（未提交）
+
+- **问题一（王者世界包打听 11 月榜答错）**：正确榜单转载页
+  `sina.cn/news/detail/5371368045548039.html` 被 `reserve_fetch` 连拦 3 次，
+  导致全程没机会 `inspect_image` 读榜单图，最终答「未找到」（正确答案
+  `来自宇宙的锦鲤`）。根因是 `fetch_reservation_reason` 按
+  `max_key_source_fetch_attempts` 计算 `needed`（最多 3），剩余额度 ≤3 时把
+  额度全锁给「关键来源」，误拦正确候选页。
+- **修复一**：`fetch_reservation_reason` 删除 `attempts`/`needed`，改为
+  只有 `remaining_slots <= 1`（只剩最后 1 次额度）才为关键来源保留、其余放行。
+  `max_key_source_fetch_attempts` 仍被 `pending_key_source_urls` 用于重试判定，
+  不受影响。同步把两个依赖旧保留力度的回归测试预算参数下调
+  （`max_web_fetches` 4→2、6→4），语义不变。
+- **问题二（榜单图 OCR 认错字）**：能读到榜单图了，但视觉模型把「锦鲤」认成
+  「橙捏」、「利土豆」认成「一□土豆」。三个叠加因素：①视觉模型
+  `deepseek-flash` 偏弱（用户选择本次不换模型）；②抓的是新浪 `middle` 小图
+  （约 440px），`fetch_image_safe`/`inspect_image_evidence` 无任何分辨率升级；
+  ③`VISION_SYSTEM_PROMPT` 只讲折线图逐点比较，无 OCR 规则。
+- **修复二（分辨率升级）**：`image_inspect.py` 新增 `_upgrade_image_url`，对
+  `*.sinaimg.cn/com` 图片把 `thumbnail/small/bmiddle/middle` 升级为 `large`
+  （约 690px），返回 `[升级URL, 原URL]`；`orj360`/`large`/`mw690` 等较大档位与
+  非新浪域名不动。`inspect_image_evidence` 抓取循环对每个候选 URL 先抓高分辨率、
+  失败回退原 URL。
+- **修复二（OCR 提示词）**：`VISION_SYSTEM_PROMPT` 追加「出现文字/昵称/名单
+  时逐字转写、不臆测不补字、区分形近字（锦鲤/橙捏、利/一、Frusty/Flustty）、
+  拿不准写"无法辨认"、榜单按实际顺序逐项列出」。
+- **边界**：不改模型、不新增依赖；分辨率升级是通用改进（对所有新浪/微博图片
+  生效），不针对具体题目。新增 2 例回归（`_upgrade_image_url` 升级/不变，
+  `inspect_image_evidence` 高分辨率优先+回退），全量
+  **384 passed, 126 subtests passed**。
 
 ### 2026-12-23 榜单帖多图一次视觉读取 + 补全装饰图过滤（未提交）
 

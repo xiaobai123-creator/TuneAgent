@@ -1759,18 +1759,11 @@ class WebResearchState:
         )
         if remaining_slots <= 0:
             return ""
-        attempts = self._fetch_attempts.get(pending[0], 0)
-        needed = min(
-            remaining_slots,
-            max(
-                1,
-                self.limits.max_key_source_fetch_attempts - attempts,
-            ),
-        )
-        if remaining_slots <= needed:
+        # 只保留最后 1 次额度给关键来源，其余放行，避免误拦正确候选页
+        if remaining_slots <= 1:
             return (
                 f"仅剩 {remaining_slots} 次抓取额度，需优先为关键来源"
-                f" {pending[0]} 保留 {needed} 次尝试"
+                f" {pending[0]} 保留 1 次尝试"
             )
         return ""
 

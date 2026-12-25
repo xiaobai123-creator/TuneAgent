@@ -17,6 +17,7 @@ from tuneagent.agent.research import AgentLimits
 from tuneagent.agent.image_inspect import (
     MAX_IMAGE_BYTES,
     MAX_VISION_IMAGE_REFERENCE_CHARS,
+    _upgrade_image_url,
     fetch_image_safe,
     inspect_image_evidence,
     parse_vision_content,
@@ -550,6 +551,71 @@ class ImageInspectionTests(unittest.TestCase):
             "不得改写成“未找到”",
             finalization,
         )
+
+    def test_upgrade_image_url_sina_sizes(self) -> None:
+        self.assertEqual(
+            _upgrade_image_url("http://wx1.sinaimg.cn/middle/abc.jpg"),
+            [
+                "http://wx1.sinaimg.cn/large/abc.jpg",
+                "http://wx1.sinaimg.cn/middle/abc.jpg",
+            ],
+        )
+        self.assertEqual(
+            _upgrade_image_url("https://tvax4.sinaimg.cn/thumbnail/abc.png"),
+            [
+                "https://tvax4.sinaimg.cn/large/abc.png",
+                "https://tvax4.sinaimg.cn/thumbnail/abc.png",
+            ],
+        )
+        self.assertEqual(
+            _upgrade_image_url("https://wx1.sinaimg.com/small/abc.webp")[0],
+            "https://wx1.sinaimg.com/large/abc.webp",
+        )
+        self.assertEqual(
+            _upgrade_image_url("https://wx1.sinaimg.com/bmiddle/abc.jpg")[0],
+            "https://wx1.sinaimg.com/large/abc.jpg",
+        )
+        # 已较大的档位不升级
+        for url in (
+            "https://wx1.sinaimg.cn/large/abc.jpg",
+            "https://wx1.sinaimg.cn/orj360/abc.jpg",
+            "https://wx1.sinaimg.cn/mw690/abc.jpg",
+        ):
+            self.assertEqual(_upgrade_image_url(url), [url])
+        # 非新浪域名不升级
+        self.assertEqual(
+            _upgrade_image_url("https://example.com/middle/abc.jpg"),
+            ["https://example.com/middle/abc.jpg"],
+        )
+
+    def test_upgrades_sina_middle_to_large_with_fallback(self) -> None:
+        middle = "http://wx1.sinaimg.cn/middle/abc.jpg"
+        large = "http://wx1.sinaimg.cn/large/abc.jpg"
+
+        def open_side_effect(url: str, **kwargs: object):
+            del kwargs
+            if url == middle:
+                raise OSError("404 not found")
+            return FakeHTTPResponse(PNG_BYTES, final_url=large)
+
+        vision = RecordingVisionClient()
+        with (
+            patch("tuneagent.platforms.web_fetch._validate_remote_url"),
+            patch(
+                "tuneagent.platforms.web_fetch._open_url",
+                side_effect=open_side_effect,
+            ),
+        ):
+            result = inspect_image_evidence(
+                url=middle,
+                question="读取榜单第一名昵称",
+                vision_client=vision,
+                request_mode="url",
+            )
+
+        self.assertTrue(result["ok"])
+        self.assertEqual(result["final_url"], large)
+        self.assertEqual(vision.references, [large])
 
     def test_length_truncation_is_not_reported_as_unreadable(self) -> None:
         def create(**kwargs: object):

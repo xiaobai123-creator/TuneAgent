@@ -7,6 +7,7 @@ import json
 import re
 from dataclasses import dataclass, field
 from typing import Any, Callable, Mapping
+from urllib.parse import urlsplit, urlunsplit
 
 from tuneagent.agent.llm_client import (
     MAX_VISION_IMAGE_REFERENCE_CHARS,
@@ -190,6 +191,46 @@ def fetch_image_safe(
     )
 
 
+_SINA_IMAGE_HOST_SUFFIXES = ("sinaimg.cn", "sinaimg.com")
+_SINA_SMALL_SIZE = re.compile(r"/(?:thumbnail|small|bmiddle|middle)/")
+
+
+def _upgrade_image_url(url: str) -> list[str]:
+    """Return higher-resolution variants to try first, then the original.
+
+    Sina/Weibo image CDNs serve several sizes (``thumbnail``, ``small``,
+    ``middle``, ``large``...). Small sizes hurt OCR, so we prefer ``large``
+    and fall back to the original URL when the larger variant fails.
+    """
+
+    text = str(url or "").strip()
+    if not text:
+        return []
+    try:
+        parsed = urlsplit(text)
+    except ValueError:
+        return [text]
+    hostname = (parsed.hostname or "").casefold().rstrip(".")
+    if not any(
+        hostname == suffix or hostname.endswith("." + suffix)
+        for suffix in _SINA_IMAGE_HOST_SUFFIXES
+    ):
+        return [text]
+    upgraded_path = _SINA_SMALL_SIZE.sub("/large/", parsed.path, count=1)
+    if upgraded_path == parsed.path:
+        return [text]
+    upgraded = urlunsplit(
+        (
+            parsed.scheme,
+            parsed.netloc,
+            upgraded_path,
+            parsed.query,
+            parsed.fragment,
+        )
+    )
+    return [upgraded, text]
+
+
 def build_image_data_uri(image: FetchedImage) -> str:
     """Encode fetched bytes as a size-limited base64 data URI."""
 
@@ -328,10 +369,15 @@ def inspect_image_evidence(
     fetched_images: list[FetchedImage] = []
     fetch_diagnostics: list[dict[str, Any]] = []
     for candidate_url in target_urls:
-        fetched, fetch_error = fetch_image_safe(
-            candidate_url,
-            referer=referer or None,
-        )
+        fetched: FetchedImage | None = None
+        fetch_error = ""
+        for attempt_url in _upgrade_image_url(candidate_url):
+            fetched, fetch_error = fetch_image_safe(
+                attempt_url,
+                referer=referer or None,
+            )
+            if fetched is not None:
+                break
         if fetched is None:
             fetch_diagnostics.append(
                 {"url": candidate_url, "ok": False, "error": fetch_error}

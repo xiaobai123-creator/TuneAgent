@@ -1049,7 +1049,7 @@ class AdaptiveResearchTests(unittest.TestCase):
                 max_tool_rounds=6,
                 max_web_searches=3,
                 max_web_searches_per_round=1,
-                max_web_fetches=4,
+                max_web_fetches=2,
                 reserve_final_model_call=True,
             ),
         )
@@ -1457,7 +1457,7 @@ class AdaptiveResearchTests(unittest.TestCase):
         state = WebResearchState(
             goal="查找 Dove's Guide 中 Arundel Castle 的钟楼资料",
             limits=AgentLimits(
-                max_web_fetches=6,
+                max_web_fetches=4,
                 max_key_source_fetch_attempts=3,
             ),
         )
