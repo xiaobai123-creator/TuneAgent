@@ -8,6 +8,7 @@ import inspect
 import json
 import re
 import time
+import types
 from dataclasses import replace
 from typing import Any, Callable, Mapping
 
@@ -26,6 +27,7 @@ from tuneagent.agent.image_inspect import (
 from tuneagent.agent.playbook_registry import (
     base_system_prompt,
     build_system_prompt,
+    select_site_guides,
 )
 from tuneagent.agent.llm_client import (
     AllModelsFailedError,
@@ -88,6 +90,8 @@ _OFFLINE_WEB_PATTERN = re.compile(
     r"官方(?:发布|文档|网站)|https?://)",
     re.IGNORECASE,
 )
+_MAX_BATCH_FETCH_URLS = 10
+_MAX_BATCH_PAGE_CHARS = 3000
 _WEB_TOOL_NAMES = {"web_search", "web_fetch"}
 _IMAGE_TOOL_NAME = "inspect_image"
 _RESEARCH_TOOL_NAMES = _WEB_TOOL_NAMES | {_IMAGE_TOOL_NAME}
@@ -377,12 +381,14 @@ class AgentEngine:
         ]
         self.session_tool_urls: set[str] = set()
         self.active_playbooks: tuple[str, ...] = ()
+        self.active_site_guides: tuple[str, ...] = ()
 
     def reset_conversation(self) -> None:
         """Reset the conversation so the next turn starts fresh."""
         self.messages = [{"role": "system", "content": SYSTEM_PROMPT}]
         self.session_tool_urls = set()
         self.active_playbooks = ()
+        self.active_site_guides = ()
 
     def _turn_extra_constraints(self) -> str:
         if self.limits.max_web_searches_per_round is None:
@@ -467,6 +473,10 @@ class AgentEngine:
             extra_constraints=self._turn_extra_constraints(),
         )
         self.active_playbooks = active_playbooks
+        self.active_site_guides = tuple(
+            guide.playbook_id
+            for guide in select_site_guides(normalized_text)
+        )
         self.messages[0] = {"role": "system", "content": system_content}
         self.messages.append({"role": "user", "content": normalized_text})
         research = WebResearchState(
@@ -512,6 +522,7 @@ class AgentEngine:
                     events=tuple(events),
                     research_trace=research.trace(),
                     active_playbooks=self.active_playbooks,
+                    active_site_guides=self.active_site_guides,
                     web_gate_triggered=web_gate_triggered,
                     gate_defied=gate_defied,
                     grounding_violations=grounding_violations,
@@ -532,6 +543,7 @@ class AgentEngine:
                     events=tuple(events),
                     research_trace=research.trace(),
                     active_playbooks=self.active_playbooks,
+                    active_site_guides=self.active_site_guides,
                     web_gate_triggered=web_gate_triggered,
                     gate_defied=gate_defied,
                     grounding_violations=grounding_violations,
@@ -597,6 +609,7 @@ class AgentEngine:
                     events=tuple(events),
                     research_trace=research.trace(),
                     active_playbooks=self.active_playbooks,
+                    active_site_guides=self.active_site_guides,
                     web_gate_triggered=web_gate_triggered,
                     gate_defied=gate_defied,
                     grounding_violations=grounding_violations,
@@ -801,6 +814,7 @@ class AgentEngine:
                 events=tuple(events),
                 research_trace=research.trace(),
                 active_playbooks=self.active_playbooks,
+                active_site_guides=self.active_site_guides,
                 web_gate_triggered=web_gate_triggered,
                 gate_defied=gate_defied,
                 grounding_violations=grounding_violations,
@@ -820,6 +834,7 @@ class AgentEngine:
             events=tuple(events),
             research_trace=research.trace(),
             active_playbooks=self.active_playbooks,
+            active_site_guides=self.active_site_guides,
             web_gate_triggered=web_gate_triggered,
             gate_defied=gate_defied,
             grounding_violations=grounding_violations,
@@ -961,6 +976,44 @@ class AgentEngine:
             }
             emit(EventKind.ERROR, f"工具参数解析失败：{error}")
             return content
+
+        if call.name == "web_fetch":
+            raw_urls = arguments.get("urls")
+            single_url = arguments.get("url")
+            batch_urls: list[str] = []
+            if isinstance(single_url, str) and single_url.strip():
+                batch_urls.append(single_url.strip())
+            if isinstance(raw_urls, list):
+                for item in raw_urls:
+                    if isinstance(item, str) and item.strip():
+                        value = item.strip()
+                        if value not in batch_urls:
+                            batch_urls.append(value)
+            if len(batch_urls) > 1:
+                return self._execute_web_fetch_urls_batch(
+                    call,
+                    batch_urls,
+                    arguments,
+                    research,
+                    emit,
+                    confirm_download,
+                    continue_reason,
+                    media_intent=media_intent,
+                    user_text=user_text,
+                    image_intent=image_intent,
+                    new_searches_in_round=new_searches_in_round,
+                )
+            if len(batch_urls) == 1 and not (
+                isinstance(single_url, str) and single_url.strip()
+            ):
+                arguments["url"] = batch_urls[0]
+            elif not batch_urls:
+                return {
+                    "ok": False,
+                    "error": "web_fetch 需要提供 url 或至少一个非空字符串的 urls",
+                    "blocked": "invalid_url",
+                    "research": research.budget_context(),
+                }
 
         if call.name == _IMAGE_TOOL_NAME:
             return self._execute_inspect_image(
@@ -1350,6 +1403,135 @@ class AgentEngine:
             content["research"] = research.budget_context()
             outcomes.append((call, content))
         return outcomes
+
+    def _execute_web_fetch_urls_batch(
+        self,
+        call: Any,
+        urls: list[str],
+        arguments: Mapping[str, Any],
+        research: WebResearchState,
+        emit: Callable[..., None],
+        confirm_download: ConfirmationHandler | None,
+        continue_reason: str,
+        *,
+        media_intent: bool,
+        user_text: str,
+        image_intent: bool,
+        new_searches_in_round: int,
+    ) -> dict[str, Any]:
+        """Fetch multiple requested pages within one tool call.
+
+        Each page still follows normal budget, dedupe, safety, host-health, and
+        step-recording rules; the outer result aggregates page summaries and
+        readable text so a batch of pagination URLs consumes one model tool
+        round while preserving per-page evidence and diagnostics.
+        """
+
+        selected_urls = urls[:_MAX_BATCH_FETCH_URLS]
+        requested_max_chars = arguments.get("max_chars", 8000)
+        if (
+            not isinstance(requested_max_chars, int)
+            or isinstance(requested_max_chars, bool)
+            or requested_max_chars < 1
+        ):
+            requested_max_chars = 8000
+        per_page_chars = max(
+            500,
+            min(requested_max_chars, _MAX_BATCH_PAGE_CHARS),
+        )
+        pages: list[dict[str, Any]] = []
+        combined_parts: list[str] = []
+        all_assets: list[dict[str, Any]] = []
+        verified_assets: list[str] = []
+        for index, url in enumerate(selected_urls, start=1):
+            sub_call = types.SimpleNamespace(
+                id=f"{getattr(call, 'id', 'fetch')}:page-{index}",
+                name="web_fetch",
+                arguments_json=json.dumps(
+                    {"url": url, "max_chars": per_page_chars},
+                    ensure_ascii=False,
+                ),
+            )
+            content = self._execute_tool_call(
+                sub_call,
+                research,
+                emit,
+                confirm_download,
+                continue_reason,
+                media_intent=media_intent,
+                user_text=user_text,
+                image_intent=image_intent,
+                new_searches_in_round=new_searches_in_round,
+            )
+            ok = content.get("ok") is True and not content.get("blocked")
+            page_content = str(content.get("content") or "")
+            title = str(content.get("title") or "")
+            final_url = str(content.get("final_url") or content.get("url") or url)
+            page_summary = {
+                "index": index,
+                "url": url,
+                "final_url": final_url,
+                "ok": ok,
+                "blocked": str(content.get("blocked") or ""),
+                "title": title,
+                "content_chars": len(page_content),
+                "error": str(content.get("error") or ""),
+                "renderer": str(content.get("renderer") or ""),
+                "truncated": bool(content.get("truncated")),
+            }
+            pages.append(page_summary)
+            if ok and page_content.strip():
+                header = f"## 页面 {index}"
+                if title:
+                    header += f"：{title}"
+                header += f"（{final_url}）"
+                combined_parts.append(header + "\n" + page_content)
+            raw_assets = content.get("assets")
+            if isinstance(raw_assets, list):
+                all_assets.extend(
+                    dict(item)
+                    for item in raw_assets
+                    if isinstance(item, Mapping)
+                )
+            raw_verified = content.get("verified_asset_urls")
+            if isinstance(raw_verified, list):
+                for item in raw_verified:
+                    if isinstance(item, str) and item not in verified_assets:
+                        verified_assets.append(item)
+
+        successful = [page for page in pages if page["ok"]]
+        errors = [
+            f"{page['url']}: {page['blocked'] or page['error'] or '失败'}"
+            for page in pages
+            if not page["ok"]
+        ]
+        first_success = next(
+            (page for page in pages if page["ok"]),
+            pages[0] if pages else {},
+        )
+        return {
+            "ok": bool(successful),
+            "batch": True,
+            "url": urls[0],
+            "final_url": str(first_success.get("final_url") or urls[0]),
+            "title": f"批量读取 {len(selected_urls)} 个页面",
+            "content": "\n\n".join(combined_parts),
+            "truncated": any(page["truncated"] for page in pages),
+            "content_type": "text/html",
+            "renderer": "batch",
+            "metadata": {
+                "batch": True,
+                "page_count": len(selected_urls),
+                "success_count": len(successful),
+                "pages": pages,
+            },
+            "pages": pages,
+            "assets": all_assets,
+            "verified_asset_urls": verified_assets,
+            "artifact": None,
+            "error": "" if successful else "；".join(errors[:5]),
+            "research": research.budget_context(),
+        }
 
     def _run_queued_fetch(
         self,
@@ -2427,6 +2609,11 @@ class AgentEngine:
                     "firecrawl_fallback": firecrawl_fallback,
                     "primary_error": primary_error,
                     "fetch_attempts": fetch_attempts,
+                    "structured_data_summary": (
+                        metadata.get("structured_data_summary")
+                        if isinstance(metadata, Mapping)
+                        else None
+                    ),
                 },
             }
         )

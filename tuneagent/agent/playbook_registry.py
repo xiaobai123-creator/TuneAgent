@@ -16,7 +16,9 @@ from pathlib import Path
 from typing import Any
 
 PLAYBOOK_DIR = Path(__file__).resolve().with_name("playbooks")
+SITE_GUIDE_DIR = Path(__file__).resolve().with_name("site_guides")
 MAX_PLAYBOOKS_PER_TURN = 2
+MAX_SITE_GUIDES_PER_TURN = 1
 
 _PLAYBOOK_TITLES = {
     "web_research": "联网资料检索通用方法",
@@ -27,6 +29,18 @@ _PLAYBOOK_TITLES = {
     "ambiguity_planning": "模糊查询与出处类问题规划",
     "structured_sources": "结构化数据与动态/受保护站点访问通用方法",
 }
+_SITE_GUIDE_TITLES = {
+    "zhihu": "知乎公开资料访问说明",
+    "weibo": "微博公开资料访问说明",
+    "douyin": "抖音公开资料访问说明",
+    "youtube": "YouTube 公开频道资料访问说明",
+}
+_SITE_GUIDE_RULES: tuple[tuple[str, tuple[str, ...]], ...] = (
+    ("zhihu", ("知乎", "zhihu.com")),
+    ("weibo", ("微博", "weibo.cn", "weibo.com")),
+    ("douyin", ("抖音", "douyin.com", "iesdouyin.com")),
+    ("youtube", ("youtube", "youtu.be")),
+)
 
 # Generic task-intent lexicons. Keep these abstract: no benchmark entities,
 # answers, account names, dates, or fixed URLs.
@@ -98,6 +112,41 @@ def base_system_prompt() -> str:
     """Return the short invariant system prompt shared by every turn."""
 
     return load_playbook("base").content
+
+
+@lru_cache(maxsize=32)
+def load_site_guide(guide_id: str) -> Playbook:
+    """Load one on-demand domain guide by stable identifier."""
+
+    filename = guide_id if guide_id.endswith(".md") else f"{guide_id}.md"
+    key = Path(filename).stem
+    path = SITE_GUIDE_DIR / filename
+    return Playbook(
+        playbook_id=f"site:{key}",
+        title=_SITE_GUIDE_TITLES.get(key, key),
+        content=path.read_text(encoding="utf-8").strip(),
+    )
+
+
+def select_site_guides(
+    user_text: str,
+    *,
+    max_guides: int = MAX_SITE_GUIDES_PER_TURN,
+) -> tuple[Playbook, ...]:
+    """Select at most one generic domain guide when the turn names a platform."""
+
+    if max_guides <= 0:
+        return ()
+    text = " ".join(str(user_text or "").split()).casefold()
+    if not text:
+        return ()
+    for guide_id, markers in _SITE_GUIDE_RULES:
+        if any(marker.casefold() in text for marker in markers):
+            try:
+                return (load_site_guide(guide_id),)[:max_guides]
+            except OSError:
+                return ()
+    return ()
 
 
 def detect_task_modes(
@@ -186,6 +235,10 @@ def build_system_prompt(
     for playbook in playbooks:
         sections.append(
             f"## 按需加载的操作指引：{playbook.title}\n{playbook.content}"
+        )
+    for guide in select_site_guides(user_text):
+        sections.append(
+            f"## 按需加载的站点说明：{guide.title}\n{guide.content}"
         )
     if extra_constraints.strip():
         sections.append(extra_constraints.strip())

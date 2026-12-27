@@ -910,6 +910,48 @@ def _url_out_of_target_period(url: str, target_date: str) -> bool:
     return parts[0] != target_year
 
 
+_PUBLISHED_DATE_PART = re.compile(
+    r"(?<!\d)((?:19|20)\d{2})\s*[-/年.]\s*(\d{1,2})(?!\d)"
+)
+
+
+def _item_out_of_target_period(
+    item: Mapping[str, Any],
+    target_date: str,
+) -> bool:
+    """Return True when a result's explicit published month is off-target."""
+
+    if not target_date:
+        return False
+    parts = [part for part in str(target_date).split("-") if part]
+    if not parts:
+        return False
+    try:
+        target_year = int(parts[0])
+        target_month = int(parts[1]) if len(parts) > 1 else None
+    except ValueError:
+        return False
+    raw_date = (
+        item.get("published")
+        or item.get("date")
+        or item.get("pub_date")
+        or item.get("publish_date")
+        or ""
+    )
+    match = _PUBLISHED_DATE_PART.search(str(raw_date))
+    if not match:
+        return False
+    year = int(match.group(1))
+    month = int(match.group(2))
+    if not 1 <= month <= 12:
+        return False
+    if year != target_year:
+        return True
+    if target_month is not None and month != target_month:
+        return True
+    return False
+
+
 _CN_NUMERAL_MONTHS = {
     "一": 1,
     "二": 2,
@@ -1002,6 +1044,10 @@ def _key_source_reason(
     target_date: str = "",
 ) -> str:
     if _url_out_of_target_period(url, target_date):
+        return ""
+    if _item_out_of_target_period(item, target_date):
+        return ""
+    if is_social_post_url(url):
         return ""
     parsed = urllib.parse.urlsplit(url)
     hostname = (parsed.hostname or "").casefold()

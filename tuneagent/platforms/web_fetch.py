@@ -30,6 +30,7 @@ from tuneagent.platforms.firecrawl_fetch import (
     firecrawl_fallback_enabled,
     redact_sensitive_text,
 )
+from tuneagent.platforms.structured_data import summarize_structured_payload
 from tuneagent.platforms.web_auth import (
     WebAuthProfile,
     current_web_auth_profile,
@@ -1211,6 +1212,8 @@ def _looks_like_login_wall(
     if html and _PASSWORD_INPUT.search(html):
         if _LOGIN_TEXT.search(content) or len(content.strip()) < 1200:
             return True
+    if _LOGIN_TEXT.search(content) and len(content.strip()) < 1200:
+        return True
     return False
 
 
@@ -1577,18 +1580,24 @@ def _fetch_web_once(
     fallback_reason = ""
     if media_type in {"text/html", "application/xhtml+xml"}:
         parsed = _extract_html_page(text, final_url)
-        if _looks_like_login_wall(
+        static_login_wall = _looks_like_login_wall(
             final_url,
             html=text,
             content=parsed.content,
-        ):
+        )
+        effective_profile = (
+            current_web_auth_profile(final_url) or initial_profile
+        )
+        if static_login_wall and effective_profile is None:
             raise _access_boundary_error(
                 final_url,
                 initial_profile=initial_profile,
             )
         source_is_shell = is_spa_shell(text)
-        needs_browser = source_is_shell or (
-            media_intent and not parsed.assets
+        needs_browser = (
+            source_is_shell
+            or (media_intent and not parsed.assets)
+            or static_login_wall
         )
         if needs_browser and _browser_fallback_enabled():
             try:
@@ -1608,7 +1617,10 @@ def _fetch_web_once(
                 ):
                     raise _access_boundary_error(
                         final_url,
-                        initial_profile=initial_profile,
+                        initial_profile=(
+                            current_web_auth_profile(final_url)
+                            or initial_profile
+                        ),
                     )
             except Exception as error:
                 if isinstance(error, WebAccessBoundaryError):
@@ -1619,6 +1631,18 @@ def _fetch_web_once(
             else:
                 parsed = rendered
                 renderer = "playwright"
+        if static_login_wall and renderer != "playwright":
+            error = _access_boundary_error(
+                final_url,
+                initial_profile=effective_profile,
+            )
+            if renderer_error:
+                error = WebAccessBoundaryError(
+                    f"{error}（带登录态浏览器渲染失败：{renderer_error}）",
+                    access_mode=error.access_mode,
+                    auth_profile=error.auth_profile,
+                )
+            raise error
         title = parsed.title
         content = parsed.content
         metadata = dict(parsed.metadata)
@@ -1641,6 +1665,9 @@ def _fetch_web_once(
     truncated = byte_limited or len(content) > max_chars
     if truncated:
         content = content[:max_chars]
+    structured_summary = summarize_structured_payload(content, media_type)
+    if structured_summary:
+        metadata["structured_data_summary"] = structured_summary
     verified_asset_urls = [
         str(asset.get("url") or "")
         for asset in assets
@@ -1796,6 +1823,9 @@ def _firecrawl_result(
             metadata.setdefault(key, value)
     if links:
         metadata["page_links"] = links
+    structured_summary = summarize_structured_payload(content, content_type)
+    if structured_summary:
+        metadata["structured_data_summary"] = structured_summary
     metadata["primary_renderer"] = "static_or_playwright"
     verified_asset_urls = [
         str(asset.get("url") or "")

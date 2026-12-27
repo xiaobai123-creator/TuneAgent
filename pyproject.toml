@@ -50,7 +50,7 @@ all = [
 include = ["tuneagent*"]
 
 [tool.setuptools.package-data]
-"tuneagent.agent" = ["playbooks/*.md"]
+"tuneagent.agent" = ["playbooks/*.md", "site_guides/*.md"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
