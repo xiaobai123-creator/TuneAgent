@@ -248,7 +248,9 @@ class RuntimeGuardTests(unittest.TestCase):
         result = self._engine(llm).run_turn("请总结这个知识点")
 
         self.assertEqual(llm.calls, 2)
-        self.assertIn("证据校验警告：", result.final_text)
+        self.assertNotIn("证据校验警告：", result.final_text)
+        self.assertNotIn("https://evil.example/source", result.final_text)
+        self.assertIn("来源链接未能核实", result.final_text)
         self.assertEqual(
             result.grounding_violations,
             ("ungrounded_url: https://evil.example/source",),

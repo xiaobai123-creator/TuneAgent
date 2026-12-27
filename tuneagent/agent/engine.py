@@ -2827,7 +2827,7 @@ class AgentEngine:
                 "距离总时限剩余时间不足，跳过模型证据修正，"
                 "直接使用确定性修正与证据边界。",
             )
-            return self._append_grounding_warning(final_text, violations), violations
+            return self._sanitize_ungrounded_output(final_text, violations), violations
         self.messages.append({"role": "user", "content": instruction})
         try:
             if self.llm_client is None:
@@ -2860,7 +2860,10 @@ class AgentEngine:
                 self.messages.pop()
 
         if not corrected:
-            return self._append_grounding_warning(final_text, violations), violations
+            return (
+                self._sanitize_ungrounded_output(final_text, violations),
+                violations,
+            )
         corrected_violations = check_grounded(
             corrected,
             trace,
@@ -2869,7 +2872,7 @@ class AgentEngine:
         )
         if corrected_violations:
             return (
-                self._append_grounding_warning(
+                self._sanitize_ungrounded_output(
                     corrected,
                     corrected_violations,
                 ),
@@ -3087,10 +3090,27 @@ class AgentEngine:
         final_text: str,
         violations: tuple[str, ...],
     ) -> str:
-        return cls._append_note(
-            final_text,
-            "证据校验警告：" + "；".join(violations),
-        )
+        # Kept for backward compatibility; internal violation codes are not
+        # appended to user-facing answers any more.
+        return cls._sanitize_ungrounded_output(final_text, violations)
+
+    @classmethod
+    def _sanitize_ungrounded_output(
+        cls,
+        final_text: str,
+        violations: tuple[str, ...],
+    ) -> str:
+        """Remove raw ungrounded URLs/internal codes from user-facing text."""
+
+        text = str(final_text or "")
+        for violation in violations:
+            marker = "ungrounded_url:"
+            if not violation.startswith(marker):
+                continue
+            url = violation[len(marker) :].strip()
+            if url:
+                text = text.replace(url, "（来源链接未能核实）")
+        return text
 
     @staticmethod
     def _blank_matches(pattern: re.Pattern[str], value: str) -> str:
