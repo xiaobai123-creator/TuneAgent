@@ -378,7 +378,7 @@ def main() -> int:
         llm_client,
         tools,
         limits=AgentLimits(
-            max_web_fetches=8,
+            max_web_fetches=10,
             max_web_searches=5,
             max_turn_seconds=150,
         ),

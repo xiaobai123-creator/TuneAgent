@@ -16,10 +16,10 @@ from tuneagent.agent.trace_store import (
 
 
 class TraceStoreTests(unittest.TestCase):
-    def test_keeps_only_latest_ten_turns(self) -> None:
+    def test_keeps_only_latest_twenty_five_turns(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             path = Path(tmp) / "traces" / "recent_turns.jsonl"
-            for index in range(1, 13):
+            for index in range(1, 29):
                 saved = append_trace_turn(
                     f"question {index}",
                     f"answer {index}",
@@ -35,15 +35,15 @@ class TraceStoreTests(unittest.TestCase):
                 self.assertEqual(saved, path)
 
             entries = load_trace_turns(path)
-            self.assertEqual(len(entries), 10)
+            self.assertEqual(len(entries), 25)
             self.assertEqual(
                 [entry["question"] for entry in entries],
-                [f"question {index}" for index in range(3, 13)],
+                [f"question {index}" for index in range(4, 29)],
             )
-            self.assertEqual(entries[-1]["final_answer"], "answer 12")
+            self.assertEqual(entries[-1]["final_answer"], "answer 28")
             self.assertIn("timestamp", entries[-1])
             lines = path.read_text(encoding="utf-8").splitlines()
-            self.assertEqual(len(lines), 10)
+            self.assertEqual(len(lines), 25)
             for line in lines:
                 json.loads(line)
 

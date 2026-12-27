@@ -24,6 +24,7 @@ from tuneagent.agent.image_inspect import (
     SUPPORTED_IMAGE_CONTENT_TYPES,
     inspect_image_evidence,
 )
+from tuneagent.agent.image_variants import image_url_variants
 from tuneagent.agent.playbook_registry import (
     base_system_prompt,
     build_system_prompt,
@@ -93,6 +94,26 @@ _OFFLINE_WEB_PATTERN = re.compile(
 _MAX_BATCH_FETCH_URLS = 10
 _MAX_BATCH_PAGE_CHARS = 3000
 _WEB_TOOL_NAMES = {"web_search", "web_fetch"}
+_HTTP_URL_TOKEN = re.compile(r"https?://[^\s,，;；<>\"']+")
+
+
+def _split_fetch_url_argument(value: Any) -> list[str]:
+    """Accept a single URL or a comma/whitespace-separated URL batch."""
+
+    if not isinstance(value, str):
+        return []
+    text = value.strip()
+    if not text:
+        return []
+    tokens = _HTTP_URL_TOKEN.findall(text)
+    if len(tokens) >= 2:
+        ordered: list[str] = []
+        for token in tokens:
+            cleaned = token.rstrip(".,;，。；)）]】")
+            if cleaned and cleaned not in ordered:
+                ordered.append(cleaned)
+        return ordered
+    return [text]
 _IMAGE_TOOL_NAME = "inspect_image"
 _RESEARCH_TOOL_NAMES = _WEB_TOOL_NAMES | {_IMAGE_TOOL_NAME}
 _MAX_TRACE_CANDIDATES = 10
@@ -981,12 +1002,12 @@ class AgentEngine:
             raw_urls = arguments.get("urls")
             single_url = arguments.get("url")
             batch_urls: list[str] = []
-            if isinstance(single_url, str) and single_url.strip():
-                batch_urls.append(single_url.strip())
+            for item in _split_fetch_url_argument(single_url):
+                if item not in batch_urls:
+                    batch_urls.append(item)
             if isinstance(raw_urls, list):
                 for item in raw_urls:
-                    if isinstance(item, str) and item.strip():
-                        value = item.strip()
+                    for value in _split_fetch_url_argument(item):
                         if value not in batch_urls:
                             batch_urls.append(value)
             if len(batch_urls) > 1:
@@ -1713,26 +1734,45 @@ class AgentEngine:
 
         valid_urls: list[str] = []
         valid_normalized: list[str] = []
+        seen_valid_normalized: set[str] = set()
         any_ranking_image_ready = False
         last_reject: tuple[str, str] | None = None
         for candidate, norm in zip(target_urls, normalized_targets):
-            if research.image_already_inspected(norm):
+            matched_norm = (
+                norm if norm in research.image_candidate_urls else ""
+            )
+            if not matched_norm:
+                for candidate_norm in research.image_candidate_urls:
+                    variants = {
+                        normalize_research_url(variant)
+                        for variant in image_url_variants(candidate_norm)
+                    }
+                    if norm in variants:
+                        matched_norm = candidate_norm
+                        break
+            validation_norm = matched_norm or norm
+            if research.image_already_inspected(validation_norm):
                 continue
-            candidate_ok = norm in research.image_candidate_urls
+            candidate_ok = bool(matched_norm)
             image_search_candidate = (
                 image_intent and norm in research.known_url_sources
             )
-            ranking_image_ready = research.ranking_post_image_ready(norm)
+            ranking_image_ready = research.ranking_post_image_ready(
+                validation_norm
+            )
             if (
-                research.image_period_mismatch(norm)
-                and norm not in research.user_urls
+                research.image_period_mismatch(validation_norm)
+                and validation_norm not in research.user_urls
             ):
                 last_reject = (
                     "该配图来自非目标月份榜单帖，不能作为本题视觉证据",
                     "period_mismatch",
                 )
                 continue
-            if research.image_is_decorative(norm) and not image_search_candidate:
+            if (
+                research.image_is_decorative(validation_norm)
+                and not image_search_candidate
+            ):
                 last_reject = (
                     "该图片是页面头像/图标等装饰候选，不作为本题视觉证据",
                     "decorative_image",
@@ -1744,8 +1784,13 @@ class AgentEngine:
                     "image_not_relevant",
                 )
                 continue
-            valid_urls.append(candidate)
-            valid_normalized.append(norm)
+            if validation_norm in seen_valid_normalized:
+                continue
+            seen_valid_normalized.add(validation_norm)
+            # Prefer the canonical discovered URL so the image inspector can
+            # try its own high-resolution variants first and fall back safely.
+            valid_urls.append(validation_norm if matched_norm else candidate)
+            valid_normalized.append(validation_norm)
             any_ranking_image_ready = (
                 any_ranking_image_ready or ranking_image_ready
             )
@@ -3108,8 +3153,22 @@ class AgentEngine:
             if not violation.startswith(marker):
                 continue
             url = violation[len(marker) :].strip()
-            if url:
-                text = text.replace(url, "（来源链接未能核实）")
+            if not url:
+                continue
+            escaped = re.escape(url)
+            # Remove complete Markdown links containing the ungrounded URL
+            # prefix first, then any bare URL token that starts with it
+            # (including trailing encoded query fragments).
+            text = re.sub(
+                r"\[[^\]]*\]\([^)]*" + escaped + r"[^)]*\)",
+                "（来源链接未能核实）",
+                text,
+            )
+            text = re.sub(
+                escaped + r"""[^\s<>"'，。；、！？）】`]*""",
+                "（来源链接未能核实）",
+                text,
+            )
         return text
 
     @staticmethod

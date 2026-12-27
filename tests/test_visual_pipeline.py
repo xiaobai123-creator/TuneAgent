@@ -158,6 +158,71 @@ class InspectImageArgumentTests(unittest.TestCase):
         self.assertNotEqual(image_steps[0].get("blocked"), "invalid_image_url")
 
 
+    def test_engine_accepts_high_resolution_variant_of_candidate(self) -> None:
+        middle = "http://wx1.sinaimg.cn/middle/abc.jpg"
+        large = "http://wx1.sinaimg.cn/large/abc.jpg"
+
+        def handler(call_number, messages, tools):
+            del messages, tools
+            if call_number == 1:
+                return LLMCompletion(
+                    content="",
+                    tool_calls=(
+                        SimpleNamespace(
+                            id="img-large",
+                            name="inspect_image",
+                            arguments_json=(
+                                '{"url":"' + large + '","question":"读取"}'
+                            ),
+                        ),
+                    ),
+                    model_name="fake",
+                )
+            return LLMCompletion(
+                content="读取完成 VISION-7391",
+                tool_calls=(),
+                model_name="fake",
+            )
+
+        llm = FakeEngineLLM(
+            handler,
+            vision_completion=SimpleNamespace(
+                content='{"answer":"VISION-7391","confidence":0.95}',
+                reasoning_content="",
+                model_name="vision-fake",
+            ),
+        )
+        engine = AgentEngine(
+            llm,
+            MusicToolExecutor(PROJECT_ROOT, adapter_mode="mock"),
+            limits=HARNESS_AGENT_LIMITS,
+        )
+        opened: list[str] = []
+
+        def open_url(url, **_kwargs):
+            opened.append(str(url))
+            return FakeHTTPResponse(PNG_BYTES, final_url=str(url))
+
+        with (
+            patch("tuneagent.platforms.web_fetch._validate_remote_url"),
+            patch(
+                "tuneagent.platforms.web_fetch._open_url",
+                side_effect=open_url,
+            ),
+        ):
+            result = engine.run_turn(f"请读取这张图片：{middle}")
+        self.assertEqual(llm.vision_calls, 1)
+        self.assertIn("VISION-7391", result.final_text)
+        image_steps = [
+            step
+            for step in result.research_trace
+            if step.get("type") == "inspect_image"
+        ]
+        self.assertEqual(len(image_steps), 1)
+        self.assertNotEqual(image_steps[0].get("blocked"), "image_not_relevant")
+        self.assertTrue(image_steps[0].get("ok"))
+
+
 class GenericImageSourceTests(unittest.TestCase):
     def test_unknown_host_keeps_only_original_url(self) -> None:
         url = "https://cdn.example.com/photo.jpg"

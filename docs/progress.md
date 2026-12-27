@@ -137,6 +137,21 @@
   未核实 URL 以“（来源链接未能核实）”替换，真实 violations 仍保留在
   `AgentTurnResult.grounding_violations` 与事件中供 UI/诊断使用；当前全量离线
   测试 **432 passed, 147 subtests passed**，等待用户审阅此项 diff。
+  2026-12-27 按用户要求将 CLI 检索 trace 保留条数由 10 调整为 25（`MAX_STORED_TRACES=25`），
+  更新 `tests/test_trace_store.py` 与 `docs/architecture.md`；现有 `data/traces/recent_turns.jsonl`
+  中旧的 10 条记录会保留，新跑的题目会追加并按最近 25 条轮转。
+  2026-12-27 根据 16:19–16:21 本地重跑前 5 题的 trace 分析，追加三个低风险修复：
+  `web_fetch.url` 支持自动识别逗号/空白分隔的多 URL 并转批量读取；交互式 CLI
+  抓取预算 8→10 与 Harness 对齐；`inspect_image` 接受由 `image_url_variants`
+  生成的高分辨率变体并映射回原始候选（保留高分辨率优先+原图回退）；基础提示词
+  和 `entity_ranking` playbook 明确要求“官方字段不可得但有第三方/摘要候选值时
+  必须 candidates-first，不得回答没有任何候选”。全量离线测试 **435 passed,
+  147 subtests passed**，等待用户审阅。
+  2026-12-27 完成旧 10 题分析遗留收尾：grounding 输出清理现在会删除含未核实
+  URL 前缀的完整 Markdown 链接和后续编码查询残片；`structured_data_summary`
+  改为在正文截断前基于完整 JSON 生成（静态与 Firecrawl 路径均处理）；向 pipx
+  环境 `/root/.local/share/pipx/venvs/tuneagent` 安装 `playwright==1.66.1`
+  并验证 Chromium 可启动。全量离线测试 **437 passed, 147 subtests passed**。
 
 当前目标是等待用户审阅公开网页访问链路、只读登录态、多源证据分级以及
 2026-12-22 的 Firecrawl 搜索源、CLI trace 落盘、头像/月份/搜索上限修复、

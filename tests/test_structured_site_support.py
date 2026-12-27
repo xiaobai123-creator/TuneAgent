@@ -104,6 +104,70 @@ class StructuredDataSummaryTests(unittest.TestCase):
         self.assertEqual(summary["root_type"], "object")
         self.assertEqual(summary["arrays"][0]["path"], "data.items")
 
+    def test_truncated_json_still_gets_structured_summary(self) -> None:
+        payload = {
+            "data": {
+                "items": [
+                    {
+                        "id": index,
+                        "views": 100 - index,
+                        "description": "内容" * 80,
+                    }
+                    for index in range(5)
+                ]
+            }
+        }
+        response = FakeResponse(
+            json.dumps(payload, ensure_ascii=False).encode("utf-8"),
+            "application/json",
+        )
+        with (
+            patch("tuneagent.platforms.web_fetch._validate_remote_url"),
+            patch(
+                "tuneagent.platforms.web_fetch.firecrawl_fallback_enabled",
+                return_value=False,
+            ),
+            patch(
+                "tuneagent.platforms.web_fetch._open_url",
+                return_value=response,
+            ),
+        ):
+            result, error = web_fetch.fetch_web_safe(
+                "https://example.com/api/items",
+                max_chars=120,
+            )
+        self.assertEqual(error, "")
+        assert result is not None
+        self.assertTrue(result["truncated"])
+        summary = result["metadata"]["structured_data_summary"]
+        self.assertEqual(summary["arrays"][0]["path"], "data.items")
+        self.assertIn(
+            "views",
+            summary["arrays"][0]["sorted_descending_fields"],
+        )
+
+
+class GroundingSanitizerTests(unittest.TestCase):
+    def test_removes_encoded_url_fragments_from_markdown_and_bare_links(self) -> None:
+        from tuneagent.agent.engine import AgentEngine
+
+        raw_url = (
+            "https://www.zhihu.com/api/v4/members/demo/answers"
+            "?include=data%5B*%5D.voteup_count&limit=10"
+        )
+        violated = "https://www.zhihu.com/api/v4/members/demo/answers?include=data%5B"
+        text = (
+            f"参考 [接口]({raw_url}) 以及 {raw_url}"
+        )
+        cleaned = AgentEngine._sanitize_ungrounded_output(
+            text,
+            (f"ungrounded_url: {violated}",),
+        )
+        self.assertIn("（来源链接未能核实）", cleaned)
+        self.assertNotIn("voteup_count", cleaned)
+        self.assertNotIn("data%5B", cleaned)
+        self.assertNotIn("ungrounded_url", cleaned)
+
 
 class SiteGuideProgressiveDisclosureTests(unittest.TestCase):
     def test_site_guide_selected_from_platform_mention(self) -> None:

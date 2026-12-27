@@ -71,7 +71,7 @@ TuneAgent 要解决两件事：
 | `tuneagent/agent/research.py` | 单次请求隔离的 `WebResearchState`、集中安全限额、软预算提示、去重、视觉证据计数和结构化检索轨迹 |
 | `tuneagent/evidence.py` | 确定性来源分级：官方原帖/主页、官方 API/RSS、权威媒体转载、第三方平台、公开镜像和搜索摘要 |
 | `tuneagent/agent/session_view.py` | 与 Rich 无关的 trace 摘要、中文步骤、Markdown 渲染、回答预览和 CLI 会话历史 |
-| `tuneagent/agent/trace_store.py` | 交互式 CLI 最近 10 题 trace 的脱敏、限长与原子轮转落盘 |
+| `tuneagent/agent/trace_store.py` | 交互式 CLI 最近 25 题 trace 的脱敏、限长与原子轮转落盘 |
 | `tuneagent/agent/llm_client.py` | OpenAI 兼容客户端，默认锁定 `deepseek-flash`，工具调用解析和 `image_url` 视觉请求 |
 | `tuneagent/agent/tool_executor.py` | 工具定义、参数校验、音乐搜索/网页搜索/正文抓取/图片理解/下载执行 |
 | `tuneagent/agent/events.py` | 与展示层无关的事件对象（文本、工具开始/结束、错误等） |
@@ -386,7 +386,7 @@ CLI 默认实时显示一行一个紧凑检索步骤和完成摘要，`/trace` �
 仅在首个自然句超过 60 字时截断。CLI 使用 `session_view.py` 的 trace 摘要和
 Markdown 渲染，不复制检索策略。交互式 CLI 在带检索的成功问答后还会通过
 `trace_store.py` 将 `timestamp`、`question`、`final_answer` 和脱敏后的
-`research_trace` 原子写入 `data/traces/recent_turns.jsonl`，只保留最近 10
+`research_trace` 原子写入 `data/traces/recent_turns.jsonl`，只保留最近 25
 条记录；写入前对 API key、平台 Cookie 等敏感值脱敏并限制问题/回答长度，
 损坏行会被忽略，写入失败只给出简短提示而不中断当前回答。`/trace` 仍显示
 当前进程内最近一次完整 trace 与单步详情。
@@ -459,7 +459,7 @@ TS 骨架中的 `apps/cli` 保留了一个可选桥接壳，可以转调 Python 
 - `tests/test_web_search.py`：Bing RSS 解析和链接校验；
 - `tests/test_web_fetch.py`：标题/正文提取、脚本剔除、截断、HTTP/JSON 错误、协议和私网防护、头像上下文识别与装饰图排序、Firecrawl 搜索开关与抓取后备/预算/脱敏；
 - `tests/test_session_view.py`：trace 摘要、中文步骤、Markdown 转义/链接校验、回答预览、历史顺序与截断；
-- `tests/test_trace_store.py`：最近 10 条轮转、损坏行容错、密钥/Cookie 脱敏、字段截断、空 trace 忽略与原子替换失败清理；
+- `tests/test_trace_store.py`：最近 25 条轮转、损坏行容错、密钥/Cookie 脱敏、字段截断、空 trace 忽略与原子替换失败清理；
 - `tests/test_fuzzy_research.py`：模糊查询提示字段和“不写死具体梗答案”；
 - `tests/test_harness.py`：跑分参数、文件沙箱、trace、结果块和 Key 脱敏；
 - `tests/test_interactive_cli.py`：命令、帮助、Cookie 隐藏输入、trace 落盘调用与失败容错和本地命令清理。
@@ -483,7 +483,7 @@ fixture、Fake HTTP 响应、Mock 适配器、Fake 数据源和临时 SQLite。
 - **抓取不执行 JavaScript**：只面向公开静态页面，复杂客户端渲染页面可能只能得到空正文或有限正文；工具会如实返回空正文。
 - **下载只支持标准音质 MP3**：不做 VIP/版权绕过，不做批量下载。
 - **采集器只存元数据**：不下载音频；原始 JSON 约 330 KB/轮，长期运行时可按文档清理旧原始数据。
-- **对话状态在进程内**：CLI 持久化输入历史和最近 10 条脱敏检索 trace（`data/traces/recent_turns.jsonl`），更早的完整会话不保留；采集数据则持久化在 SQLite。
+- **对话状态在进程内**：CLI 持久化输入历史和最近 25 条脱敏检索 trace（`data/traces/recent_turns.jsonl`），更早的完整会话不保留；采集数据则持久化在 SQLite。
 - **排序指标有回退**：网易云公开接口不提供播放/点赞/收藏量，相关排序使用歌曲 ID 降序，并在报告中明确说明，不假装是真实热度。
 - **TS 骨架不是生产代码**：它用于说明初始架构，当前主流程不需要 Node/pnpm。
 

@@ -1663,9 +1663,9 @@ def _fetch_web_once(
         if not content.strip():
             fallback_reason = "empty_body"
     truncated = byte_limited or len(content) > max_chars
+    structured_summary = summarize_structured_payload(content, media_type)
     if truncated:
         content = content[:max_chars]
-    structured_summary = summarize_structured_payload(content, media_type)
     if structured_summary:
         metadata["structured_data_summary"] = structured_summary
     verified_asset_urls = [
@@ -1803,6 +1803,7 @@ def _firecrawl_result(
             )
     links = _finalize_links(raw_links, final_url)
 
+    structured_summary = summarize_structured_payload(content, content_type)
     truncated = bool(scraped.get("truncated")) or len(content) > max_chars
     if truncated:
         content = content[:max_chars]
@@ -1823,7 +1824,6 @@ def _firecrawl_result(
             metadata.setdefault(key, value)
     if links:
         metadata["page_links"] = links
-    structured_summary = summarize_structured_payload(content, content_type)
     if structured_summary:
         metadata["structured_data_summary"] = structured_summary
     metadata["primary_renderer"] = "static_or_playwright"

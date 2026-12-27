@@ -12,7 +12,7 @@ from typing import Any
 
 from tuneagent.platforms.firecrawl_fetch import redact_sensitive_text
 
-MAX_STORED_TRACES = 10
+MAX_STORED_TRACES = 25
 MAX_QUESTION_CHARS = 2000
 MAX_FINAL_ANSWER_CHARS = 4000
 DEFAULT_TRACE_PATH = (

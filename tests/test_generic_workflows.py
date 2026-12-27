@@ -16,9 +16,16 @@ PAGE_BODY = "这是列表页的公开正文内容，包含日期与条目信息�
 
 
 class _BatchFetchLLM:
-    def __init__(self, urls: list[str], max_pages: int = 4) -> None:
+    def __init__(
+        self,
+        urls: list[str],
+        max_pages: int = 4,
+        *,
+        as_comma_url: bool = False,
+    ) -> None:
         self.urls = urls
         self.max_pages = max_pages
+        self.as_comma_url = as_comma_url
         self.calls = 0
         self.tool_result: dict | None = None
 
@@ -33,18 +40,18 @@ class _BatchFetchLLM:
         del tools, on_switch, timeout
         self.calls += 1
         if self.calls == 1:
+            arguments: dict[str, object] = {"max_chars": self.max_pages}
+            if self.as_comma_url:
+                arguments["url"] = ",".join(self.urls)
+            else:
+                arguments["urls"] = self.urls
             return LLMCompletion(
                 content="",
                 tool_calls=(
                     ToolCall(
                         id="batch-1",
                         name="web_fetch",
-                        arguments_json=json.dumps(
-                            {
-                                "urls": self.urls,
-                                "max_chars": self.max_pages,
-                            }
-                        ),
+                        arguments_json=json.dumps(arguments),
                     ),
                 ),
                 model_name="fake",
@@ -120,6 +127,53 @@ class BatchPaginationFetchTests(unittest.TestCase):
             if step.get("type") == "web_fetch"
         ]
         self.assertEqual(len(fetch_steps), 3)
+
+    def test_comma_separated_web_fetch_url_is_normalized_to_batch(self) -> None:
+        urls = [
+            "https://example.com/list1.htm",
+            "https://example.com/list2.htm",
+        ]
+
+        def fake_fetch(url: str, max_chars: int):
+            del max_chars
+            return (
+                {
+                    "ok": True,
+                    "url": url,
+                    "final_url": url,
+                    "title": "Title",
+                    "content": PAGE_BODY,
+                    "truncated": False,
+                    "content_type": "text/html",
+                    "renderer": "static",
+                    "metadata": {},
+                    "assets": [],
+                    "verified_asset_urls": [],
+                    "artifact": None,
+                },
+                "",
+            )
+
+        llm = _BatchFetchLLM(urls, as_comma_url=True)
+        engine = AgentEngine(
+            llm,
+            MusicToolExecutor(PROJECT_ROOT, adapter_mode="mock"),
+            limits=AgentLimits(
+                max_tool_rounds=4,
+                max_web_fetches=4,
+                max_turn_seconds=30,
+            ),
+        )
+        with patch(
+            "tuneagent.agent.tool_executor.fetch_web_safe",
+            side_effect=fake_fetch,
+        ):
+            engine.run_turn("请读取这些列表页并回答")
+        assert llm.tool_result is not None
+        payload = llm.tool_result
+        self.assertTrue(payload["batch"])
+        self.assertEqual(payload["metadata"]["success_count"], 2)
+        self.assertEqual(len(payload["pages"]), 2)
 
     def test_batch_respects_fetch_budget_per_page(self) -> None:
         urls = [
@@ -238,6 +292,24 @@ class SourcePeriodFilterTests(unittest.TestCase):
             "https://official.example/report",
             state.key_source_urls,
         )
+
+
+class CandidatePriorityPlaybookTests(unittest.TestCase):
+    def test_candidate_priority_playbooks_require_candidates_over_refusal(self) -> None:
+        from tuneagent.agent.playbook_registry import (
+            base_system_prompt,
+            load_playbook,
+        )
+
+        combined = (
+            base_system_prompt()
+            + "\n"
+            + load_playbook("entity_ranking").content
+        )
+        self.assertIn("不得写成“没有", combined)
+        self.assertIn("任何候选", combined)
+        self.assertIn("不得回答为“没有取得", combined)
+        self.assertIn("第三方标注", combined)
 
 
 if __name__ == "__main__":
