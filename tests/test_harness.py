@@ -641,7 +641,7 @@ class HarnessProtocolTests(unittest.TestCase):
             HARNESS_AGENT_LIMITS.max_web_searches_per_round,
             1,
         )
-        self.assertEqual(HARNESS_AGENT_LIMITS.max_web_fetches, 10)
+        self.assertEqual(HARNESS_AGENT_LIMITS.max_web_fetches, 12)
         self.assertEqual(HARNESS_AGENT_LIMITS.max_image_inspections, 1)
         self.assertTrue(HARNESS_AGENT_LIMITS.reserve_final_model_call)
 

@@ -70,7 +70,7 @@ HARNESS_AGENT_LIMITS = AgentLimits(
     max_tool_rounds=12,
     max_web_searches=5,
     max_web_searches_per_round=1,
-    max_web_fetches=10,
+    max_web_fetches=12,
     reserve_final_model_call=True,
     max_turn_seconds=(
         HARNESS_INTERNAL_HARD_TIMEOUT_SECONDS - HARNESS_FINAL_RESERVE_SECONDS

@@ -138,6 +138,19 @@ class PlaybookSelectionTests(unittest.TestCase):
         self.assertEqual(len(active), 2)
         self.assertTrue(prompt.strip())
 
+    def test_counting_playbook_has_page_bracketing_guidance(self) -> None:
+        content = load_playbook("counting_lists").content
+        self.assertIn("不要从第 1 页开始", content)
+        self.assertIn("远距离探测页", content)
+        self.assertIn("目标页码", content)
+        self.assertIn("每一页仍计入抓取预算", content)
+
+    def test_ambiguity_playbook_has_core_alias_guidance(self) -> None:
+        content = load_playbook("ambiguity_planning").content
+        self.assertIn("核心别名", content)
+        self.assertIn("emoji", content)
+        self.assertIn("去掉地点", content)
+
     def test_each_playbook_loads_from_packaged_markdown(self) -> None:
         for path in sorted(PLAYBOOK_DIR.glob("*.md")):
             playbook = load_playbook(path.stem)

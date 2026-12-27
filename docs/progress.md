@@ -152,6 +152,11 @@
   改为在正文截断前基于完整 JSON 生成（静态与 Firecrawl 路径均处理）；向 pipx
   环境 `/root/.local/share/pipx/venvs/tuneagent` 安装 `playwright==1.66.1`
   并验证 Chromium 可启动。全量离线测试 **437 passed, 147 subtests passed**。
+  2026-12-27 针对本地复测 Q1/Q13 追加小改进：`counting_lists` playbook 明确
+  “不要从第 1 页顺序批量读、先用远距离探测页夹逼目标页码范围、批量 URL 只用
+  于目标页”；`ambiguity_planning` playbook 明确拆分包含地点前缀/emoji/修饰词的
+  昵称核心别名并分别检索；Harness 与交互式 CLI 抓取预算 10→12；新增 playbook
+  内容测试，全量离线测试 **439 passed, 147 subtests passed**。
 
 当前目标是等待用户审阅公开网页访问链路、只读登录态、多源证据分级以及
 2026-12-22 的 Firecrawl 搜索源、CLI trace 落盘、头像/月份/搜索上限修复、
