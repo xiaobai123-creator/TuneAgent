@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import hashlib
+import inspect
 import json
 import os
 import re
@@ -55,13 +56,34 @@ HARNESS_RUNS_DIR = PROJECT_ROOT / "data" / "harness_runs"
 HARNESS_RUN_GAP_SECONDS = 30 * 60
 HARNESS_MAX_RUN_DIRS = 3
 HARNESS_REQUEST_TIMEOUT_SECONDS = 30.0
+# Platform hard limit is 180s per task (user-confirmed). Anchor one absolute
+# deadline from process start, keep a 15s safety margin for runner/write-back,
+# and reserve the final 40s for model finalization and optional grounding fix.
+HARNESS_PLATFORM_HARD_TIMEOUT_SECONDS = 180.0
+HARNESS_SAFETY_MARGIN_SECONDS = 15.0
+HARNESS_INTERNAL_HARD_TIMEOUT_SECONDS = (
+    HARNESS_PLATFORM_HARD_TIMEOUT_SECONDS - HARNESS_SAFETY_MARGIN_SECONDS
+)
+HARNESS_FINAL_RESERVE_SECONDS = 40.0
+HARNESS_MAX_FETCH_SECONDS = 15.0
 HARNESS_AGENT_LIMITS = AgentLimits(
     max_tool_rounds=12,
     max_web_searches=5,
     max_web_searches_per_round=1,
     max_web_fetches=8,
     reserve_final_model_call=True,
-    max_turn_seconds=150,
+    max_turn_seconds=(
+        HARNESS_INTERNAL_HARD_TIMEOUT_SECONDS - HARNESS_FINAL_RESERVE_SECONDS
+    ),
+    final_reserve_seconds=HARNESS_FINAL_RESERVE_SECONDS,
+    finalization_timeout_seconds=25.0,
+    grounding_timeout_seconds=15.0,
+    min_finalization_seconds=8.0,
+    min_grounding_seconds=18.0,
+    min_research_tool_seconds=6.0,
+    max_fetch_seconds=HARNESS_MAX_FETCH_SECONDS,
+    host_failure_threshold=3,
+    host_circuit_cooldown_seconds=120.0,
 )
 
 _MARKDOWN_IMAGE = re.compile(r"!\[[^\]]*\]\((https?://[^)]+)\)")
@@ -742,6 +764,10 @@ def run_harness_prompt(
 ) -> HarnessTaskResult:
     task_workspace = Path(workspace or os.getcwd()).resolve()
     task_workspace.mkdir(parents=True, exist_ok=True)
+    process_started = time.monotonic()
+    hard_deadline_monotonic = (
+        process_started + HARNESS_INTERNAL_HARD_TIMEOUT_SECONDS
+    )
     try:
         from dotenv import load_dotenv
 
@@ -771,7 +797,35 @@ def run_harness_prompt(
             web_auth_runtime_context(web_auth_config),
             harness_trusted_proxy_context(enabled=trusted_proxy_enabled),
         ):
-            result = engine.run_turn(prompt, event_sink=events.append)
+            run_turn_kwargs: dict[str, Any] = {
+                "event_sink": events.append,
+            }
+            try:
+                run_turn_signature = inspect.signature(engine.run_turn)
+                accepts_deadline = (
+                    "hard_deadline_monotonic" in run_turn_signature.parameters
+                    or any(
+                        parameter.kind == inspect.Parameter.VAR_KEYWORD
+                        for parameter in run_turn_signature.parameters.values()
+                    )
+                )
+            except (TypeError, ValueError):
+                accepts_deadline = False
+            if accepts_deadline:
+                run_turn_kwargs["hard_deadline_monotonic"] = (
+                    hard_deadline_monotonic
+                )
+            try:
+                result = engine.run_turn(prompt, **run_turn_kwargs)
+            except TypeError as error:
+                if (
+                    "hard_deadline_monotonic" in run_turn_kwargs
+                    and "hard_deadline_monotonic" in str(error)
+                ):
+                    run_turn_kwargs.pop("hard_deadline_monotonic", None)
+                    result = engine.run_turn(prompt, **run_turn_kwargs)
+                else:
+                    raise
     finally:
         os.environ.pop(HARNESS_KEY_ENV, None)
 

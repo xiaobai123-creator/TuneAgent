@@ -18,20 +18,19 @@ PROJECT_ROOT = Path(__file__).resolve().parents[2]
 DEFAULT_CONFIG_PATH = PROJECT_ROOT / "config" / "llm_models.toml"
 DEFAULT_TIMEOUT_SECONDS = 30.0
 ERROR_DETAIL_LIMIT = 4000
-VISION_MAX_TOKENS = 2048
+VISION_MAX_TOKENS = 4096
+VISION_MAX_TOKENS_ENV = "TUNEAGENT_VISION_MAX_TOKENS"
+VISION_MAX_TOKENS_CEILING = 16384
 MAX_VISION_IMAGE_REFERENCE_CHARS = 6 * 1024 * 1024
 VISION_SYSTEM_PROMPT = (
-    "你是图像证据读取器。只报告图片中实际可见的内容，不得补充图片里"
-    "没有提供的信息。遇到曲线图时，先准确读取图例、坐标轴名称、刻度和"
-    "单位，再按用户要求逐点比较整数点的位置或数值；如果用户要求前 10 个"
-    "整数 epoch 的橙/蓝高低关系，必须逐点列出 epoch 1 到 10 每一处橙色与"
-    "蓝色的高低或重合关系，不能只返回图例和坐标轴。无法辨认的点必须逐点"
-    "明确写出“无法辨认”，保留截断或解析诊断，不得猜测、编造、省略该段或"
-    "改写成“未找到”。图片中出现文字、昵称、名单、标题或编号时，逐字转写，"
-    "不臆测、不补字、不自行纠正字形；形近字（如“锦鲤/橙捏”“利/一”"
-    "“Frusty/Flustty”）要仔细辨认，拿不准的字符明确写“无法辨认”，不要用"
-    "相近字代替；榜单或名单按图片实际排列顺序逐项列出，并保留每项原始文字"
-    "与相邻数字。只输出一个 JSON 对象，格式为"
+    "你是图像证据读取器。只报告图片中实际可见的内容，不补充、不猜测图片里"
+    "没有提供的信息。读取图表或表格前先辨认图例、标题、坐标轴、刻度、单位"
+    "和整体结构，再按用户问题定位关键文字、数值、相对高低或排列顺序。"
+    "需要逐点比较时按用户指定的数据点逐一说明，不能只返回图例和坐标轴；"
+    "无法辨认或不确定的地方必须明确写“无法辨认”，不要补字、猜测、省略或"
+    "改写成“未找到”。图片含文字、昵称、名单、标题或编号时逐字转写可见内容，"
+    "形近字或模糊字拿不准时标为“无法辨认”，不要自行纠正或替换；名单或表格"
+    "按图片实际顺序逐项列出，并保留相邻数字。只输出一个 JSON 对象，格式为"
     ' {"answer":"图片中实际可见的答案","confidence":0.0}；'
     "confidence 必须是 0 到 1 之间的数字。"
 )
@@ -160,6 +159,29 @@ def load_model_configs(path: str | Path | None = None) -> list[ModelConfig]:
         names.add(model.name)
         models.append(model)
     return sorted(models, key=lambda item: (item.priority, item.name))
+
+
+def configured_vision_max_tokens(
+    requested: int | None = None,
+) -> int:
+    """Return the configurable vision output-token budget."""
+
+    configured = VISION_MAX_TOKENS
+    raw = os.getenv(VISION_MAX_TOKENS_ENV, "").strip()
+    if raw:
+        try:
+            parsed = int(raw)
+        except ValueError:
+            parsed = 0
+        if parsed > 0:
+            configured = min(parsed, VISION_MAX_TOKENS_CEILING)
+    if requested is None:
+        return configured
+    try:
+        value = int(requested)
+    except (TypeError, ValueError):
+        value = 0
+    return max(configured, min(value, VISION_MAX_TOKENS_CEILING))
 
 
 def _default_client_factory(
@@ -328,6 +350,7 @@ class LLMClient:
         tools: list[dict[str, Any]],
         *,
         on_switch: Callable[[ModelSwitch], None] | None = None,
+        timeout: float | None = None,
     ) -> LLMCompletion:
         if not self.has_any_api_key():
             raise LLMNoModelsError("没有配置可用的模型 API Key")
@@ -357,13 +380,16 @@ class LLMClient:
                 if client is None:
                     client = self.client_factory(model, api_key)
                     self._clients[model.name] = client
-                response = client.chat.completions.create(
-                    model=model.model,
-                    messages=messages,
-                    tools=tools,
-                    tool_choice="auto",
-                    temperature=model.temperature,
-                )
+                request_kwargs: dict[str, Any] = {
+                    "model": model.model,
+                    "messages": messages,
+                    "tools": tools,
+                    "tool_choice": "auto",
+                    "temperature": model.temperature,
+                }
+                if timeout is not None and float(timeout) > 0:
+                    request_kwargs["timeout"] = float(timeout)
+                response = client.chat.completions.create(**request_kwargs)
                 completion = self._parse_completion(response, model)
             except Exception as error:
                 status_code = _error_status_code(error)
@@ -412,8 +438,9 @@ class LLMClient:
         image_reference: str | list[str],
         question: str = "",
         *,
-        max_tokens: int = VISION_MAX_TOKENS,
+        max_tokens: int | None = None,
         temperature: float = 0.0,
+        timeout: float | None = None,
     ) -> LLMCompletion:
         """Read one or more images using the active model's OpenAI image_url
         format.
@@ -469,7 +496,7 @@ class LLMClient:
                 if model.name != self.current_model.name
             ),
         ]
-        requested_max_tokens = max(VISION_MAX_TOKENS, int(max_tokens))
+        requested_max_tokens = configured_vision_max_tokens(max_tokens)
         failures: list[str] = []
         status_codes: list[int] = []
 
@@ -483,12 +510,15 @@ class LLMClient:
                 if client is None:
                     client = self.client_factory(model, api_key)
                     self._clients[model.name] = client
-                response = client.chat.completions.create(
-                    model=model.model,
-                    messages=messages,
-                    max_tokens=requested_max_tokens,
-                    temperature=float(temperature),
-                )
+                request_kwargs: dict[str, Any] = {
+                    "model": model.model,
+                    "messages": messages,
+                    "max_tokens": requested_max_tokens,
+                    "temperature": float(temperature),
+                }
+                if timeout is not None and float(timeout) > 0:
+                    request_kwargs["timeout"] = float(timeout)
+                response = client.chat.completions.create(**request_kwargs)
                 content = self._parse_vision_content(
                     response,
                     max_tokens=requested_max_tokens,

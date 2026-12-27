@@ -49,5 +49,8 @@ all = [
 [tool.setuptools.packages.find]
 include = ["tuneagent*"]
 
+[tool.setuptools.package-data]
+"tuneagent.agent" = ["playbooks/*.md"]
+
 [tool.pytest.ini_options]
 testpaths = ["tests"]

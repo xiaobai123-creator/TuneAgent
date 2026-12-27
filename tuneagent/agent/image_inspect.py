@@ -3,12 +3,14 @@
 from __future__ import annotations
 
 import base64
+import inspect
 import json
 import re
 from dataclasses import dataclass, field
 from typing import Any, Callable, Mapping
 from urllib.parse import urlsplit, urlunsplit
 
+from tuneagent.agent.image_variants import image_url_variants
 from tuneagent.agent.llm_client import (
     MAX_VISION_IMAGE_REFERENCE_CHARS,
 )
@@ -191,44 +193,10 @@ def fetch_image_safe(
     )
 
 
-_SINA_IMAGE_HOST_SUFFIXES = ("sinaimg.cn", "sinaimg.com")
-_SINA_SMALL_SIZE = re.compile(r"/(?:thumbnail|small|bmiddle|middle)/")
-
-
 def _upgrade_image_url(url: str) -> list[str]:
-    """Return higher-resolution variants to try first, then the original.
+    """Backward-compatible alias for generic image URL variant selection."""
 
-    Sina/Weibo image CDNs serve several sizes (``thumbnail``, ``small``,
-    ``middle``, ``large``...). Small sizes hurt OCR, so we prefer ``large``
-    and fall back to the original URL when the larger variant fails.
-    """
-
-    text = str(url or "").strip()
-    if not text:
-        return []
-    try:
-        parsed = urlsplit(text)
-    except ValueError:
-        return [text]
-    hostname = (parsed.hostname or "").casefold().rstrip(".")
-    if not any(
-        hostname == suffix or hostname.endswith("." + suffix)
-        for suffix in _SINA_IMAGE_HOST_SUFFIXES
-    ):
-        return [text]
-    upgraded_path = _SINA_SMALL_SIZE.sub("/large/", parsed.path, count=1)
-    if upgraded_path == parsed.path:
-        return [text]
-    upgraded = urlunsplit(
-        (
-            parsed.scheme,
-            parsed.netloc,
-            upgraded_path,
-            parsed.query,
-            parsed.fragment,
-        )
-    )
-    return [upgraded, text]
+    return image_url_variants(url)
 
 
 def build_image_data_uri(image: FetchedImage) -> str:
@@ -342,6 +310,7 @@ def inspect_image_evidence(
     referer: str = "",
     source_evidence: Mapping[str, Any] | None = None,
     urls: list[str] | None = None,
+    request_timeout: float | None = None,
 ) -> dict[str, Any]:
     """Fetch, validate, and visually inspect one or more public images."""
 
@@ -420,9 +389,28 @@ def inspect_image_evidence(
         references[0] if len(references) == 1 else references
     )
     try:
+        vision_kwargs: dict[str, Any] = {}
+        if request_timeout is not None:
+            try:
+                signature = inspect.signature(complete_vision)
+                accepts_timeout = (
+                    "timeout" in signature.parameters
+                    or any(
+                        parameter.kind == inspect.Parameter.VAR_KEYWORD
+                        for parameter in signature.parameters.values()
+                    )
+                )
+            except (TypeError, ValueError):
+                accepts_timeout = False
+            if accepts_timeout:
+                vision_kwargs["timeout"] = max(
+                    0.2,
+                    float(request_timeout),
+                )
         completion = complete_vision(
             vision_input,
             question if isinstance(question, str) else "",
+            **vision_kwargs,
         )
     except Exception as error:
         return failure(f"{type(error).__name__}: {error}")

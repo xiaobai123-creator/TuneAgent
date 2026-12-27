@@ -11,7 +11,11 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
 
-from tuneagent.agent.engine import AgentEngine, SYSTEM_PROMPT
+from tuneagent.agent.engine import AgentEngine
+from tuneagent.agent.playbook_registry import (
+    build_system_prompt,
+    load_playbook,
+)
 from tuneagent.agent.grounding import check_grounded
 from tuneagent.agent.research import AgentLimits
 from tuneagent.agent.image_inspect import (
@@ -525,23 +529,29 @@ class LLMVisionRequestTests(unittest.TestCase):
 
 
 class ImageInspectionTests(unittest.TestCase):
-    def test_visual_prompts_require_point_by_point_epoch_comparison(
+    def test_visual_prompts_require_generic_point_by_point_reading(
         self,
     ) -> None:
-        visual_prompts = (
-            VISION_SYSTEM_PROMPT,
-            SYSTEM_PROMPT,
-            str(INSPECT_IMAGE_TOOL["function"]["description"]),
+        turn_prompt, active = build_system_prompt(
+            "请读取这张折线图，逐点比较曲线在整数数据点上的高低关系"
         )
-        for prompt in visual_prompts:
+        self.assertIn("visual_evidence", active)
+        visual_prompt = load_playbook("visual_evidence").content
+        for prompt in (visual_prompt, VISION_SYSTEM_PROMPT, INSPECT_IMAGE_TOOL["function"]["description"]):
             with self.subTest(prompt=prompt[:80]):
-                self.assertIn("前 10 个整数 epoch", prompt)
-                self.assertIn("橙/蓝高低关系", prompt)
-                self.assertIn("不能只返回图例和坐标轴", prompt)
-
-        for prompt in (VISION_SYSTEM_PROMPT, SYSTEM_PROMPT):
-            self.assertIn("改写成", prompt)
-            self.assertIn("未找到", prompt)
+                self.assertIn("图例", prompt)
+                self.assertIn("坐标轴", prompt)
+        for prompt in (visual_prompt, VISION_SYSTEM_PROMPT):
+            self.assertIn("无法辨认", prompt)
+            self.assertNotIn("锦鲤", prompt)
+            self.assertNotIn("橙捏", prompt)
+            self.assertNotIn("epoch 1", prompt)
+        self.assertIn("逐点", visual_prompt)
+        self.assertIn("不能只返回图例和坐标轴", visual_prompt)
+        self.assertIn("改写成", visual_prompt)
+        self.assertIn("未找到", visual_prompt)
+        self.assertIn("visual_evidence", active)
+        self.assertIn("逐点", turn_prompt)
         finalization = AgentEngine._finalization_instruction(
             "model_finished",
             "完成",
@@ -895,7 +905,7 @@ class ImageEngineTests(unittest.TestCase):
         diagnostic = (
             "视觉响应 content 为空，且 reasoning_content 中未找到"
             "包含 answer/confidence 的合法 JSON"
-            "（finish_reason=length，max_tokens=2048）"
+            f"（finish_reason=length，max_tokens={VISION_MAX_TOKENS}）"
         )
 
         def handler(call_number, messages, tools):

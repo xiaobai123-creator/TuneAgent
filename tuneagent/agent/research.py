@@ -38,6 +38,20 @@ class AgentLimits:
     max_image_inspections: int = 1
     reserve_final_model_call: bool = False
     max_turn_seconds: float = 90.0
+    # End-to-end deadline policy. ``max_turn_seconds`` bounds the research/tool
+    # phase; when a hard deadline is supplied by the caller, the effective
+    # research cutoff is also capped at ``hard_deadline - final_reserve_seconds``
+    # so model finalization, grounding correction, and output writing have a
+    # guaranteed window before the platform kills the task.
+    final_reserve_seconds: float = 0.0
+    finalization_timeout_seconds: float = 25.0
+    grounding_timeout_seconds: float = 15.0
+    min_finalization_seconds: float = 8.0
+    min_grounding_seconds: float = 18.0
+    min_research_tool_seconds: float = 0.0
+    max_fetch_seconds: float | None = None
+    host_failure_threshold: int = 2
+    host_circuit_cooldown_seconds: float = 120.0
     soft_search_budget: int = 2
     soft_fetch_budget: int = 2
     min_valid_content_chars: int = 80
@@ -1033,6 +1047,7 @@ class WebResearchState:
     goal: str = ""
     target_date: str = ""
     started_at: float = field(default_factory=time.monotonic)
+    hard_deadline_monotonic: float | None = None
     search_calls: int = 0
     fetch_calls: int = 0
     search_queries: list[str] = field(default_factory=list)
@@ -1119,6 +1134,21 @@ class WebResearchState:
         init=False,
         repr=False,
     )
+    _host_health_lock: threading.Lock = field(
+        default_factory=threading.Lock,
+        init=False,
+        repr=False,
+    )
+    _host_failures: dict[str, int] = field(
+        default_factory=dict,
+        init=False,
+        repr=False,
+    )
+    _host_open_until: dict[str, float] = field(
+        default_factory=dict,
+        init=False,
+        repr=False,
+    )
     _finished: bool = field(default=False, repr=False)
 
     def __post_init__(self) -> None:
@@ -1133,7 +1163,19 @@ class WebResearchState:
 
     @property
     def deadline_monotonic(self) -> float:
-        return self.started_at + self.limits.max_turn_seconds
+        soft_deadline = self.started_at + self.limits.max_turn_seconds
+        if self.hard_deadline_monotonic is None:
+            return soft_deadline
+        hard_cutoff = (
+            self.hard_deadline_monotonic
+            - max(0.0, float(self.limits.final_reserve_seconds))
+        )
+        return min(soft_deadline, hard_cutoff)
+
+    def hard_remaining_seconds(self) -> float | None:
+        if self.hard_deadline_monotonic is None:
+            return None
+        return max(0.0, self.hard_deadline_monotonic - time.monotonic())
 
     def elapsed_seconds(self) -> float:
         return max(0.0, time.monotonic() - self.started_at)
@@ -1142,10 +1184,61 @@ class WebResearchState:
         return int(self.elapsed_seconds() * 1000)
 
     def remaining_seconds(self) -> float:
-        return max(0.0, self.limits.max_turn_seconds - self.elapsed_seconds())
+        return max(0.0, self.deadline_monotonic - time.monotonic())
 
     def time_exceeded(self) -> bool:
-        return self.elapsed_seconds() >= self.limits.max_turn_seconds
+        return time.monotonic() >= self.deadline_monotonic
+
+    def host_circuit_reason(self, url: str) -> str:
+        """Return a concise block reason when a host is temporarily open."""
+
+        hostname = self._hostname(
+            normalize_research_url(url) or str(url or "")
+        )
+        if not hostname:
+            return ""
+        now = time.monotonic()
+        with self._host_health_lock:
+            opened_until = self._host_open_until.get(hostname)
+            if opened_until is not None:
+                if opened_until > now:
+                    return (
+                        f"主机 {hostname} 连续抓取失败，本轮已触发抓取熔断；"
+                        "请改用其他来源、搜索摘要或已有结果"
+                    )
+                self._host_open_until.pop(hostname, None)
+        return ""
+
+    def observe_host_fetch_result(
+        self,
+        url: str,
+        *,
+        ok: bool,
+        failure_kind: str = "",
+    ) -> None:
+        """Update per-host consecutive transient failure state."""
+
+        hostname = self._hostname(
+            normalize_research_url(url) or str(url or "")
+        )
+        if not hostname:
+            return
+        transient_kinds = {"timeout", "connection", "http_5xx"}
+        with self._host_health_lock:
+            if ok:
+                self._host_failures.pop(hostname, None)
+                self._host_open_until.pop(hostname, None)
+                return
+            if failure_kind not in transient_kinds:
+                return
+            count = self._host_failures.get(hostname, 0) + 1
+            self._host_failures[hostname] = count
+            if count >= max(1, int(self.limits.host_failure_threshold)):
+                cooldown = max(
+                    0.0,
+                    float(self.limits.host_circuit_cooldown_seconds),
+                )
+                self._host_open_until[hostname] = time.monotonic() + cooldown
 
     def search_limit_reason(self) -> str:
         if self.search_calls >= self.limits.max_web_searches:

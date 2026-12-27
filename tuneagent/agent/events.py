@@ -34,3 +34,4 @@ class AgentTurnResult:
     web_gate_triggered: bool = False
     gate_defied: bool = False
     grounding_violations: tuple[str, ...] = ()
+    active_playbooks: tuple[str, ...] = ()

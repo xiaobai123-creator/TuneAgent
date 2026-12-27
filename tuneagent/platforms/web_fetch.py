@@ -139,6 +139,44 @@ _DECORATIVE_CONTEXT_TOKEN = re.compile(
     re.IGNORECASE,
 )
 _PROFILE_JSON_LD_TYPES = {"person", "organization", "profilepage"}
+_SRCSET_ENTRY = re.compile(r"(\S+)(?:\s+(\d+(?:\.\d+)?)([wx]))?")
+
+
+def _best_srcset_url(value: str) -> str:
+    """Pick the largest width/density candidate from a srcset attribute."""
+
+    if not isinstance(value, str) or not value.strip():
+        return ""
+    best_url = ""
+    best_score = -1.0
+    for raw_entry in value.split(","):
+        entry = raw_entry.strip()
+        if not entry:
+            continue
+        match = _SRCSET_ENTRY.match(entry)
+        if not match:
+            continue
+        url = match.group(1).strip()
+        if not url:
+            continue
+        score = 1.0
+        number = match.group(2)
+        unit = match.group(3)
+        if number:
+            try:
+                parsed = float(number)
+            except ValueError:
+                parsed = 1.0
+            if unit == "w":
+                score = parsed
+            elif unit == "x":
+                score = parsed * 1000.0
+            else:
+                score = parsed
+        if score > best_score:
+            best_score = score
+            best_url = url
+    return best_url
 
 
 class WebFetchError(ValueError):
@@ -198,6 +236,26 @@ _FETCH_DEADLINE: contextvars.ContextVar[float | None] = contextvars.ContextVar(
     "tuneagent_fetch_deadline",
     default=None,
 )
+_FETCH_ATTEMPT_LOG: contextvars.ContextVar[list[dict[str, Any]] | None] = (
+    contextvars.ContextVar(
+        "tuneagent_fetch_attempt_log",
+        default=None,
+    )
+)
+ERROR_TEMPLATE_MAX_CHARS = 200
+ARCHIVE_MIN_REMAINING_SECONDS = 5.0
+ARCHIVE_AVAILABILITY_MAX_CHARS = 4000
+ERROR_TEMPLATE_TITLE = re.compile(
+    r"^\s*(?:提示信息|提示|错误|出错|404|not\s+found|error|"
+    r"访问受限|forbidden|无效页面)\s*$",
+    re.IGNORECASE,
+)
+ERROR_TEMPLATE_TEXT = re.compile(
+    r"(?:无效的文章参数|参数无效|页面不存在|找不到页面|"
+    r"404\s*not\s*found|not\s+found|访问受限|无权访问|禁止访问|"
+    r"系统错误|出错了|页面已删除|内容不存在)",
+    re.IGNORECASE,
+)
 
 
 @contextlib.contextmanager
@@ -217,14 +275,67 @@ def harness_trusted_proxy_context(*, enabled: bool):
 
 
 @contextlib.contextmanager
-def fetch_deadline_context(deadline_monotonic: float | None):
+def fetch_deadline_context(
+    deadline_monotonic: float | None,
+    *,
+    max_fetch_seconds: float | None = None,
+    attempt_log: list[dict[str, Any]] | None = None,
+):
     """Bound static, Playwright, media, and Firecrawl work by one deadline."""
 
-    token = _FETCH_DEADLINE.set(deadline_monotonic)
+    effective_deadline = deadline_monotonic
+    if max_fetch_seconds is not None and max_fetch_seconds > 0:
+        cap_deadline = time.monotonic() + float(max_fetch_seconds)
+        effective_deadline = (
+            cap_deadline
+            if effective_deadline is None
+            else min(effective_deadline, cap_deadline)
+        )
+    deadline_token = _FETCH_DEADLINE.set(effective_deadline)
+    log_token = _FETCH_ATTEMPT_LOG.set(
+        attempt_log if attempt_log is not None else []
+    )
     try:
         yield
     finally:
-        _FETCH_DEADLINE.reset(token)
+        _FETCH_DEADLINE.reset(deadline_token)
+        _FETCH_ATTEMPT_LOG.reset(log_token)
+
+
+def _remaining_fetch_seconds() -> float:
+    deadline = _FETCH_DEADLINE.get()
+    if deadline is None:
+        return 0.0
+    return max(0.0, deadline - time.monotonic())
+
+
+def _record_fetch_attempt(
+    stage: str,
+    *,
+    started: float,
+    outcome: str,
+    failure_kind: str = "",
+    renderer: str = "",
+    error: str = "",
+) -> None:
+    log = _FETCH_ATTEMPT_LOG.get()
+    if log is None:
+        return
+    entry: dict[str, Any] = {
+        "stage": stage,
+        "attempt": len(log) + 1,
+        "outcome": outcome,
+        "failure_kind": failure_kind,
+        "elapsed_ms": int((time.perf_counter() - started) * 1000),
+    }
+    if renderer:
+        entry["renderer"] = renderer
+    if error:
+        entry["error"] = redact_sensitive_text(
+            error[:300],
+            secrets=current_web_auth_secret_values(),
+        )
+    log.append(entry)
 
 
 def _trusted_proxy_policy() -> _TrustedProxyPolicy | None:
@@ -483,6 +594,22 @@ class _ReadableHTMLParser(HTMLParser):
     ) -> None:
         if tag == "img":
             decorative = self._is_decorative_context(attrs)
+            for key in ("srcset", "data-srcset"):
+                best = _best_srcset_url(attrs.get(key, ""))
+                if best:
+                    self.raw_assets.append(
+                        {
+                            "url": best,
+                            "source": f"img:{key}",
+                            "title": (
+                                attrs.get("alt")
+                                or attrs.get("title")
+                                or ""
+                            ),
+                            "kind": "image",
+                            "decorative": decorative,
+                        }
+                    )
             for key in ("src", "data-src", "data-original"):
                 value = attrs.get(key, "").strip()
                 if value:
@@ -1695,20 +1822,80 @@ def _firecrawl_result(
     )
 
 
-def fetch_web_safe(
+def _classify_fetch_error(error: Any) -> str:
+    if isinstance(error, WebFetchDeadlineError):
+        return "deadline_exceeded"
+    if isinstance(error, WebAccessBoundaryError):
+        return "access_boundary"
+    if isinstance(error, WebFetchSecurityError):
+        return "security"
+    if isinstance(error, UnsupportedWebContentError):
+        return "unsupported_content"
+    status = getattr(error, "code", None)
+    if not isinstance(status, int) or isinstance(status, bool):
+        status = getattr(error, "status_code", None)
+    if isinstance(status, int) and not isinstance(status, bool):
+        if status == 401:
+            return "access_boundary"
+        if status == 408:
+            return "timeout"
+        if 500 <= status < 600:
+            return "http_5xx"
+        if 400 <= status < 500:
+            return "http_4xx"
+    return _classify_fetch_error_text(str(error))
+
+
+def _classify_fetch_error_text(detail: str) -> str:
+    text = str(detail or "").casefold()
+    if "已达到本轮检索时间安全上限" in detail or "deadline" in text:
+        return "deadline_exceeded"
+    if (
+        "登录" in detail
+        or "访问权限" in detail
+        or "access_mode=" in text
+        or "访问边界" in detail
+    ):
+        return "access_boundary"
+    if "timed out" in text or "timeout" in text or "超时" in detail:
+        return "timeout"
+    if (
+        "connection" in text
+        or "reset by peer" in text
+        or "refused" in text
+        or "unreachable" in text
+        or "网络请求失败" in detail
+    ):
+        return "connection"
+    if re.search(r"http(?:\s+error)?\s+5\d\d", text):
+        return "http_5xx"
+    if re.search(r"http(?:\s+error)?\s+4\d\d", text):
+        return "http_4xx"
+    if "json 解析失败" in detail:
+        return "parse_error"
+    if "不支持的" in detail:
+        return "unsupported_content"
+    return "error"
+
+
+def _is_retryable_failure_kind(kind: str) -> bool:
+    return kind in {"timeout", "connection", "http_5xx"}
+
+
+def _fetch_web_safe_once(
     url: str,
     max_chars: int = DEFAULT_MAX_CHARS,
     *,
     media_intent: bool = False,
     playwright_factory: Callable[[], Any] | None = None,
-) -> tuple[dict[str, Any] | None, str]:
-    """Fetch a page, returning a structured result or a clear error string."""
+) -> tuple[dict[str, Any] | None, str, str]:
+    """Run one static/Playwright/Firecrawl attempt and classify failure."""
 
     try:
         _validate_max_chars(max_chars)
         _validate_remote_url(url)
     except Exception as error:
-        return None, _public_error_detail(error)
+        return None, _public_error_detail(error), _classify_fetch_error(error)
 
     primary: dict[str, Any] | None = None
     primary_error: Exception | None = None
@@ -1720,31 +1907,45 @@ def fetch_web_safe(
             playwright_factory=playwright_factory,
         )
     except WebAccessBoundaryError as error:
-        return None, _public_error_detail(error)
+        return None, _public_error_detail(error), "access_boundary"
     except urllib.error.HTTPError as error:
         if error.code == 401:
-            return None, _public_error_detail(
-                _access_boundary_error(url)
+            return (
+                None,
+                _public_error_detail(_access_boundary_error(url)),
+                "access_boundary",
             )
         if not getattr(error, "fallback_eligible", True):
-            return None, _public_error_detail(error)
+            return (
+                None,
+                _public_error_detail(error),
+                _classify_fetch_error(error),
+            )
         primary_error = error
     except Exception as error:
         if not getattr(error, "fallback_eligible", True):
-            return None, _public_error_detail(error)
+            return (
+                None,
+                _public_error_detail(error),
+                _classify_fetch_error(error),
+            )
         primary_error = error
 
     fallback_reason = ""
     if primary is not None:
         fallback_reason = str(primary.pop("_fallback_reason", ""))
         if not fallback_reason:
-            return primary, ""
+            return primary, "", ""
 
     if not firecrawl_fallback_enabled():
         if primary is not None:
-            return primary, ""
+            return primary, "", ""
         assert primary_error is not None
-        return None, _public_error_detail(primary_error)
+        return (
+            None,
+            _public_error_detail(primary_error),
+            _classify_fetch_error(primary_error),
+        )
 
     try:
         result = _firecrawl_result(
@@ -1753,11 +1954,13 @@ def fetch_web_safe(
             media_intent=media_intent,
         )
     except FirecrawlAccessBoundaryError as error:
-        return None, _public_error_detail(
-            WebAccessBoundaryError(str(error))
+        return (
+            None,
+            _public_error_detail(WebAccessBoundaryError(str(error))),
+            "access_boundary",
         )
     except WebAccessBoundaryError as error:
-        return None, _public_error_detail(error)
+        return None, _public_error_detail(error), "access_boundary"
     except Exception as fallback_error:
         if primary_error is not None:
             primary_detail = _public_error_detail(primary_error)
@@ -1771,11 +1974,24 @@ def fetch_web_safe(
                 f"{fallback_reason or 'empty'} "
                 f"(renderer={source_renderer})"
             )
+        fallback_kind = _classify_fetch_error(fallback_error)
+        primary_kind = (
+            _classify_fetch_error(primary_error)
+            if primary_error is not None
+            else ""
+        )
+        if _is_retryable_failure_kind(fallback_kind):
+            failure_kind = fallback_kind
+        elif _is_retryable_failure_kind(primary_kind):
+            failure_kind = primary_kind
+        else:
+            failure_kind = fallback_kind
         return (
             None,
             "主抓取未取得可读正文："
             f"{primary_detail}；Firecrawl 后备失败："
             f"{_public_error_detail(fallback_error)}",
+            failure_kind,
         )
 
     metadata = result.get("metadata")
@@ -1791,4 +2007,177 @@ def fetch_web_safe(
     elif primary_error is not None:
         metadata["primary_renderer"] = "static_or_playwright"
         metadata["primary_error"] = _public_error_detail(primary_error)
-    return result, ""
+    return result, "", ""
+
+
+def is_probable_error_page(result: Mapping[str, Any]) -> bool:
+    """Detect short generic error templates that may hide an archived copy."""
+
+    content = str(result.get("content") or "").strip()
+    title = str(result.get("title") or "").strip()
+    if len(content) > ERROR_TEMPLATE_MAX_CHARS:
+        return False
+    if title and (
+        ERROR_TEMPLATE_TITLE.search(title)
+        or ERROR_TEMPLATE_TEXT.search(title)
+    ):
+        return True
+    return bool(
+        content
+        and len(content) < 160
+        and ERROR_TEMPLATE_TEXT.search(content)
+    )
+
+
+def _is_archive_host(url: str) -> bool:
+    try:
+        hostname = (urllib.parse.urlsplit(url).hostname or "").casefold()
+    except ValueError:
+        return False
+    return hostname == "archive.org" or hostname.endswith(".archive.org")
+
+
+def _fetch_archive_snapshot(
+    original_url: str,
+    max_chars: int,
+    *,
+    media_intent: bool = False,
+    playwright_factory: Callable[[], Any] | None = None,
+    original_error: str = "",
+) -> dict[str, Any]:
+    availability_url = (
+        "https://archive.org/wayback/available?url="
+        + urllib.parse.quote(original_url, safe="")
+    )
+    availability = _fetch_web_once(
+        availability_url,
+        ARCHIVE_AVAILABILITY_MAX_CHARS,
+        media_intent=False,
+        playwright_factory=playwright_factory,
+    )
+    payload = json.loads(str(availability.get("content") or ""))
+    closest = (
+        payload.get("archived_snapshots", {}).get("closest", {})
+        if isinstance(payload, Mapping)
+        else {}
+    )
+    if not isinstance(closest, Mapping):
+        closest = {}
+    if str(closest.get("available", "true")).casefold() == "false":
+        raise WebFetchError("公开存档没有可用快照")
+    snapshot_url = str(closest.get("url") or "").strip()
+    if not snapshot_url or not _is_archive_host(snapshot_url):
+        raise WebFetchError("公开存档未返回有效的 archive.org 快照地址")
+    _validate_remote_url(snapshot_url)
+    snapshot = _fetch_web_once(
+        snapshot_url,
+        max_chars,
+        media_intent=media_intent,
+        playwright_factory=playwright_factory,
+    )
+    fallback_reason = str(snapshot.pop("_fallback_reason", ""))
+    if fallback_reason or not str(snapshot.get("content") or "").strip():
+        raise WebFetchError("公开存档快照未返回可读正文")
+    metadata = snapshot.get("metadata")
+    if not isinstance(metadata, dict):
+        metadata = {}
+        snapshot["metadata"] = metadata
+    metadata["archive_original_url"] = original_url
+    metadata["archive_snapshot_url"] = snapshot_url
+    metadata["archive_primary_error"] = original_error[:300]
+    metadata["archive_fallback"] = "success"
+    return _attach_evidence_metadata(snapshot, transport="static")
+
+
+def fetch_web_safe(
+    url: str,
+    max_chars: int = DEFAULT_MAX_CHARS,
+    *,
+    media_intent: bool = False,
+    playwright_factory: Callable[[], Any] | None = None,
+) -> tuple[dict[str, Any] | None, str]:
+    """Fetch a page, returning a structured result or a clear error string."""
+
+    deadline_active = _FETCH_DEADLINE.get() is not None
+    attempt_log = _FETCH_ATTEMPT_LOG.get()
+    max_attempts = 2 if deadline_active else 1
+    last_error = ""
+    for attempt_index in range(max_attempts):
+        started = time.perf_counter()
+        result, error, failure_kind = _fetch_web_safe_once(
+            url,
+            max_chars,
+            media_intent=media_intent,
+            playwright_factory=playwright_factory,
+        )
+        if result is not None and deadline_active and is_probable_error_page(result):
+            remaining = _remaining_fetch_seconds()
+            if remaining >= ARCHIVE_MIN_REMAINING_SECONDS:
+                archive_started = time.perf_counter()
+                try:
+                    snapshot = _fetch_archive_snapshot(
+                        url,
+                        max_chars,
+                        media_intent=media_intent,
+                        playwright_factory=playwright_factory,
+                        original_error=(
+                            f"{result.get('title') or ''} "
+                            f"{str(result.get('content') or '')[:120]}"
+                        ).strip(),
+                    )
+                except Exception as archive_error:
+                    _record_fetch_attempt(
+                        "archive",
+                        started=archive_started,
+                        outcome="error",
+                        failure_kind=_classify_fetch_error(archive_error),
+                        error=_public_error_detail(archive_error),
+                    )
+                else:
+                    _record_fetch_attempt(
+                        "archive",
+                        started=archive_started,
+                        outcome="success",
+                        renderer=str(snapshot.get("renderer") or "static"),
+                    )
+                    result = snapshot
+                    error = ""
+                    failure_kind = ""
+        if result is not None:
+            _record_fetch_attempt(
+                "fetch",
+                started=started,
+                outcome="success",
+                renderer=str(result.get("renderer") or "static"),
+            )
+            if attempt_log is not None:
+                metadata = result.get("metadata")
+                if not isinstance(metadata, dict):
+                    metadata = {}
+                    result["metadata"] = metadata
+                metadata["fetch_diagnostics"] = {
+                    "attempts": [dict(item) for item in attempt_log],
+                    "total_elapsed_ms": int(
+                        (time.perf_counter() - started) * 1000
+                    ),
+                }
+            return result, ""
+        _record_fetch_attempt(
+            "fetch",
+            started=started,
+            outcome="error",
+            failure_kind=failure_kind,
+            error=error,
+        )
+        last_error = error
+        if (
+            not deadline_active
+            or attempt_index + 1 >= max_attempts
+            or not _is_retryable_failure_kind(failure_kind)
+        ):
+            break
+        remaining = _remaining_fetch_seconds()
+        if remaining <= 1.0:
+            break
+        time.sleep(min(0.1, max(0.0, remaining - 0.5)))
+    return None, last_error
