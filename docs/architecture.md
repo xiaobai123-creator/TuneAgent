@@ -4,13 +4,20 @@
 
 ## 1. 设计目标
 
-TuneAgent 要解决两件事：
+TuneAgent 当前要解决三类任务：
 
-1. **交互式任务**：用户用自然语言提出音乐搜索、联网查询或下载请求，Agent 调用工具完成，并给出可解释的清洗结果。
-2. **无人值守任务**：每 30 分钟抓取一次网易云新歌榜，持久化原始数据和清洗结果，比较相邻批次的榜位变化。
+1. **通用检索任务（主线）**：用户用自然语言提出公开网页/媒体信息查询，Agent 通过
+   多源搜索、正文抓取、图片证据读取、来源分级和 grounding 给出带来源回答，并适配
+   Harness Bench 单题 headless 与 180 秒硬时限。
+2. **交互式音乐任务（领域模块）**：支持网易云音乐搜索、清洗、权限检测和受控下载，
+   保留课程“数据爬虫与清洗”主题的完整垂直场景。
+3. **无人值守任务**：每 30 分钟抓取一次网易云新歌榜，持久化原始数据和清洗结果，
+   比较相邻批次的榜位变化。
 
 设计上尽量保持“展示层”和“核心逻辑”分离：`tuneagent/agent` 不依赖 Rich
-或 prompt_toolkit；CLI 只是消费 `AgentEvent` 的一个展示外壳。
+或 prompt_toolkit；CLI 只是消费 `AgentEvent` 的一个展示外壳。核心检索能力通过
+通用工具、按需加载的 playbook/site guide 和通用失败回退实现，不针对具体题目或
+站点写死答案；长期开发约束见根目录 `AGENT.md`。
 
 ## 2. 总览
 
@@ -64,24 +71,29 @@ TuneAgent 要解决两件事：
 
 | 模块 | 职责 |
 | --- | --- |
-| `tuneagent/agent/engine.py` | Agent 多轮循环：组织消息、调用模型、执行工具、发出事件；执行检索意图门、视觉调用预算与最终答案 grounding |
-| `tuneagent/agent/image_inspect.py` | 受控图片抓取、类型/大小/base64 校验、视觉答案解析与错误脱敏 |
+| `tuneagent/agent/engine.py` | Agent 多轮循环：组织消息、调用模型、执行工具、发出事件；意图门、模型调用超时裁剪、最终答案策略与 grounding |
+| `tuneagent/agent/playbook_registry.py` | 按任务意图/平台加载 playbook（每轮最多 2 个）与 site guide（最多 1 个），记录 `active_playbooks`/`active_site_guides` |
+| `tuneagent/agent/playbooks/` | 通用任务方法说明：基础不变量、联网检索、分页统计、视觉证据、实体排序、历史修订、模糊查询、结构化数据 |
+| `tuneagent/agent/site_guides/` | 按域名按需加载的通用站点访问说明（当前：知乎、微博、抖音、YouTube） |
+| `tuneagent/agent/image_inspect.py` | 受控图片抓取、多图读取、类型/大小/base64 校验、视觉答案解析与错误脱敏 |
+| `tuneagent/agent/image_variants.py` | 域名级、内容无关的图片高分辨率变体适配与原始 URL 回退 |
 | `tuneagent/agent/web_intent.py` | 确定性识别实时、新闻、梗、出处、图片/GIF/截图、链接和显式 URL 请求 |
 | `tuneagent/agent/grounding.py` | 从回答提取 URL，核对当前轮和会话历史中的工具 URL（含成功图片证据），并检查无正文证据声明 |
-| `tuneagent/agent/research.py` | 单次请求隔离的 `WebResearchState`、集中安全限额、软预算提示、去重、视觉证据计数和结构化检索轨迹 |
+| `tuneagent/agent/research.py` | 单次请求隔离的 `WebResearchState`、集中安全限额、软预算提示、去重、目标日期/关键来源、按 host 熔断、视觉证据计数和结构化检索轨迹 |
 | `tuneagent/evidence.py` | 确定性来源分级：官方原帖/主页、官方 API/RSS、权威媒体转载、第三方平台、公开镜像和搜索摘要 |
 | `tuneagent/agent/session_view.py` | 与 Rich 无关的 trace 摘要、中文步骤、Markdown 渲染、回答预览和 CLI 会话历史 |
 | `tuneagent/agent/trace_store.py` | 交互式 CLI 最近 25 题 trace 的脱敏、限长与原子轮转落盘 |
-| `tuneagent/agent/llm_client.py` | OpenAI 兼容客户端，默认锁定 `deepseek-flash`，工具调用解析和 `image_url` 视觉请求 |
+| `tuneagent/agent/llm_client.py` | OpenAI 兼容客户端，默认锁定 `deepseek-flash`，工具调用解析、单次请求 timeout 和 `image_url` 视觉请求（默认 4096 输出 tokens，可环境变量配置） |
 | `tuneagent/agent/tool_executor.py` | 工具定义、参数校验、音乐搜索/网页搜索/正文抓取/图片理解/下载执行 |
 | `tuneagent/agent/events.py` | 与展示层无关的事件对象（文本、工具开始/结束、错误等） |
-| `tuneagent/harness.py` | Harness Bench 单题 headless 适配、文件工具、JSONL trace 和结果协议 |
+| `tuneagent/harness.py` | Harness Bench 单题 headless 适配、文件工具、180 秒硬 deadline、最终预留、JSONL 逐题 trace 和结果协议 |
 | `tuneagent/agent/intent_parser.py` | 离线规则解析，例如“国风 按热度 前15” |
 | `tuneagent/platforms/netease.py` | 网易云公开搜索接口适配 |
 | `tuneagent/platforms/mock.py` | 本地 fixture 适配器，供离线演示和测试 |
 | `tuneagent/platforms/real_download.py` | 账号标准音质权限检测、受控下载、原子写入、SHA-256 清单 |
-| `tuneagent/platforms/web_search.py` | 并发融合 Tavily、DeepSeek Search、Bing 与可选 Firecrawl Search；规范化 URL、去重并标注来源和 Provider 状态 |
-| `tuneagent/platforms/web_fetch.py` | 抓取公开网页，校验 URL/DNS/重定向，提取正文、元数据和媒体候选；按 HTML 上下文识别头像/装饰图片并置后；支持可选 Playwright |
+| `tuneagent/platforms/web_search.py` | 并发融合 Tavily、DeepSeek Search、Bing 与 Firecrawl Search；规范化 URL、去重并标注来源和 Provider 状态 |
+| `tuneagent/platforms/web_fetch.py` | 抓取公开网页，校验 URL/DNS/重定向，提取正文、元数据、srcset/媒体候选；装饰图识别；可选 Playwright 与 Firecrawl；错误分类、有界重试、错误模板存档回退与抓取诊断 |
+| `tuneagent/platforms/structured_data.py` | 通用 JSON 响应结构摘要：候选数组路径、字段、数值排序是否真实生效 |
 | `tuneagent/platforms/web_auth.py` | 从白名单环境变量读取只读平台 Cookie，按 HTTPS 域名限制发送并在重定向时清除跨域 Cookie |
 | `tuneagent/platforms/firecrawl_fetch.py` | Firecrawl 配置与密钥管理：可选 Search API 搜索源（随 Key 默认启用）及默认关闭的公开网页 scrape 后备；封装有界请求、状态解析与凭据脱敏 |
 | `tuneagent/cleaning/models.py` | 平台无关的 `Song` 模型 |
@@ -168,20 +180,27 @@ TuneAgent 要解决两件事：
 最终回答生成后，`grounding.py` 提取 Markdown 和裸 URL，并核对它们的来源：
 当前轮搜索 URL、抓取最终 URL、用户消息 URL，以及同一 CLI 会话之前轮次的
 工具 URL。没有有效正文却声称“已阅读/正文确认”也会被识别。发现违规时，
-引擎用空工具列表执行一次答案修正；修正后仍有违规时保留回答并附加
-“证据校验警告”，不会循环重写。
+引擎用空工具列表执行一次答案修正；若剩余硬时间不足或修正失败，则使用确定性
+清理（移除未核实 URL/Markdown 链接残片，保留 `grounding_violations` 供诊断），
+不把内部告警机器文本放进最终答案，也不会循环重写。
 
 ### 自适应检索预算
 
-`AgentLimits` 集中保存安全上限：工具轮次 12、搜索 6 次、抓取 6 次、单轮
-约 90 秒；关键来源失败最多重试 3 次。前 2 次搜索/抓取只是软预算提示，
+`AgentLimits` 集中保存安全上限：默认工具轮次 12、搜索 6 次、抓取 6 次、
+约 90 秒；交互式 CLI 使用搜索 5 次、抓取 12 次、150 秒；Harness 使用独立
+预算（平台硬限时 180 秒，内部硬截止 165 秒，最终整理预留 40 秒，研究阶段
+125 秒，搜索 5 次且每轮最多 1 个、抓取 12 次、单 URL 抓取上限 15 秒）。
+关键来源失败最多重试 3 次；瞬时抓取错误在预算允许时一次有界重试；同一 host
+连续瞬时失败达到阈值会在本轮熔断。前 2 次搜索/抓取只是软预算提示，
 不阻止调用。每次 Web 工具结果都会附带 `research` 状态：已调用次数、有效
 正文数、唯一来源数、连续无新增证据次数、关键来源、搜索/抓取结果分类、
 目标日期是否出现、剩余时间和剩余工具轮次，以及要求模型评估“证据是否
 足够、还缺什么、下一次调用预期带来什么新信息”的提示。搜索得到候选来源
 但尚未抓取时，`research` 会提示先对最相关的原帖、官方页或第三方资料页
 调用 `web_fetch`，避免连续只搜索不抓取；搜索上限耗尽后提示改用已有候选
-URL 抓取或读取图片。
+URL 抓取或读取图片。`web_fetch` 支持 `urls` 批量读取（最多 10 页，逐页计
+预算）以及 `url` 中的逗号/空白分隔多 URL；抓取结果附带结构化诊断、错误
+分类、结构化 JSON 摘要与公开存档回退标记。
 
 goal 命名实体锚点相关性门控位于关键来源识别最前面，对
 `official/trusted`、`site_match`、`document`、`official_text` 全部入口生效；
@@ -322,15 +341,17 @@ CLI 从不打印 Cookie 值，Harness 只将白名单变量绑定到单次运行
 `inspect_image(url, question?)` 是受控视觉证据工具，使用当前 `LLMClient`
 已配置的模型、`base_url` 和 API key；在 Harness 中即平台下发的
 `--baseurl` 与临时 key。请求采用 OpenAI `image_url` 内容项，默认把本地
-抓取并校验后的图片编码为 data URI 发送，`max_tokens >= 2048`、
-`temperature=0`；优先读取 `choices[0].message.content`，仅当 content 为空时
-从 `reasoning_content` 中提取包含 `answer`/`confidence` 的合法 JSON，
+抓取并校验后的图片编码为 data URI 发送，`max_tokens` 默认 4096（可用
+`TUNEAGENT_VISION_MAX_TOKENS` 配置，上限 16384）、`temperature=0`；优先读取
+`choices[0].message.content`，仅当 content 为空时从
+`reasoning_content` 中提取包含 `answer`/`confidence` 的合法 JSON，
 `reasoning_content` 原文不进入工具结果、trace 或最终答案。解析失败时保留
 `finish_reason` 与请求的 `max_tokens` 诊断，`finish_reason=length` 不误报为
-“图片无法辨认”，且视觉请求不自动重试、不增加每题模型调用次数。折线图
-提示词要求按用户范围逐点比较；前 10 个整数 epoch 的橙/蓝高低关系必须
-逐点列出 1–10 的每处高低或重合，不能只返回图例和坐标轴。实际视觉失败或
-截断时，最终答案保留脱敏诊断，不能退化成“未找到”。
+“图片无法辨认”，且视觉请求不自动重试、不增加每题模型调用次数。视觉系统提示
+词保持通用：图表逐点比较、文字/昵称转写、无法辨认时明确标注；任务方法由
+`visual_evidence` playbook 按需提供，不再写死具体题目/示例。图片 URL 支持
+多图 `urls`、`srcset` 最高分辨率候选和域名变体适配，实际视觉失败或截断时，
+最终答案保留脱敏诊断，不能退化成“未找到”。
 
 - 图片 URL 复用 `web_fetch` 的 URL/DNS/私网/重定向校验；仅接受
   PNG/JPEG/WebP/GIF，并校验响应类型与文件魔数。
@@ -342,7 +363,7 @@ CLI 从不打印 Cookie 值，Harness 只将白名单变量绑定到单次运行
 - `inspect_image` 只在用户有图片/GIF/图表/截图意图，或网页正文缺少关键
   字段且正文返回的媒体候选高度相关时触发；榜单/排行类社交帖子正文未含
   名单文字时，也允许读取该帖 `web_fetch` 返回的图片候选。每题默认最多
-  1 次。视觉模型请求也计入 Harness 现有 6 次模型请求总上限，不增加总预算。
+  1 次；视觉模型请求计入每题总模型调用/工具轮次预算。
 - 成功的图片 URL 被 grounding 放行，并可在回答中作为视觉证据来源引用。
 
 `web_fetch` 的边界：
@@ -433,8 +454,9 @@ Markdown 渲染，不复制检索策略。交互式 CLI 在带检索的成功问
 | --- | --- | --- |
 | Agent Loop | `AgentEngine` | 多轮模型/工具循环 |
 | LLM Provider | `LLMClient` | 默认锁定 `deepseek-flash` |
-| Tool Registry | `MusicToolExecutor` | `search_music`、`check_song_access`、`web_search`、`web_fetch`、`download_song` |
-| Web Provider | `platforms/web_search.py`、`platforms/web_fetch.py` | Tavily + DeepSeek + Bing + 可选 Firecrawl Search 融合搜索与 HTTP(S) 正文读取 |
+| Tool Registry | `MusicToolExecutor` | `search_music`、`check_song_access`、`web_search`、`web_fetch`、`inspect_image`、`download_song` |
+| 研究状态/渐进式披露 | `research.py`、`playbook_registry.py`、`playbooks/`、`site_guides/` | 自适应预算/预算保护、按任务和平台加载说明 |
+| Web Provider | `platforms/web_search.py`、`platforms/web_fetch.py`、`structured_data.py`、`image_variants.py` | 多源融合搜索、正文/媒体/结构化数据与鲁棒回退 |
 | 平台适配 | `platforms/netease.py` | 网易云公开搜索 |
 | 清洗 | `cleaning/pipeline.py` | 去重、收费分类、all/free/playable 筛选、排序回退 |
 | Bundle / Profile | `run.sh` / `run.bat` / `scripts` | 简化为脚本入口 |
@@ -451,6 +473,11 @@ TS 骨架中的 `apps/cli` 保留了一个可选桥接壳，可以转调 Python 
 - `tests/test_web_auth_evidence.py`：环境 Cookie 自动启用、HTTPS 域名作用域、重定向清除、Playwright 域限定 Cookie、认证边界、Firecrawl Cookie 隔离、图片 Referer、来源分级、官方/第三方冲突、月份门控和飞瓜候选不误跳过；
 - `tests/test_deepseek_search.py`：DeepSeek Search 字段映射、`need_content=false`、空结果、401/402/403/429/超时/网络、无 Key 与禁用、Provider 优先级；
 - `tests/test_web_search_fusion.py`：四 Provider（含 Firecrawl Search）并发、URL 去重、来源标注、单源降级、全部失败、运行时上下文继承和脱敏；
+- `tests/test_playbook_progressive_disclosure.py`：按需 playbook/site guide 选择、基础提示词不写死题目/站点、引擎激活记录；
+- `tests/test_structured_site_support.py`：JSON 结构化摘要与排序校验、截断 JSON 摘要、站点说明、认证浏览器登录墙回退、grounding URL 残片清理；
+- `tests/test_fetch_resilience.py`：错误分类、有界重试、单 URL/端到端 deadline、host 熔断、错误模板存档回退与结构化抓取诊断；
+- `tests/test_generic_workflows.py`：批量分页 URL 读取、计算预算、已知来源时段过滤与社交帖子过滤；
+- `tests/test_visual_pipeline.py`：视觉 token 配置、`urls`-only、高分辨率图片变体与 srcset 候选；
 - `tests/test_cleaning_pipeline.py`：去重、收费分类、免费筛选、排序回退；
 - `tests/test_music_permissions.py`：收费标签、playable 权限场景、权限工具和多首下载；
 - `tests/test_collector.py`：榜单解析、清洗指标、SQLite、增量对比、重试、调度；
@@ -467,32 +494,44 @@ TS 骨架中的 `apps/cli` 保留了一个可选桥接壳，可以转调 Python 
 运行：
 
 ```bash
-python -m pytest -q
+FIRECRAWL_API_KEY="" FIRECRAWL_SEARCH_ENABLED=false \
+  .venv/bin/python -m pytest -q
 ```
 
-当前 353 个测试、126 个 subtests 通过，全部使用本地 fixtures、本地 HTTP
-fixture、Fake HTTP 响应、Mock 适配器、Fake 数据源和临时 SQLite。
+当前 **439 passed, 147 subtests passed**，全部使用本地 fixtures、本地 HTTP
+fixture、Fake HTTP 响应、Mock 适配器、Fake 数据源和临时 SQLite；不访问真实网络
+和真实模型 API。
 
 ## 10. 设计取舍与限制
 
-- **只接入网易云一个平台**：课程项目优先做深一条链路，而不是铺很多平台。
+- **当前平台侧重**：当前主实现是通用公开网页/媒体信息检索，同时保留网易云音乐作为
+  课程爬虫与清洗主题的垂直领域模块；Weibo/抖音/知乎/YouTube 等以按需站点说明和
+  只读登录态形式提供通用访问经验，尚未实现所有媒体平台的完整专用适配器。
 - **检索不是长期学习**：`WebResearchState` 只服务当前用户请求，模型看到的是本轮工具状态和软预算提示；系统不声称模型拥有跨会话经验。
-- **搜索 Provider 为可配置多源**：当前为 Tavily、DeepSeek Search、Bing RSS 与可选 Firecrawl Search（有 Key 且未显式禁用时启用）。DuckDuckGo 已作为历史 Provider 移除；Tavily 和 DeepSeek Search 独立 API 成功且有结果时可能计费，不宣称免费；Firecrawl 搜索仅在配置 Key 后发起请求。
+- **搜索 Provider 为可配置多源**：当前为 Tavily、DeepSeek Search、Bing RSS 与 Firecrawl Search（有 Key 且未显式禁用时启用）。DuckDuckGo 已作为历史 Provider 移除；Tavily 和 DeepSeek Search 独立 API 成功且有结果时可能计费，不宣称免费；Firecrawl 搜索仅在配置 Key 后发起请求。
 - **公开接口可能变化**：采集器有超时、重试和退避，但不能保证接口永远可用；失败会保留上一轮成功快照。
-- **UI 只演示 Mock 数据**：真实搜索和下载以交互式 CLI 为主，避免在浏览器里暴露 Cookie 或下载权限。
-- **抓取不执行 JavaScript**：只面向公开静态页面，复杂客户端渲染页面可能只能得到空正文或有限正文；工具会如实返回空正文。
+- **抓取覆盖动态页面但有限制**：默认静态抓取；检测到 SPA 空壳或配置登录态遇到登录墙时可尝试 Playwright，
+  登录墙/验证码/403 会如实返回能力边界；公开页面可选 Firecrawl 后备，仍需遵守目标站点访问规则和预算/时间限制。
 - **下载只支持标准音质 MP3**：不做 VIP/版权绕过，不做批量下载。
 - **采集器只存元数据**：不下载音频；原始 JSON 约 330 KB/轮，长期运行时可按文档清理旧原始数据。
-- **对话状态在进程内**：CLI 持久化输入历史和最近 25 条脱敏检索 trace（`data/traces/recent_turns.jsonl`），更早的完整会话不保留；采集数据则持久化在 SQLite。
+- **对话状态在进程内**：CLI 持久化输入历史和最近 25 条脱敏检索 trace（`data/traces/recent_turns.jsonl`），更早的完整会话不保留；Harness 逐题 trace 保留最近 3 个轮次目录（`data/harness_runs/`）；采集数据则持久化在 SQLite。
+- **Harness 有端到端硬时限**：平台限时 180 秒，内部硬截止 165 秒，最终整理预留 40 秒；模型不可用时会拒绝提交离线降级结果，需要平台/用户按规则续跑。
 - **排序指标有回退**：网易云公开接口不提供播放/点赞/收藏量，相关排序使用歌曲 ID 降序，并在报告中明确说明，不假装是真实热度。
 - **TS 骨架不是生产代码**：它用于说明初始架构，当前主流程不需要 Node/pnpm。
 
 ## 11. 后续演进
 
-优先级从高到低：
+当前阶段以课程验收和稳定的通用检索/Harness 能力为主；后续计划：
 
-1. **确认 DSH 口径**：向老师确认是否强制 TypeScript/Cordis、插件名、最小工具和启动命令。
-2. **P1 功能**：增加关键词/其他榜单采集源、Agent 查询采集历史的工具、CSV/JSON 导出。
-3. **架构收敛**：若 Cordis 是硬性要求，用约三周完成最小纵向切片；否则保留 Python 主实现并归档未使用的 TS 骨架。
+1. **知识检索 + 媒体内容双域领域包**：在统一 Agent 内核和现有 playbook / site guide /
+   平台适配机制上，按需加载知识检索（知乎、CSDN、官方文档、Wikipedia、学术论文等）
+   与媒体内容检索（微博、小红书、抖音、B 站、YouTube、音乐与长视频平台等）两个
+   独立领域包；
+2. **领域路由与显式模式**：支持按自然语言意图路由或用户显式选择领域包，共享搜索、
+   抓取、视觉、证据分级、预算、安全与 trace；
+3. **统一数据与证据接口**：将网易云音乐模块纳入媒体域接口，继续完善官方数据源、
+   分页/批量抓取、表格提取与完整性校验；
+4. **课程相关兼容性**：按实际课程要求和老师反馈决定是否保留或扩展 TS/Cordis 骨架，
+   不无依据地维护两套完整产品。
 
 相关文档：[README](../README.md)、[采集器](collector.md)、[交互式 CLI](interactive-cli.md)、[真实下载](real-download.md)、[中期演示清单](midterm-demo.md)。
